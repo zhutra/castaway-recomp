@@ -8,8 +8,8 @@ Play 💿 `SLUS-21664` (PlayStation 2, USA) natively on Windows, Linux and handh
 ## What you need
 
 - ≈ 2 GB of free disk space
-- A 64-bit Intel or AMD processor with AVX2 (most since 2015)
 - A graphics card with Vulkan (Linux) or DirectX (Windows)
+- A 64-bit Intel or AMD processor with AVX2 (most since 2015)
 - Your own game disc image, in `.iso` format (the USA version, **1.00**)
 
 > Other versions of the game do not work. The CRC32 of the disc image this was made with is `67FF931D`.
