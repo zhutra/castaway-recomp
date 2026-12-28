@@ -1,5 +1,6 @@
 #!/bin/bash
 set -u
+unset LD_PRELOAD LD_LIBRARY_PATH
 ROOT=$(cd "$(dirname "$(readlink -f "$0")")/.." && pwd)
 GAME=$ROOT/games/castaway
 RUN=$ROOT/build/native-castaway/ps2run

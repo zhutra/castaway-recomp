@@ -60,12 +60,14 @@ cp -L "$S/usr/lib/$A/ld-linux-x86-64.so.2" "$T/lib64/"; ln -s usr/lib "$C/sysroo
 for program in clang ld.lld; do
   cat > "$C/bin/$program" <<'W'
 #!/bin/bash
+unset LD_PRELOAD LD_LIBRARY_PATH
 D=$(cd "$(dirname "$(readlink -f "$0")")/.." && pwd) N=${0##*/}
 exec "$D/lib/ld-linux-x86-64.so.2" --library-path "$D/lib" --argv0 "$D/bin/$N" "$D/libexec/$N" "$@"
 W
 done
 cat > "$C/bin/clang++" <<'W'
 #!/bin/bash
+unset LD_PRELOAD LD_LIBRARY_PATH
 D=$(cd "$(dirname "$(readlink -f "$0")")/.." && pwd)
 exec "$D/bin/clang" --driver-mode=g++ -no-canonical-prefixes --sysroot="$D/sysroot" --gcc-install-dir="$D/sysroot/usr/lib/gcc/x86_64-linux-gnu/13" \
   -resource-dir "$D/lib/clang/21" --ld-path="$D/bin/ld.lld" -static-libgcc -static-libstdc++ -Wno-unused-command-line-argument "$@"
@@ -81,6 +83,7 @@ find "$Y/lib" -name __pycache__ -prune -exec rm -rf -- {} +
 for f in libz.so.1 libexpat.so.1; do cp -L "$S/usr/lib/$A/$f" "$Y/lib/"; done
 cat > "$OUT/bin/python" <<'W'
 #!/bin/bash
+unset LD_PRELOAD LD_LIBRARY_PATH
 P=$(cd "$(dirname "$(readlink -f "$0")")/../python" && pwd)
 LD_LIBRARY_PATH=$P/lib PYTHONHOME=$P exec "$P/bin/python3" -B -s "$@"
 W

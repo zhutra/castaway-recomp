@@ -454,7 +454,7 @@ PageHits draw_page(int width, int height, const Page &page, float mouse_x, float
         c.text(big, (left + right) / 2, t + 43 * u - big / 2, kInk, page.button, 0.5f);
     }
     hint_line(c, hints, (x0 + x1) / 2, y1 - 40 * u, u, playstation);
-    if (!page.legal.empty()) c.text(28 * u, sw / 2, std::min(y1 + 34 * u, sh - 40 * u), kPanel, page.legal, 0.5f);
+    if (!page.legal.empty()) c.text(28 * u, sw / 2, std::min(y1 + 34 * u, sh - 40 * u), Color{172, 204, 206, 179}, page.legal, 0.5f);
     return hits;
 }
 
