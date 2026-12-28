@@ -2,9 +2,10 @@
 set -u
 unset LD_PRELOAD LD_LIBRARY_PATH
 ROOT=$(cd "$(dirname "$(readlink -f "$0")")/.." && pwd)
-GAME=$ROOT/games/castaway
-RUN=$ROOT/build/native-castaway/ps2run
-WORK=$ROOT/build/first-start
+DATA=${CASTAWAY_DATA:-$ROOT}
+GAME=$DATA/games/castaway
+RUN=$DATA/build/native-castaway/ps2run
+WORK=$DATA/build/first-start
 TOOLS=$ROOT/tools/castaway
 CXX=$TOOLS/compiler/bin/clang++
 PROGRAM=SLUS_216.64
@@ -63,12 +64,12 @@ stopped() {
   exit 130
 }
 trap stopped TERM INT HUP
-mkdir -p "$WORK" "$GAME" "$(dirname "$RUN")" || fail "Can't write to this folder: $ROOT"
+mkdir -p "$WORK" "$GAME" "$(dirname "$RUN")" || fail "Can't write to this folder: $DATA"
 exec 9> "$WORK/lock"
 flock -w 6 9 || fail "The game is already being built in another window."
 if [ -s "$TOOL_PID" ]; then
   old=$(cat "$TOOL_PID")
-  if tr '\0' ' ' 2> /dev/null < "/proc/$old/cmdline" | grep -qF -- "$ROOT"; then
+  if tr '\0' ' ' 2> /dev/null < "/proc/$old/cmdline" | grep -qF -e "$ROOT" -e "$DATA"; then
     kill -- "-$old"; for _ in $(seq 50); do kill -0 -- "-$old" 2> /dev/null || break; sleep .1; done
   fi
   rm -f -- "${WORK:?}/tool.pid"
@@ -89,7 +90,8 @@ if [ ! -r "$GAME/disc.iso" ]; then
   mv -- "$GAME/disc.iso.part" "$GAME/disc.iso" || fail "Can't write to $GAME"
 fi
 
-if [ ! -x "$RUN" ]; then
+VERSION=$(cat "$ROOT/castaway/version" 2> /dev/null)
+if [ ! -x "$RUN" ] || { [ -n "$VERSION" ] && [ "$(cat "$RUN.version" 2> /dev/null)" != "$VERSION" ]; }; then
   step 3
   made_by=$(cat "$TOOLS"/bin/{eerecomp,vurecomp} "$TOOLS"/lib/*.a "$ROOT"/castaway/{castaway.pnach,entries.txt,vu1.txt,first_start.sh} "$ROOT/scripts/pnach.py" | sha256sum | cut -d' ' -f1)
   if [ "$(cat "$WORK/code/finished" 2> /dev/null)" != "$made_by" ]; then
@@ -123,8 +125,9 @@ if [ ! -x "$RUN" ]; then
   tool bash "$ROOT/castaway/first_start.sh" --build 2>&1; rc=$?
   kill "$meter" 2> /dev/null; meter=
   [ $rc = 0 ] && [ -x "$WORK/objects/ps2run" ] || fail "Building the game failed."
-  [ -e "$(dirname "$RUN")/compiler" ] || ln -sfnr "$TOOLS/compiler" "$(dirname "$RUN")/compiler"
+  [ -n "${CASTAWAY_DATA:-}" ] || [ -e "$(dirname "$RUN")/compiler" ] || ln -sfnr "$TOOLS/compiler" "$(dirname "$RUN")/compiler"
   cp -- "$WORK/objects/ps2run" "$RUN.part" && sync "$RUN.part" "$GAME/patched/$PROGRAM" && mv -- "$RUN.part" "$RUN" || fail "Can't write to $RUN"
+  [ -z "$VERSION" ] || echo "$VERSION" > "$RUN.version"
   rm -rf -- "${WORK:?}/code" "${WORK:?}/objects" "${WORK:?}/vu1" "${WORK:?}/vu0"
 fi
 rm -f -- "${WORK:?}/tool.pid"

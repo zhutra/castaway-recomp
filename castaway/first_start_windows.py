@@ -227,7 +227,23 @@ def build():
     with open(part, "rb+") as file:
         os.fsync(file.fileno())
     replace(part, RUN)
+    version = at("castaway", "version")
+    if os.path.isfile(version):
+        shutil.copyfile(version, RUN + ".version")
     remove(*[os.path.join(WORK, name) for name in ("code", "objects", "vu1", "vu0")])
+
+
+def built():
+    if not os.path.isfile(RUN):
+        return False
+    version = at("castaway", "version")
+    if not os.path.isfile(version):
+        return True
+    try:
+        with open(version) as new, open(RUN + ".version") as now:
+            return new.read() == now.read()
+    except OSError:
+        return False
 
 
 def main():
@@ -249,7 +265,7 @@ def main():
         step(2)
         if not copied:
             copy(image)
-        if not os.path.isfile(RUN):
+        if not built():
             step(3)
             translate()
             step(4)

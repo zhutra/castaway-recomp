@@ -12,8 +12,9 @@ set -u
 TOP=$(cd "$(dirname "$(readlink -f "$0")")" && pwd)
 ROOT=$TOP; [ ! -d "$TOP/program/castaway" ] || ROOT=$TOP/program
 NAME=castaway
-GAME=$ROOT/games/$NAME
-RUN=$ROOT/build/native-$NAME/ps2run
+DATA=${CASTAWAY_DATA:-$ROOT}
+GAME=$DATA/games/$NAME
+RUN=$DATA/build/native-$NAME/ps2run
 PLAY=${CASTAWAY_PLAY_DIR:-$TOP/play}
 TITLE="The Sims 2: Castaway"
 
@@ -28,7 +29,8 @@ say() {
   elif command -v kdialog > /dev/null; then kdialog --title "$TITLE" --msgbox "$1" 2> /dev/null; fi
 }
 
-if [ ! -x "$RUN" ] || [ ! -r "$GAME/disc.iso" ]; then
+VERSION=$(cat castaway/version 2> /dev/null)
+if [ ! -x "$RUN" ] || [ ! -r "$GAME/disc.iso" ] || { [ -n "$VERSION" ] && [ "$(cat "$RUN.version" 2> /dev/null)" != "$VERSION" ]; }; then
   mkdir -p "$PLAY"
   setup=$ROOT/tools/castaway/bin/ps2firststart
   [ -x "$setup" ] || { say "A part of this program is missing: $setup"; exit 1; }
@@ -46,6 +48,7 @@ ls "$GAME"/buttons-ps-xbox-layout/*.png > /dev/null 2>&1 || "$PYTHON" castaway/b
 shaderc=$ROOT/tools/castaway/lib/libshaderc_shared.so.1
 [ ! -e "$shaderc" ] || export PS2_SHADERC=$shaderc
 export PS2_WINDOW_TITLE=$TITLE PS2_KEYS=$PLAY/keys.ini PS2_FIRST_KEYS=$ROOT/castaway/first_keys.ini PS2_TEX_PACK=$GAME/buttons
+[ -z "${CASTAWAY_DATA:-}" ] || export PS2_VU_CXX=$ROOT/tools/castaway/compiler/bin/clang++
 screen=(--window --fullscreen)
 for option in "$@"; do [ "$option" != --window ] || screen=(); done
 exec "$RUN" "$GAME/patched/SLUS_216.64" --disc "$GAME/disc.iso" "${screen[@]}" --game-dir "$GAME" --memcard "$PLAY/castaway.ps2" \

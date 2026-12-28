@@ -329,12 +329,17 @@ if(PS2_GENERATED)
             # keeps SDL's own package from adding it). The entry point still reaches main() in host/main.cpp, which gives stdout
             # and stderr back: a pipe or file of the parent as it is, else the console of the parent, else NUL.
             set_target_properties(ps2run PROPERTIES WIN32_EXECUTABLE ON)
+            enable_language(RC)
+            target_sources(ps2run PRIVATE castaway/icon.rc)
         endif()
         # the window of the first start (castaway/first_start.sh does the work): ninja ps2firststart. On Windows it is the program the
         # player opens; it also starts the game.
         if(NOT APPLE)
             add_executable(ps2firststart EXCLUDE_FROM_ALL host/first_start.cpp host/settings_panel.cpp)
             target_include_directories(ps2firststart PRIVATE runtime/include)
+            if(WIN32)
+                target_sources(ps2firststart PRIVATE castaway/icon.rc)
+            endif()
             if(WIN32 AND PS2_WIN_STATIC AND TARGET SDL2::SDL2-static)
                 target_link_libraries(ps2firststart PRIVATE SDL2::SDL2-static)
                 target_link_options(ps2firststart PRIVATE -static -mwindows)

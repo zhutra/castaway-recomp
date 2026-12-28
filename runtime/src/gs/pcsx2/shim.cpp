@@ -11,6 +11,9 @@
 #include "GS/GSUtil.h"
 #include "GS/MultiISA.h"
 #include "GS/Renderers/Common/GSDevice.h"
+#ifdef _WIN32
+#include "GS/Renderers/DX11/D3D.h"
+#endif
 #include "Host.h"
 #include "VMManager.h"
 #include "common/Assertions.h"
@@ -296,6 +299,13 @@ extern "C" bool ps2_pcsx2_gs_open(const char* renderer, std::uint8_t* registers)
 	const bool automatic = type == GSRendererType::Auto;
 	if (automatic)
 		type = GSUtil::GetPreferredRenderer();
+#ifdef _WIN32
+	if (automatic && !D3D::HasShaderCompiler())
+	{
+		std::fprintf(stderr, "[gs] d3dcompiler_47.dll could not be loaded, which Direct3D needs: using Vulkan\n");
+		type = GSRendererType::VK;
+	}
+#endif
 #if !defined(_WIN32) && !defined(__APPLE__)
 	if (type == GSRendererType::VK && !ps2_shaderc_library())
 	{

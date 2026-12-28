@@ -499,6 +499,13 @@ int run(const std::vector<std::string> &command) {
     for (;; Sleep(5))
         if (const auto code = child.poll([](const std::string &) {})) return *code;
 }
+
+std::string first_line(const std::filesystem::path &file) {
+    std::ifstream in(file);
+    std::string line;
+    std::getline(in, line);
+    return line;
+}
 }  // namespace
 
 int WINAPI WinMain(HINSTANCE, HINSTANCE, LPSTR, int) {
@@ -526,7 +533,9 @@ int WINAPI WinMain(HINSTANCE, HINSTANCE, LPSTR, int) {
         return command;
     };
     if (!std::filesystem::exists(ps2::os::path(python[0]), ec)) return say("A part of this program is missing: " + python[0] + "\nUnpack the whole download first."), 1;
-    if (!std::filesystem::exists(runner, ec) || !std::filesystem::exists(game / "disc.iso", ec)) {
+    const std::string version = first_line(root / "castaway" / "version");
+    const bool old = !version.empty() && first_line(runner.parent_path() / "ps2run.exe.version") != version;
+    if (old || !std::filesystem::exists(runner, ec) || !std::filesystem::exists(game / "disc.iso", ec)) {
         const int code = first_start(with({text(root / "castaway" / "first_start_windows.py")}), text(play / "setup.log"));
         if (code == 2) return 0;
         if (code != 0) return say("The window for the first start could not be opened."), 1;
@@ -540,6 +549,10 @@ int WINAPI WinMain(HINSTANCE, HINSTANCE, LPSTR, int) {
     // for graphics programs it meets for the first time
     SetEnvironmentVariableW(L"PS2_VU_CXX", (root / "tools" / "castaway" / "compiler" / "bin" / "clang++.exe").c_str());
     SetEnvironmentVariableW(L"PS2_TEX_PACK", (game / "buttons").c_str());
+    // shaderc_shared.dll, for Vulkan
+    std::wstring search(32768, L'\0');
+    search.resize(GetEnvironmentVariableW(L"PATH", search.data(), static_cast<DWORD>(search.size())));
+    SetEnvironmentVariableW(L"PATH", ((root / "tools" / "castaway" / "lib").wstring() + L";" + search).c_str());
     std::vector<std::string> command{text(runner), text(game / "patched" / "SLUS_216.64"), "--disc", text(game / "disc.iso")};
     if (std::find(options.begin(), options.end(), "--window") == options.end()) command.insert(command.end(), {"--window", "--fullscreen"});
     command.insert(command.end(), {"--game-dir", text(game), "--memcard", text(play / "castaway.ps2"), "--widescreen", "--patches", text(game / "patches.txt"),

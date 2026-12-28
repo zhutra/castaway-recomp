@@ -10,11 +10,22 @@ N=$ROOT/build/windows-names; mkdir -p "$N"
 for h in Windows.h ShlObj.h Psapi.h KnownFolders.h VersionHelpers.h WeakReference.h; do echo "#include <${h,,}>" > "$N/$h"; done
 [ -f "$B/build.ninja" ] || cmake -S "$ROOT" -B "$B" -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_TOOLCHAIN_FILE="$ROOT/cmake/win-x86_64-mingw.cmake" \
   "-DCMAKE_CXX_FLAGS=-mavx2 -ffp-contract=off -ffile-prefix-map=$ROOT=. -idirafter $N" -DPS2_GENERATED="$ROOT/build/stub" -DPS2_GS_PCSX2=ON -DPS2_REQUIRE_SDL2=ON -DPS2_LIVE_DEFAULT_CXX=clang++
+ninja -C "$B" build.ninja
 command=$(ninja -C "$B" -t commands ps2run.exe | grep -E -- '-o ps2run\.exe' | tail -1)
 objects=$(tr ' ' '\n' <<< "$command" | grep -E '^CMakeFiles/ps2run.dir/.*\.(o|obj|res)$')
 ninja -C "$B" -j "$JOBS" eerecomp vurecomp ps2runtime ps2pcsx2gs ps2firststart $objects
 
+S=$ROOT/build/shaderc-windows
+if [ ! -f "$S/shaderc_shared.dll" ]; then
+  cmake -S "$ROOT/third_party/shaderc" -B "$S/build" -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_TOOLCHAIN_FILE="$ROOT/cmake/win-x86_64-mingw.cmake" \
+    "-DCMAKE_C_FLAGS=-ffile-prefix-map=$ROOT=." "-DCMAKE_CXX_FLAGS=-ffile-prefix-map=$ROOT=." -DCMAKE_SHARED_LINKER_FLAGS=-static \
+    -DSHADERC_SKIP_TESTS=ON -DSHADERC_SKIP_EXAMPLES=ON -DSPIRV_SKIP_TESTS=ON -DSPIRV_WERROR=OFF
+  ninja -C "$S/build" -j "$JOBS" shaderc_shared
+  cp "$(find "$S/build/libshaderc" -name '*shaderc_shared.dll')" "$S/shaderc_shared.dll"; "$M/bin/llvm-strip" "$S/shaderc_shared.dll"
+fi
+
 mkdir -p "$OUT/bin" "$OUT/lib/host"
+cp "$S/shaderc_shared.dll" "$OUT/lib/"
 cp "$B/eerecomp.exe" "$B/vurecomp.exe" "$OUT/bin/"
 cp "$B/ps2firststart.exe" "$OUT/The Sims 2 Castaway.exe"
 "$M/bin/llvm-strip" "$OUT/bin/"*.exe "$OUT/The Sims 2 Castaway.exe"

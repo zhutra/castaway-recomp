@@ -30,6 +30,24 @@
 
 static u32 s_next_bad_shader_id = 1;
 
+static HMODULE ShaderCompiler()
+{
+	static const HMODULE module = LoadLibraryW(L"d3dcompiler_47.dll");
+	return module;
+}
+
+bool D3D::HasShaderCompiler()
+{
+	return ShaderCompiler() != nullptr;
+}
+
+HRESULT D3D::CreateBlob(SIZE_T size, ID3DBlob** blob)
+{
+	static const auto create = reinterpret_cast<decltype(&D3DCreateBlob)>(
+		reinterpret_cast<void*>(ShaderCompiler() ? GetProcAddress(ShaderCompiler(), "D3DCreateBlob") : nullptr));
+	return create ? create(size, blob) : E_NOTIMPL;
+}
+
 wil::com_ptr_nothrow<IDXGIFactory5> D3D::CreateFactory(bool debug)
 {
 	UINT flags = 0;
@@ -530,7 +548,14 @@ wil::com_ptr_nothrow<ID3DBlob> D3D::CompileShader(D3D::ShaderType type, D3D::Sha
 
 	wil::com_ptr_nothrow<ID3DBlob> blob;
 	wil::com_ptr_nothrow<ID3DBlob> error_blob;
-	const HRESULT hr = D3DCompile(code.data(), code.size(), "0", macros, nullptr, entry_point, target,
+	static const auto compile = reinterpret_cast<decltype(&D3DCompile)>(
+		reinterpret_cast<void*>(ShaderCompiler() ? GetProcAddress(ShaderCompiler(), "D3DCompile") : nullptr));
+	if (!compile)
+	{
+		Console.WriteLn("d3dcompiler_47.dll could not be loaded");
+		return {};
+	}
+	const HRESULT hr = compile(code.data(), code.size(), "0", macros, nullptr, entry_point, target,
 		debug ? flags_debug : flags_non_debug, 0, blob.put(), error_blob.put());
 
 	std::string error_string;

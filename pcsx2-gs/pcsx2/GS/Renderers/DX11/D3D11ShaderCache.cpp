@@ -280,7 +280,7 @@ wil::com_ptr_nothrow<ID3DBlob> D3D11ShaderCache::GetShaderBlob(D3D::ShaderType t
 		return CompileAndAddShaderBlob(key, shader_code, macros, entry_point);
 
 	wil::com_ptr_nothrow<ID3DBlob> blob;
-	HRESULT hr = D3DCreateBlob(iter->second.blob_size, blob.put());
+	HRESULT hr = D3D::CreateBlob(iter->second.blob_size, blob.put());
 	if (FAILED(hr) || std::fseek(m_blob_file, iter->second.file_offset, SEEK_SET) != 0 ||
 		std::fread(blob->GetBufferPointer(), 1, iter->second.blob_size, m_blob_file) != iter->second.blob_size)
 	{

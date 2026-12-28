@@ -55,6 +55,10 @@ namespace D3D
 	VendorID GetVendorID(IDXGIAdapter1* adapter);
 	GSRendererType GetPreferredRenderer();
 
+	// d3dcompiler_47.dll, loaded when it is needed: the program starts without it.
+	bool HasShaderCompiler();
+	HRESULT CreateBlob(SIZE_T size, ID3DBlob** blob);
+
 	// D3DCompiler wrapper.
 	enum class ShaderType
 	{

@@ -38,6 +38,12 @@ cp -r "$ROOT/third_party/wgpu-licenses" "$L/wgpu-native"
   echo
 } > "$OUT/SOURCE-CODE.txt"
 
+D=$ROOT/third_party/shaderc
+cp "$D/LICENSE" "$L/shaderc.txt"
+cp "$D/third_party/glslang/LICENSE.txt" "$L/glslang.txt"
+cp "$D/third_party/spirv-tools/LICENSE" "$L/SPIRV-Tools.txt"
+cp "$D/third_party/spirv-headers/LICENSE" "$L/SPIRV-Headers.txt"
+
 if [ "$SYSTEM" = windows ]; then
   cp "$G/3rdparty/winwil/LICENSE" "$L/wil.txt"
   cat "$G"/3rdparty/d3d12memalloc/{LICENSE,NOTICES}.txt > "$L/D3D12MemoryAllocator.txt"
@@ -48,16 +54,14 @@ if [ "$SYSTEM" = windows ]; then
   {
     echo "The compiler in program/tools is llvm-mingw 20260908, unchanged (LLVM and MinGW-w64). It also built the programs:"
     echo "  https://github.com/mstorsjo/llvm-mingw/tree/20260908"
+    echo "shaderc 2026.1 with glslang 16.2.0, SPIRV-Tools 2026.1 and SPIRV-Headers 1.4.341.0, from Ubuntu's source packages:"
+    echo "  https://launchpad.net/ubuntu/+source/shaderc/2026.1-1  https://launchpad.net/ubuntu/+source/glslang/16.2.0-2"
+    echo "  https://launchpad.net/ubuntu/+source/spirv-tools/2026.1-1  https://launchpad.net/ubuntu/+source/spirv-headers/1.6.1%2B1.4.341.0-1"
     echo "Python 3.13.16, unchanged: https://www.python.org/downloads/release/python-31316/"
   } >> "$OUT/SOURCE-CODE.txt"
   exit 0
 fi
 
-D=$ROOT/third_party/shaderc
-cp "$D/LICENSE" "$L/shaderc.txt"
-cp "$D/third_party/glslang/LICENSE.txt" "$L/glslang.txt"
-cp "$D/third_party/spirv-tools/LICENSE" "$L/SPIRV-Tools.txt"
-cp "$D/third_party/spirv-headers/LICENSE" "$L/SPIRV-Headers.txt"
 S=$ROOT/third_party/linux-sysroot U=$OUT/ubuntu
 mkdir -p "$U"
 one() {

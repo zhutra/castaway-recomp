@@ -13,5 +13,7 @@ cp "$ROOT"/scripts/{disc.py,pnach.py,mcformat.py} "$P/scripts/"
 cp -r "$ROOT/runtime/include" "$P/runtime/"
 cp -r "$TOOLS" "$P/tools/castaway"
 mv "$P/tools/castaway/The Sims 2 Castaway.exe" "$OUT/"
+cat "$P"/tools/castaway/bin/*.exe "$P"/tools/castaway/lib/*.a "$P"/tools/castaway/lib/host/* "$P/tools/castaway/lib/link.txt" \
+  "$P"/castaway/{castaway.pnach,entries.txt,vu1.txt,first_start_windows.py} "$P/scripts/pnach.py" | sha256sum | cut -d' ' -f1 > "$P/castaway/version"
 "$ROOT/castaway/licenses.sh" windows "$P/tools/castaway" "$OUT/licenses"
 "$ROOT/castaway/check_package.sh" "$OUT"
