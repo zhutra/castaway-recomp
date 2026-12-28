@@ -72,10 +72,9 @@ To update, unpack the new version into a **new** folder and copy your old `play`
 ## Credits
 
 🏗️ **The foundation**
-- [ps2-native-recomp](https://github.com/exoteric33/ps2-native-recomp) by exoteric33 and contributors
+- [ps2-native-recomp](https://github.com/exoteric33/ps2-native-recomp) by exoteric33
 - [ps2-web-recomp](https://github.com/snuri00/ps2-web-recomp) by Samir Nuri
 - [PCSX2](https://pcsx2.net) by the PCSX2 Dev Team (graphics)
-- [s2pets-recomp](https://github.com/zhutra/s2pets-recomp) (settings menu and first start)
 
 🧩 **The patches**
 - 60 FPS by Gabominated
