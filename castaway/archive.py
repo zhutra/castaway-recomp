@@ -50,7 +50,7 @@ def main():
         sys.exit(__doc__)
     here, there, out = (os.path.abspath(a) for a in sys.argv[1:])
     os.makedirs(out)
-    made = [os.path.join(out, NAME + "-Linux.tar.xz"), os.path.join(out, NAME + "-Windows.zip")]
+    made = [os.path.join(out, NAME + "-Linux-x86_64.tar.xz"), os.path.join(out, NAME + "-Windows-x64.zip")]
     linux(here, made[0])
     windows(there, made[1])
     with open(os.path.join(out, "SHA256SUMS.txt"), "w", newline="\n") as sums:

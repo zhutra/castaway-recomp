@@ -520,12 +520,22 @@ int WINAPI WinMain(HINSTANCE, HINSTANCE, LPSTR, int) {
     SDL_SetHintWithPriority(SDL_HINT_VIDEODRIVER, "windows", SDL_HINT_OVERRIDE);
     std::wstring self(32768, L'\0');
     self.resize(GetModuleFileNameW(nullptr, self.data(), static_cast<DWORD>(self.size())));
-    const std::filesystem::path top = std::filesystem::path(self).parent_path(), root = top / "program", game = root / "games" / "castaway", play = top / "play";
-    const std::filesystem::path runner = root / "build" / "native-castaway" / "ps2run.exe";
+    const std::filesystem::path top = std::filesystem::path(self).parent_path(), root = top / "program";
+    const auto variable = [](const wchar_t *name) {
+        std::wstring value(32768, L'\0');
+        value.resize(GetEnvironmentVariableW(name, value.data(), static_cast<DWORD>(value.size())));
+        return value;
+    };
+    std::filesystem::path given = variable(L"RECOMPLAUNCHER_DATA");
+    if (given.empty() && variable(L"RECOMPLAUNCHER") == L"1") given = top / "recompdata";
+    if (!given.empty()) given = std::filesystem::absolute(given);
+    const std::filesystem::path data = given.empty() ? root : given, game = data / "games" / "castaway", play = (given.empty() ? top : data) / "play";
+    const std::filesystem::path runner = data / "build" / "native-castaway" / "ps2run.exe";
     const auto text = [](const std::filesystem::path &p) { return ps2::os::utf8(p); };
     std::error_code ec;
+    SetEnvironmentVariableW(L"CASTAWAY_DATA", data.c_str());
     std::filesystem::create_directories(play, ec);
-    if (!std::filesystem::is_directory(play, ec)) return say("This folder can't be written to. Move the whole folder somewhere else, for example to Documents:\n" + text(top)), 1;
+    if (!std::filesystem::is_directory(play, ec)) return say("This folder can't be written to. Move the whole folder somewhere else, for example to Documents:\n" + text(given.empty() ? top : data)), 1;
     const std::vector<std::string> python{text(root / "tools" / "castaway" / "python" / "python.exe"), "-X", "utf8", "-B"};
     const auto with = [&](std::initializer_list<std::string> more) {
         std::vector<std::string> command = python;
@@ -549,10 +559,13 @@ int WINAPI WinMain(HINSTANCE, HINSTANCE, LPSTR, int) {
     // for graphics programs it meets for the first time
     SetEnvironmentVariableW(L"PS2_VU_CXX", (root / "tools" / "castaway" / "compiler" / "bin" / "clang++.exe").c_str());
     SetEnvironmentVariableW(L"PS2_TEX_PACK", (game / "buttons").c_str());
+    if (!given.empty()) {
+        SetEnvironmentVariableW(L"PS2_GS_CACHE", (data / "cache" / "gs-cache").c_str());
+        SetEnvironmentVariableW(L"PS2_VU_LIVE", (data / "cache" / "vu1-live").c_str());
+        SetEnvironmentVariableW(L"PS2_IOP_LIVE", (data / "cache" / "iop-live").c_str());
+    }
     // shaderc_shared.dll, for Vulkan
-    std::wstring search(32768, L'\0');
-    search.resize(GetEnvironmentVariableW(L"PATH", search.data(), static_cast<DWORD>(search.size())));
-    SetEnvironmentVariableW(L"PATH", ((root / "tools" / "castaway" / "lib").wstring() + L";" + search).c_str());
+    SetEnvironmentVariableW(L"PATH", ((root / "tools" / "castaway" / "lib").wstring() + L";" + variable(L"PATH")).c_str());
     std::vector<std::string> command{text(runner), text(game / "patched" / "SLUS_216.64"), "--disc", text(game / "disc.iso")};
     if (std::find(options.begin(), options.end(), "--window") == options.end()) command.insert(command.end(), {"--window", "--fullscreen"});
     command.insert(command.end(), {"--game-dir", text(game), "--memcard", text(play / "castaway.ps2"), "--widescreen", "--patches", text(game / "patches.txt"),

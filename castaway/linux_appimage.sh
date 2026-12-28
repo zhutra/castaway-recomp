@@ -14,15 +14,10 @@ echo "2fca8b443c92510f1483a883f60061ad09b46b978b2631c807cd873a47ec260d  $RUNTIME
 WORK=$(mktemp -d); trap 'rm -rf -- "$WORK"' EXIT
 APP=$WORK/app NAME=ts2-castaway-recompiled
 cp -r -- "$FROM" "$APP"
-P=$APP/program
-cat "$P"/tools/castaway/bin/{eerecomp,vurecomp} "$P"/tools/castaway/lib/*.a "$P"/tools/castaway/lib/host/* \
-  "$P"/castaway/{castaway.pnach,entries.txt,vu1.txt,first_start.sh} "$P/scripts/pnach.py" | sha256sum | cut -d' ' -f1 > "$P/castaway/version"
 cat > "$APP/AppRun" <<'START'
 #!/bin/bash
 HERE=$(dirname "$(readlink -f "$0")")
-export CASTAWAY_DATA=${RECOMPLAUNCHER_DATA:-${XDG_DATA_HOME:-$HOME/.local/share}/ts2-castaway-recompiled}
-export CASTAWAY_PLAY_DIR=$CASTAWAY_DATA/play CASTAWAY_HERE=1 \
-  PS2_GS_CACHE=$CASTAWAY_DATA/cache/gs-cache PS2_VU_LIVE=$CASTAWAY_DATA/cache/vu1-live PS2_IOP_LIVE=$CASTAWAY_DATA/cache/iop-live
+export CASTAWAY_DATA=${XDG_DATA_HOME:-$HOME/.local/share}/ts2-castaway-recompiled CASTAWAY_HERE=1
 exec "$HERE/The Sims 2 Castaway.sh" "$@"
 START
 chmod +x "$APP/AppRun"

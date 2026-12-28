@@ -21,15 +21,26 @@ def at(*parts):
     return os.path.join(ROOT, *parts)
 
 
-GAME, WORK, TOOLS = at("games", "castaway"), at("build", "first-start"), at("tools", "castaway")
-RUN = at("build", "native-castaway", "ps2run.exe")
+DATA = os.environ.get("CASTAWAY_DATA") or ROOT
+GAME, WORK, TOOLS = os.path.join(DATA, "games", "castaway"), os.path.join(DATA, "build", "first-start"), at("tools", "castaway")
+RUN = os.path.join(DATA, "build", "native-castaway", "ps2run.exe")
 CXX = os.path.join(TOOLS, "compiler", "bin", "clang++.exe")
 EERECOMP, VURECOMP = os.path.join(TOOLS, "bin", "eerecomp.exe"), os.path.join(TOOLS, "bin", "vurecomp.exe")
 PROGRAM = "SLUS_216.64"
 DISC = os.path.join(GAME, "disc.iso")
 HIDDEN, BELOW_NORMAL = 0x08000000, 0x00004000
-FLAGS = ("-DPS2_GPU -I../code -isystem ../../../runtime/include -mavx2 -ffp-contract=off -O3 -DNDEBUG -std=gnu++20 "
-         "-Wno-unused-label -Wno-unused-variable").split()
+
+
+def from_objects(*parts):
+    """A part of this program as seen from the objects folder, where the compiler runs."""
+    try:
+        return os.path.relpath(at(*parts), os.path.join(WORK, "objects")).replace("\\", "/")
+    except ValueError:
+        return at(*parts).replace("\\", "/")
+
+
+FLAGS = ["-DPS2_GPU", "-I../code", "-isystem", from_objects("runtime", "include"),
+         *"-mavx2 -ffp-contract=off -O3 -DNDEBUG -std=gnu++20 -Wno-unused-label -Wno-unused-variable".split()]
 
 
 def say(line):
@@ -213,7 +224,7 @@ def build():
     with concurrent.futures.ThreadPoolExecutor(jobs) as pool:
         list(pool.map(compile_one, names))
     with open(os.path.join(TOOLS, "lib", "link.txt")) as file:
-        link = file.read().split()
+        link = [from_objects(*word[9:].split("/")) if word.startswith("../../../") else word for word in file.read().split()]
     with open(os.path.join(objects, "objects.txt"), "w", newline="\n") as file:
         file.write("\n".join(name + ".o" for name in sorted(names)) + "\n")
     at_objects = link.index("@objects")
@@ -260,7 +271,7 @@ def main():
             os.makedirs(folder, exist_ok=True)
         held = lock()
     except OSError:
-        fail("Can't write to this folder: " + ROOT)
+        fail("Can't write to this folder: " + DATA)
     try:
         step(2)
         if not copied:

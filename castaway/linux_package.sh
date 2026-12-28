@@ -12,6 +12,14 @@ set -u
 TOP=$(cd "$(dirname "$(readlink -f "$0")")" && pwd)
 ROOT=$TOP; [ ! -d "$TOP/program/castaway" ] || ROOT=$TOP/program
 NAME=castaway
+if [ -n "${RECOMPLAUNCHER_DATA:-}" ]; then CASTAWAY_DATA=$RECOMPLAUNCHER_DATA
+elif [ "${RECOMPLAUNCHER:-}" = 1 ]; then CASTAWAY_DATA=$TOP/recompdata
+fi
+if [ -n "${CASTAWAY_DATA:-}" ]; then
+  mkdir -p "$CASTAWAY_DATA" && CASTAWAY_DATA=$(cd "$CASTAWAY_DATA" && pwd) || exit 1
+  export CASTAWAY_DATA PS2_GS_CACHE=$CASTAWAY_DATA/cache/gs-cache PS2_VU_LIVE=$CASTAWAY_DATA/cache/vu1-live PS2_IOP_LIVE=$CASTAWAY_DATA/cache/iop-live
+  CASTAWAY_PLAY_DIR=$CASTAWAY_DATA/play
+fi
 DATA=${CASTAWAY_DATA:-$ROOT}
 GAME=$DATA/games/$NAME
 RUN=$DATA/build/native-$NAME/ps2run
@@ -29,7 +37,8 @@ say() {
   elif command -v kdialog > /dev/null; then kdialog --title "$TITLE" --msgbox "$1" 2> /dev/null; fi
 }
 
-VERSION=$(cat castaway/version 2> /dev/null)
+VERSION=
+[ -z "${CASTAWAY_DATA:-}" ] || VERSION=$(cat castaway/version 2> /dev/null)
 if [ ! -x "$RUN" ] || [ ! -r "$GAME/disc.iso" ] || { [ -n "$VERSION" ] && [ "$(cat "$RUN.version" 2> /dev/null)" != "$VERSION" ]; }; then
   mkdir -p "$PLAY"
   setup=$ROOT/tools/castaway/bin/ps2firststart
@@ -61,5 +70,7 @@ cp buttons/{LB,RB,LT,RT}.png "$P/castaway/buttons/"
 cp "$ROOT"/scripts/{disc.py,pnach.py,mcformat.py} "$P/scripts/"
 cp -r "$ROOT/runtime/include" "$P/runtime/"
 cp -r "$TOOLS" "$P/tools/castaway"
+cat "$P"/tools/castaway/bin/{eerecomp,vurecomp} "$P"/tools/castaway/lib/*.a "$P"/tools/castaway/lib/host/* \
+  "$P"/castaway/{castaway.pnach,entries.txt,vu1.txt,first_start.sh} "$P/scripts/pnach.py" | sha256sum | cut -d' ' -f1 > "$P/castaway/version"
 "$ROOT/castaway/licenses.sh" linux "$P/tools/castaway" "$OUT/licenses"
 "$ROOT/castaway/check_package.sh" "$OUT"

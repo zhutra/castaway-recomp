@@ -90,7 +90,8 @@ if [ ! -r "$GAME/disc.iso" ]; then
   mv -- "$GAME/disc.iso.part" "$GAME/disc.iso" || fail "Can't write to $GAME"
 fi
 
-VERSION=$(cat "$ROOT/castaway/version" 2> /dev/null)
+VERSION=
+[ -z "${CASTAWAY_DATA:-}" ] || VERSION=$(cat "$ROOT/castaway/version" 2> /dev/null)
 if [ ! -x "$RUN" ] || { [ -n "$VERSION" ] && [ "$(cat "$RUN.version" 2> /dev/null)" != "$VERSION" ]; }; then
   step 3
   made_by=$(cat "$TOOLS"/bin/{eerecomp,vurecomp} "$TOOLS"/lib/*.a "$ROOT"/castaway/{castaway.pnach,entries.txt,vu1.txt,first_start.sh} "$ROOT/scripts/pnach.py" | sha256sum | cut -d' ' -f1)
