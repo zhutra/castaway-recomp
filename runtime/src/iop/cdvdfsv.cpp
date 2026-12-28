@@ -12,7 +12,6 @@
 #include <vector>
 
 namespace ps2::iop {
-// libs.cpp: a guest size that reaches past the end of memory is said there (rate-limited).
 void bad_span(const char *what, std::uint32_t address, std::uint64_t size, const char *outcome);
 }
 
@@ -20,8 +19,6 @@ namespace ps2::iop::kernel {
 
 namespace {
 
-// A read the EE asks for is cut to the sectors that reach the end of the memory it goes to (the last one may be partial, as before),
-// so a bad count does not ask the host for a buffer of up to 8 TB: up to the end of EE memory, or 2 MiB for the IOP (mirrored).
 std::uint32_t ee_sectors(std::uint32_t dst, std::uint32_t count) {
     const std::uint32_t most = (ps2::kRamSize - (dst & (ps2::kRamSize - 1)) + disc::kSector - 1) / disc::kSector;
     if (count <= most) return count;
@@ -36,7 +33,6 @@ std::uint32_t iop_sectors(std::uint32_t dst, std::uint32_t count) {
     return kMost;
 }
 
-// A name in EE memory, read byte by byte round the 32 MiB and at most `limit` long, so one without its 0 cannot run past g_ram.
 std::string ee_text(std::uint32_t a, std::size_t limit) {
     std::string s;
     for (std::size_t i = 0; i < limit; ++i) {
@@ -57,14 +53,10 @@ std::uint8_t bcd(int v) { return static_cast<std::uint8_t>(((v / 10) << 4) | (v 
 
 bool g_streaming = false;
 std::uint32_t g_stream_pos = 0;
-// The stream buffer the game set up with sceCdStInit (ps2sdk cdvdstm.c, command 5: the buffer's size in sectors and its number of banks);
-// not part of a save state (0 after loading one: sceCdStStat then answers kStreamBufferDefault until the game sets the stream up again).
 std::uint32_t g_stream_buffer = 0;
 std::uint32_t g_stream_banks = 0;
 constexpr std::uint32_t kStreamBufferDefault = 16;
 
-// sceCdStStat of a full buffer. cdvdstm.c fills one bank after the other and never the bank the reader is in, so a full buffer holds all
-// banks but one: (banks - 1) times the sectors of a bank.
 std::uint32_t stream_full() {
     if (!g_stream_buffer) return kStreamBufferDefault;
     if (g_stream_banks < 2) return g_stream_buffer;
@@ -110,9 +102,6 @@ void install_cdvdfsv() {
         }
         sif::complete_call(0x80000595u);
     });
-    // cdvdfsv's RPC threads (ps2sdk iop/cdvd/cdvdfsv cdvdfsv.c, AFL-2.0): one serves init (0x80000592), sceCdDiskReady (0x8000059A) and
-    // the S commands (0x80000593); one the file search (0x80000597) and the N commands (0x80000595), so a search or a poll that comes
-    // during a read waits until the read has ended; one 0x8000059C. Each thread takes one call after the other (sif.cpp, g_hle_waiting).
     constexpr std::uint32_t kInitThread = 0x80000592u, kNcmdThread = 0x80000595u;
     sif::register_hle_server(0x80000592u, [](std::uint32_t, std::uint32_t, std::uint32_t, std::uint32_t ret, std::uint32_t ret_size) {
         if (ret_size >= 16) set_ee32(ret + 12, 0xFF);
@@ -121,7 +110,6 @@ void install_cdvdfsv() {
     sif::register_hle_server(0x80000593u, [](std::uint32_t method, std::uint32_t args, std::uint32_t, std::uint32_t ret, std::uint32_t ret_size) {
         switch (method) {
         case 0x01: {
-            // in Japan time (UTC+9) as the console's clock chip keeps it, the whole date shifted (cdvd.cpp write_clock)
             const std::time_t t = static_cast<std::time_t>(rtc_seconds() + 9 * 3600);
             const std::tm *tm = std::gmtime(&t);
             if (!tm) { set_ee32(ret, 0); break; }
@@ -139,8 +127,6 @@ void install_cdvdfsv() {
         }
         case 0x03: set_ee32(ret, 0x14); break;
         case 0x04: set_ee32(ret, cd_error()); break;
-        // sceCdTrayReq(mode, &traychk): EE sends `mode` at args+0 (SCECdTrayCheck = 2) and receives {result, traychk}.
-        // Share cdvdman's tray_check flag so whichever side checks first after boot/reset observes 1 once, then 0.
         case 0x05: {
             const std::uint32_t traycnt = cd_tray_req(ee32(args));
             set_ee32(ret, 1);
@@ -166,9 +152,6 @@ void install_cdvdfsv() {
         const std::uint32_t sector = ee32(args), dst = ee32(args + 8);
         std::uint32_t count = ee32(args + 4);
         if (g_trace_hle) std::fprintf(stderr, "[cdvdfsv] N 0x%X sector %u count %u to 0x%08X\n", method, sector, count, dst);
-        // Every command that reaches the drive starts with no error (ps2sdk cdvdman.c, cdvdman_send_ncmd, AFL-2.0): all but "is the disc
-        // ready" (0xE) and the stream's calls that only look, stop or set up its buffer. A stream read is served from sectors the IOP has
-        // already, so a sceCdBreak meanwhile does not take them away; the reads (1, 0xD) then write nothing, and still get their end.
         if (const std::uint32_t cmd = method == 0x09 ? ee32(args + 12) : 1u; method != 0x0E && cmd != 3 && cmd != 5 && cmd != 6) cd_clear_error();
         switch (method) {
         case 0x01:
@@ -199,9 +182,6 @@ void install_cdvdfsv() {
             case 3: g_streaming = false; set_ee32(ret, 1); return true;
             case 4: case 9: g_stream_pos = sector; set_ee32(ret, 1); return true;
             case 5: g_stream_buffer = sector; g_stream_banks = count; set_ee32(ret, 1); return true;
-            // sceCdStStat: how many sectors the stream buffer holds now (ps2sdk cdvdstm.c, command 6: the filled banks times the sectors
-            // per bank). The disc is always ahead here, so a started stream has its buffer full, a stopped one nothing.
-            // This used to answer the lbn field of the call, which is 0, so a game waiting for data in the buffer waited for ever.
             case 6: set_ee32(ret, g_streaming ? stream_full() : 0u); return true;
             default: set_ee32(ret, 1); return true;
             }
@@ -219,16 +199,12 @@ void install_cdvdfsv() {
             return true;
         }
     }, kNcmdThread);
-    // The old EE library's power-off server: its call 1 waits for the console to be switched off, which never happens here, so it is held
-    // for good and must not keep later calls waiting.
     sif::register_hle_server(0x80000596u, [](std::uint32_t method, std::uint32_t, std::uint32_t, std::uint32_t, std::uint32_t) {
         return method != 0x01;
     }, sif::kHleNoQueue);
     sif::register_hle_server(0x80000597u, [](std::uint32_t, std::uint32_t args, std::uint32_t size, std::uint32_t ret, std::uint32_t) {
         const std::uint32_t offset = size == 0x124 ? 0x20u : 0x24u;
         const std::string path = ee_text((args & (ps2::kRamSize - 1)) + offset, 1024);
-        // The 0x12C packet (ps2sdk libcdvd-rpc.h cdvdfsv_rpc4_sz12c_inpacket_t: file, attributes, path, EE address, layer) is
-        // sceCdLayerSearchFile; the newer EE library's sceCdSearchFile sends it too, with layer 0. The smaller packets have no layer.
         const int layer = size == 0x12C ? static_cast<int>(ee32(args + 0x128)) : 0;
         const auto entry = disc::find(path, layer);
         if (entry) {

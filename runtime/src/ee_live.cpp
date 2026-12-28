@@ -2,7 +2,6 @@
 
 #ifdef __EMSCRIPTEN__
 
-// The browser build has no compiler to call: code the build does not know still stops the game there.
 namespace ps2::ee::live {
 void start(const std::string &, const std::string &, const std::string &) {}
 void start(std::span<const std::uint8_t>, const std::string &, const std::string &) {}
@@ -15,7 +14,7 @@ void drain_misses() {}
 void program_changed(std::span<const std::uint8_t>, const std::string &) {}
 void boot_program_runs() {}
 void frame_tick() {}
-}  // namespace ps2::ee::live
+}
 
 #else
 
@@ -57,12 +56,10 @@ void frame_tick() {}
 #include <unordered_set>
 #include <vector>
 
-// The headers the generated code includes, embedded in the runner (cmake/embed.cmake) so the library is compiled against exactly the
-// layouts this runner has, whatever sits next to it.
 extern const char kLiveHdrCpu[], kLiveHdrFpu[], kLiveHdrVu[], kLiveHdrMemory[], kLiveHdrMmi[], kLiveHdrGenerated[], kLiveHdrEeLiveAbi[];
 
 namespace ps2 {
-std::string dispatch_stats_line();   // dispatch.cpp, PS2_DISPATCH_STATS=1
+std::string dispatch_stats_line();
 }
 
 namespace lb = ::ps2::live;
@@ -72,181 +69,156 @@ namespace ps2::ee::live {
 
 namespace {
 
-// Bump when recomp/codegen.cpp or recomp/analysis.cpp change what they write for the same code in a way the headers do not show: an
-// old library would otherwise still be loaded (the cache also drops libraries of another runner version by the stamp).
-constexpr const char *kGeneratorVersion = "ee-live 7";   // 7: epoch-cached full soft checks on live sparse code
+constexpr const char *kGeneratorVersion = "ee-live 7";
 
 using Clock = lb::Clock;
 
-// A window translated in the background (frame_tick): made by the worker thread from a copy of the window, switched in by the emulation
-// thread.
 enum JobState { kQueued, kRunning, kBuilt, kFailed, kCancelled };
 
 struct BgJob {
     std::uint32_t base = 0;
-    std::string name;                     // window_name() of the image
-    std::vector<std::uint8_t> image;      // the window as it was when its content settled
-    std::uint64_t frame = 0;              // the frame it was queued in
+    std::string name;
+    std::vector<std::uint8_t> image;
+    std::uint64_t frame = 0;
     Clock::time_point queued = Clock::now();
     std::atomic<int> state{kQueued};
-    std::atomic<bool> urgent{false};      // the game waits for it: the compilers go to normal priority
-    std::atomic<bool> cancel{false};      // the window changed under it: end the build, nobody wants the result
-    bool quick = false;                   // built with little optimisation (State::quick_flags): the game may be about to wait for it
-    bool upgrade = false;                 // the window has a quick library already: this one is the same code with the normal flags
-    bool sparse = false;                  // a loaded program (not a window): checked by the first words of its functions
-    std::vector<std::uint32_t> candidates;   // pointers into the image that were found in memory when the quick library was made
-    std::vector<std::uint32_t> entries;      // the entry points the quick library was made from (the worker adds the ones it found itself)
-    std::set<std::uint32_t> accepted;        // the entries that turned out to be code (filled in by the worker)
-    std::set<std::uint32_t> quick_accepted;  // an upgrade: what the quick library of this image serves, which this library must cover too
-    // translate_missing_async: the game continues while the worker builds from a snapshot. A change to data in the
-    // window does not invalidate the result. The library checks its code against memory when entered.
+    std::atomic<bool> urgent{false};
+    std::atomic<bool> cancel{false};
+    bool quick = false;
+    bool upgrade = false;
+    bool sparse = false;
+    std::vector<std::uint32_t> candidates;
+    std::vector<std::uint32_t> entries;
+    std::set<std::uint32_t> accepted;
+    std::set<std::uint32_t> quick_accepted;
     bool miss = false;
-    bool focused = false;                 // only what the entry points reach (the window was translated as a whole before)
-    bool region = false;                  // code of the program itself
+    bool focused = false;
+    bool region = false;
     std::uint32_t miss_pc = 0;
-    std::vector<std::uint32_t> served;    // region, or a window mostly_known: calls that something translated serves already
-    // The upgrade of a quick library of the program functions that an image calls (translate_program_calls): how many functions, the
-    // stretch of the program that is code (LiveRequest::text_begin, text_end) as the quick library had it, the calls that something
-    // translated served already.
+    std::vector<std::uint32_t> served;
     std::size_t calls = 0;
     std::uint32_t text_begin = 0, text_end = 0;
-    fs::path marker;                      // an upgrade of such a library or of a loaded image's: its marker in the cache (write_upgrade_marker)
-    // Filled in by the worker before the state turns kBuilt or kFailed.
+    fs::path marker;
     fs::path library;
     std::string error;
-    bool no_code = false;                 // the window holds no code (data): nothing to translate, not a failure
+    bool no_code = false;
     lb::Timing timing;
-    double seconds = 0;                   // the worker's time on it
+    double seconds = 0;
     std::size_t code = 0, files = 0, entry_points = 0, static_calls = 0, known_entries = 0;
 };
 
-// What frame_tick knows of one code window.
 struct Watch {
     std::uint64_t hash = 0;
     std::uint32_t extent = 0;
-    int stable = 0;                       // how many checks in a row saw the same content
-    bool handled = false;                 // this content was looked at already (a job was made, or none was needed)
-    int jobs = 0;                         // background jobs made for this window so far
+    int stable = 0;
+    bool handled = false;
+    int jobs = 0;
 };
 
-// A view of a translated module (reuse, below): its code, fewer entries, fewer check words. Never freed: the dispatcher points at it.
 struct View {
-    std::string name;                         // the module's name with "~reuse<n>"
-    std::string source;                       // the image name of the module it was made from
+    std::string name;
+    std::string source;
     std::uint32_t base = 0;
     int rank = 0;
-    std::vector<std::uint32_t> checks;        // {offset, word} pairs, as ModuleInfo::checks
+    std::vector<std::uint32_t> checks;
     std::vector<ps2::UnitInfo> units;
-    std::deque<std::vector<std::uint16_t>> tables;   // the entry tables that serve fewer entries than the module's own
+    std::deque<std::vector<std::uint16_t>> tables;
     ps2::ModuleInfo info{};
-    std::size_t entries = 0, of = 0;          // entries served, of the module's
+    std::size_t entries = 0, of = 0;
 };
 
 struct State {
-    std::vector<std::uint8_t> program;  // ELF bytes, also available without an external boot file
-    fs::path cache;         // ee-live: the libraries
-    fs::path game_dir;      // the folder port.sh made, or empty (entries.txt, overlays\)
-    bool told_unpacked = false;   // file_has_code: said once
+    std::vector<std::uint8_t> program;
+    fs::path cache;
+    fs::path game_dir;
+    bool told_unpacked = false;
     fs::path compiler;
-    std::vector<std::uint32_t> windows;   // bases of the code windows of the program
-    std::vector<std::uint32_t> window_caps;   // how far an image in each of them may reach (recomp::window_cap)
-    std::vector<std::pair<std::uint32_t, std::uint32_t>> segments;   // the code the program itself has: {address, size}
-    std::vector<std::pair<std::uint32_t, std::uint32_t>> file_segments;   // everything the executable's file fills, code or data: {address, size in memory}
+    std::vector<std::uint32_t> windows;
+    std::vector<std::uint32_t> window_caps;
+    std::vector<std::pair<std::uint32_t, std::uint32_t>> segments;
+    std::vector<std::pair<std::uint32_t, std::uint32_t>> file_segments;
     std::uint64_t stamp = 0;
     std::vector<std::string> flags;
-    std::vector<std::string> quick_flags; // for the first translation of a window, which the game waits for: fast to compile, slower code
-    bool two_step = false;                // quick_flags differ from flags: such a library is followed by one made with flags, in the background
-    std::set<std::string> fast;           // window images whose whole library is a quick one, still to be made again (marker files)
-    std::set<std::string> reused_upgrades;  // rank-0 source modules already queued for a background -O1 upgrade on reuse
-    // Quick libraries whose upgrade an earlier run did not finish (markers in the cache, write_upgrade_marker): those of program functions
-    // an image calls, and those of loaded images. They are made again with the normal flags in the background (queue_pending_upgrades).
-    // Emulation thread only.
+    std::vector<std::string> quick_flags;
+    bool two_step = false;
+    std::set<std::string> fast;
+    std::set<std::string> reused_upgrades;
     struct PendingUpgrade {
         fs::path marker;
-        std::string name;                 // a loaded image: window_name() of it; empty for program functions an image calls
-        std::vector<std::uint8_t> image;  // a loaded image: its bytes, so that the upgrade need not wait until the game has loaded it again
-        bool focused = false;             // a loaded image: the library has only what its entry points reach
+        std::string name;
+        std::vector<std::uint8_t> image;
+        bool focused = false;
         std::uint32_t base = 0, size = 0, text_begin = 0, text_end = 0;
         std::size_t count = 0;
-        std::vector<std::pair<std::uint32_t, std::uint32_t>> words;   // {entry, the instruction word it had}
+        std::vector<std::pair<std::uint32_t, std::uint32_t>> words;
         std::vector<std::uint32_t> candidates, served;
         std::set<std::uint32_t> accepted;
     };
     std::vector<PendingUpgrade> pending;
-    // Quick libraries of loaded images that have neither a better one nor a marker (made before there were markers, or the run ended before
-    // it wrote one): {the module, how many looks in a row found it in place}. Emulation thread only.
     std::vector<std::pair<const ps2::ModuleInfo *, int>> unmarked;
-    std::atomic<int> priority_work{0};    // stops and background builds the game may wait for: the builds that only improve code hold back meanwhile
-    std::size_t jobs = 4;                 // compiler processes at a time for a background build
-    std::size_t jobs_now = 4;             // for a build the game waits for: every processor thread there is
+    std::atomic<int> priority_work{0};
+    std::size_t jobs = 4;
+    std::size_t jobs_now = 4;
     bool keep_work = false;
-    bool ready = false;     // a compiler was found and the cache folder is usable: misses can be translated
-    bool headers = false;   // under prep_mutex
+    bool ready = false;
+    bool headers = false;
     int failures = 0;
-    std::set<std::uint32_t> failed;       // addresses that were tried and did not work: not again
-    std::map<std::string, std::string> overlay_kept;   // image name -> the image in overlays\ that stands for it (itself, or a near copy that was there before)
-    bool overlay_limit_said = false;      // the log line about the overlay limits was written
-    std::set<std::string> whole;          // window images that were translated as a whole (marker files in the cache): later misses translate only what they reach
-    std::unordered_set<const UnitInfo *> whole_units;  // units pointers of modules loaded from whole (non-focused) libraries; excludes focused libraries sharing an image name
-    std::unique_ptr<recomp::StaticProgram> program_analysis;   // built at the first translation, for the calls into a window (under prep_mutex)
-    // A program the boot program started (LoadExecPS2, ExecPS2) is "the program" from then on. The boot program's ELF is
-    // kept to switch back; an analysis of a program left behind is kept alive (another thread may still read it) but not used.
+    std::set<std::uint32_t> failed;
+    std::map<std::string, std::string> overlay_kept;
+    bool overlay_limit_said = false;
+    std::set<std::string> whole;
+    std::unordered_set<const UnitInfo *> whole_units;
+    std::unique_ptr<recomp::StaticProgram> program_analysis;
     std::vector<std::uint8_t> boot_program;
-    std::string program_module;           // empty: the boot program runs; else the build's module name of the running program (under prep_mutex)
-    std::uint32_t program_base = 0;       // where that module starts (the lowest executable segment), for its entries.txt lines
+    std::string program_module;
+    std::uint32_t program_base = 0;
     std::vector<std::unique_ptr<recomp::StaticProgram>> retired;
     std::vector<std::uint32_t> main_entries;
     bool analysed = false;
-    std::size_t libraries = 0;            // loaded from the cache or made in this run
+    std::size_t libraries = 0;
     Clock::time_point began = Clock::now();
-    std::atomic<std::uint64_t> log_frame{0};   // workers must not read the emulation thread's frame counter
+    std::atomic<std::uint64_t> log_frame{0};
 
-    // Background translation of settled windows. Everything here but what is marked is used by the emulation thread only.
-    bool background = true;               // PS2_EE_LIVE_BG=0 switches it off
-    bool verbose = false;                 // PS2_EE_LIVE_VERBOSE=1: one line for every window that settles
-    std::vector<Watch> watch;             // one per window
+    bool background = true;
+    bool verbose = false;
+    std::vector<Watch> watch;
     std::uint32_t tick = 0;
-    std::vector<std::shared_ptr<BgJob>> active;   // queued, running, or finished and not yet taken
-    std::set<std::string> bg_seen;        // image names a job was made for (not again)
-    struct Started {                      // a window a job was made for: its 16 KiB units, so that a window inside it is not translated again
+    std::vector<std::shared_ptr<BgJob>> active;
+    std::set<std::string> bg_seen;
+    struct Started {
         std::uint32_t base = 0, size = 0;
         std::vector<std::uint64_t> units;
     };
     std::vector<Started> started;
     int bg_failures = 0;
-    std::uint64_t looks = 0, look_us = 0, look_max_us = 0;   // the cost of frame_tick's look at the windows
-    std::mutex mutex;                     // guards queue, done, worker_started
+    std::uint64_t looks = 0, look_us = 0, look_max_us = 0;
+    std::mutex mutex;
     std::condition_variable wake;
     std::deque<std::shared_ptr<BgJob>> queue;
     std::vector<std::shared_ptr<BgJob>> done;
     std::atomic<std::size_t> done_count{0};
     bool worker_started = false;
-    bool priority_worker = true;          // PS2_EE_LIVE_PRIORITY_WORKER=0 turns off the worker that never takes an improving build (the old behaviour)
-    bool priority_worker_started = false; // under mutex
-    bool miss_worker_started = false;     // a worker for misses, so that a build that only improves code does not hold them up
+    bool priority_worker = true;
+    bool priority_worker_started = false;
+    bool miss_worker_started = false;
     std::atomic<int> worker_busy{0};
     std::atomic<bool> quitting{false};
-    std::mutex prep_mutex;                // the headers in the cache and the program analysis: made once, by whoever needs them first
-    std::mutex generate_mutex;            // the translator is used by one thread at a time
-    std::thread prepare;                  // reads the program ahead of the first window translation (prepare_in_background)
-    bool prepare_started = false;         // emulation thread only
+    std::mutex prep_mutex;
+    std::mutex generate_mutex;
+    std::thread prepare;
+    bool prepare_started = false;
     std::atomic<bool> prepare_done{false};
-    bool end_asked = false;               // stop_at_run_end was called (the thread that ends the run)
-    std::set<std::uint32_t> async_pcs;    // misses a background build was started for and has not finished (emulation thread only)
-    std::map<std::uint32_t, int> async_tries;   // builds started for misses, by image base: a window that keeps changing is not chased
+    bool end_asked = false;
+    std::set<std::uint32_t> async_pcs;
+    std::map<std::uint32_t, int> async_tries;
     std::uint64_t async_misses = 0, async_jobs = 0;
-    // Reuse: views of translated modules for code that memory holds again under another image name. Emulation thread only.
-    // PS2_EE_LIVE_REUSE=0 turns it off; 1 is the first reuse only (a jr can go to any entry of its unit, a whole window is translated at
-    // a miss unless a view serves nearly all of an earlier translation); 2, the default, adds jr switches bounded by their jump tables and
-    // a short translation of only what is missing after a reuse that serves part of a window.
     int reuse = 2;
     std::deque<std::unique_ptr<View>> views;
     bool views_full_said = false;
 };
 
-State *g = nullptr;  // never freed: a compile may still be running while the process ends
+State *g = nullptr;
 
-// One write per line, so that lines of two threads do not mix.
 void say(const char *format, auto... args) {
     char text[4096];
     const int n = std::snprintf(text, sizeof text, "[ee-live +%.1fs f%llu] ", lb::seconds_since(g->began), static_cast<unsigned long long>(g->log_frame.load(std::memory_order_relaxed)));
@@ -276,7 +248,6 @@ EeLiveHost &host() {
     return h;
 }
 
-// Loads one library of the cache and adds its modules to the ones the game has. False when it is not usable.
 bool load_library(const fs::path &path, std::size_t &modules, int rank, bool whole = false, std::vector<const ModuleInfo *> *loaded = nullptr) {
     void *library = lb::open_library(path);
     if (!library) return false;
@@ -284,12 +255,11 @@ bool load_library(const fs::path &path, std::size_t &modules, int rank, bool who
     using InitFn = const ModuleInfo *(*)(const EeLiveHost *, std::uint32_t *);
     const auto stamp = reinterpret_cast<StampFn>(lb::find_symbol(library, "ps2_ee_live_stamp"));
     const auto init = reinterpret_cast<InitFn>(lb::find_symbol(library, "ps2_ee_live_init"));
-    if (!stamp || !init || stamp() != g->stamp) return false;  // stays loaded: it cannot be unloaded safely, and it is rare
-    crash::note_live_library(crash::Thread::LiveEe, reinterpret_cast<const void *>(init));  // a crash in it is named as live game code
+    if (!stamp || !init || stamp() != g->stamp) return false;
+    crash::note_live_library(crash::Thread::LiveEe, reinterpret_cast<const void *>(init));
     std::uint32_t n = 0;
     const ModuleInfo *table = init(&host(), &n);
     if (!table || !n) return false;
-    // Checks of the entries that only a guess found (recomp::HeadChecks): a library from before them has no such function.
     using SoftFn = const std::uint32_t *(*)(std::uint32_t, std::uint32_t *);
     const auto soft_of = reinterpret_cast<SoftFn>(lb::find_symbol(library, "ps2_ee_live_soft"));
     std::vector<ps2::SoftChecks> soft(n);
@@ -315,8 +285,6 @@ bool is_cache_library(const fs::path &p, std::string &prefix) {
     return true;
 }
 
-// The memory the image in the window at base takes up now: window_extent with that window's cap from the executable (a window that
-// is not one of the program's, such as loaded code found without a segment, keeps the default cap).
 std::uint32_t extent_at(std::uint32_t base) {
     for (std::size_t i = 0; i < g->windows.size(); ++i)
         if (g->windows[i] == base) return recomp::window_extent(g_ram, kRamSize, base, g->window_caps[i]);
@@ -328,17 +296,6 @@ std::vector<std::uint8_t> read_file(const fs::path &p) {
     return std::vector<std::uint8_t>((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
 }
 
-// The captured windows in overlays\ are bounded, because the next build of the game translates every one of them. A window whose
-// code shares its memory with data that keeps changing (Tekken 5 at 0x00488000: the loaded game's own tables) gets a new name, the
-// CRC-32 of its content, at nearly every miss, and 1400 images of 256 KiB (374 MB) were written in a few runs. The rules:
-//  - an image that differs from one already there in at most 1/16 of its words is the same code with other data: that image stands
-//    for it (and is marked as just used), nothing is written, and the entry points go under the name of the one that is kept;
-//  - at most kOverlaysPerBase images per window address, kOverlaysTotal in all, kOverlayBytes together. Past a limit the images
-//    used least recently (by the time of the file) go: the folder keeps what the latest plays needed.
-// 8 per address is enough for a game that loads one image per area into the same window (Silent Hill 2: a handful of areas a
-// session), 32 in all and 16 MiB hold several windows at 256 KiB each, and the build analyses every image once: 32 stay quick.
-// scripts/windows.py (capture and trim) uses the same numbers and the same rule for a folder that is too full from before.
-// PS2_EE_LIVE_OVERLAYS=<total> lowers the total (a test of the limit).
 constexpr std::size_t kOverlaysPerBase = 8, kOverlaysTotal = 32;
 constexpr std::uint64_t kOverlayBytes = 16u << 20;
 
@@ -350,7 +307,6 @@ struct SavedOverlay {
     fs::file_time_type time;
 };
 
-// <8 hex digits>_<8 hex digits>.bin: the names the runner and windows.py make (eerecomp reads other names too; those are left alone).
 bool overlay_file(const fs::path &p, std::string &name, std::uint32_t &base) {
     name = ps2::os::utf8(p.stem());
     if (p.extension() != ".bin" || name.size() != 17 || name[8] != '_') return false;
@@ -374,7 +330,6 @@ std::vector<SavedOverlay> list_overlays(const fs::path &dir) {
     return all;
 }
 
-// The same code with other data: at most 1/16 of the words differ (a different length counts as different words).
 bool near_duplicate(const std::vector<std::uint8_t> &a, const std::vector<std::uint8_t> &b) {
     const std::size_t common = std::min(a.size(), b.size()) / 4, longest = std::max(a.size(), b.size()) / 4;
     std::size_t different = longest - common;
@@ -383,7 +338,6 @@ bool near_duplicate(const std::vector<std::uint8_t> &a, const std::vector<std::u
     return different * 16 <= longest;
 }
 
-// Removes the images past the limits, least recently used first; `keep` is never removed.
 void trim_overlays(std::vector<SavedOverlay> all, const std::string &keep) {
     static const std::size_t total_limit = [] {
         const std::string v = ps2::os::env("PS2_EE_LIVE_OVERLAYS");
@@ -415,7 +369,6 @@ void trim_overlays(std::vector<SavedOverlay> all, const std::string &keep) {
     }
 }
 
-// Saves a captured window image, or finds the saved one that stands for it; returns the name it is saved under.
 std::string save_overlay(const fs::path &dir, const std::string &name, std::uint32_t base, const std::vector<std::uint8_t> &image) {
     std::error_code error;
     const auto touch = [&](const fs::path &f) { fs::last_write_time(f, fs::file_time_type::clock::now(), error); };
@@ -451,9 +404,6 @@ std::string save_overlay(const fs::path &dir, const std::string &name, std::uint
 
 const recomp::StaticProgram *current_analysis();
 
-// Does the program's file have the code that memory has at `entry` of this image? Not when a packed loader unpacked the game over itself:
-// the next build translates the file, so an entry point noted there would become a translation of the packed bytes, served in place of
-// the game's code (issue #127, WRC 4: it played until it was built again, and then stopped at every start).
 bool file_has_code(const std::vector<std::uint8_t> &image, std::uint32_t base, std::uint32_t entry) {
     const recomp::StaticProgram *analysis = current_analysis();
     if (!analysis) return true;
@@ -466,16 +416,12 @@ bool file_has_code(const std::vector<std::uint8_t> &image, std::uint32_t base, s
         const auto file = analysis->word(entry + 4 * k);
         other += !file || *file != now;
     }
-    return other < 2;   // one changed word is a game that patches itself
+    return other < 2;
 }
 
-// Puts what was found where port.sh keeps it, when the game folder has them: the entry point in entries.txt and the captured window
-// in overlays\, so that the next build of the game translates it ahead of time (scripts/windows.py capture does the same).
 void remember(const std::string &name, std::uint32_t base, const std::vector<std::uint8_t> &image, const std::vector<std::uint32_t> &entries, bool program) {
-    // (base is changed below for the entries of a started program)
     if (g->game_dir.empty()) return;
     std::error_code error;
-    // The image that stands for this one in overlays\ (itself unless a near copy was saved before): entries go under its name.
     std::string kept = name;
     const fs::path overlays = g->game_dir / "overlays";
     if (!program && fs::is_directory(overlays, error)) {
@@ -487,7 +433,6 @@ void remember(const std::string &name, std::uint32_t base, const std::vector<std
     if (fs::is_regular_file(entries_file, error)) {
         std::set<std::uint32_t> known;
         const recomp::Entries have = recomp::read_entries(ps2::os::utf8(entries_file));
-        // A program the boot program started is a module of the build (port.sh, --programs): its entries are offsets under its name.
         const bool started = program && !g->program_module.empty();
         if (started) {
             kept = g->program_module;
@@ -505,12 +450,11 @@ void remember(const std::string &name, std::uint32_t base, const std::vector<std
             }
             if (!known.insert(program && !started ? entry : entry - base).second) continue;
             char token[96];
-            if (program && !started) std::snprintf(token, sizeof token, "%x\n", entry);   // an entry point of the program itself
+            if (program && !started) std::snprintf(token, sizeof token, "%x\n", entry);
             else std::snprintf(token, sizeof token, "%s:%x\n", kept.c_str(), entry - base);
             text += token;
         }
         if (!text.empty()) {
-            // The file ends with a newline in the way port.sh writes it; if some other tool left it without, start a new line.
             bool needs_newline = false;
             if (std::ifstream in(entries_file, std::ios::binary | std::ios::ate); in && in.tellg() > 0) {
                 in.seekg(-1, std::ios::end);
@@ -523,9 +467,6 @@ void remember(const std::string &name, std::uint32_t base, const std::vector<std
     }
 }
 
-// ---------------------------------------------------------------------------------------------------------------- building
-
-// What building one library gave. `why` is empty when the reason was already said (the compiler's own messages).
 struct Built {
     bool ok = false;
     fs::path library;
@@ -536,8 +477,6 @@ struct Built {
     std::string why;
 };
 
-// The analysis of the program itself (about half a second for a big game), made once: by whoever needs it first, or ahead of time by
-// the thread prepare_in_background() starts. Everything that needs it waits for the lock.
 void ensure_analysis() {
     std::error_code error;
     std::lock_guard lock(g->prep_mutex);
@@ -549,7 +488,7 @@ void ensure_analysis() {
         else if (const auto it = have.modules.find(g->program_module); it != have.modules.end())
             for (const std::uint32_t off : it->second) g->main_entries.push_back(g->program_base + off);
     }
-    if (g->program.empty()) return;   // code a program put in memory: there is no file to analyse
+    if (g->program.empty()) return;
     try {
         g->program_analysis = std::make_unique<recomp::StaticProgram>(recomp::Image::load(g->program), g->main_entries);
     } catch (const std::exception &e) {
@@ -557,25 +496,17 @@ void ensure_analysis() {
     }
 }
 
-// The analysis of the program that runs now, or null. The pointer stays valid for good (a program change retires it, never frees it).
 const recomp::StaticProgram *current_analysis() {
     ensure_analysis();
     std::lock_guard lock(g->prep_mutex);
     return g->program_analysis.get();
 }
 
-// How far code_stretch looks from a miss, each way. The stretch only bounds where pointers in memory may name a function (they must also
-// follow a return and decode as code); what is translated is what those functions reach, not the stretch.
 constexpr std::uint32_t kStretchReach = 0x20000;
-constexpr std::uint32_t kStretchZeros = 16;   // more zero words in a row than padding between functions: the code ends there
+constexpr std::uint32_t kStretchZeros = 16;
 
-// The stretch of code around `pc` inside [lo, hi), for a miss in the program's own code outside the stretch the build's analysis reached
-// (a list of start-up routines the build never saw, issue 147: one stop per routine). It runs word by word both ways from the miss while
-// the words decode as instructions, and ends at the first one that does not (a float, text, a table) or at a long run of zeros, at most
-// kStretchReach each way. Its end is the last return (and delay slot) before that, so a function cut off by the cap is not taken.
 std::pair<std::uint32_t, std::uint32_t> code_stretch(std::uint32_t pc, const recomp::LiveRequest &request) {
     constexpr std::uint32_t kJrRa = 0x03E00008u;
-    // Also called on the worker. Use exactly the snapshot it will translate, never the running game's RAM.
     const auto lo = request.base;
     const auto hi = lo + static_cast<std::uint32_t>(request.image.size());
     const auto word = [&](std::uint32_t at) {
@@ -602,15 +533,12 @@ std::pair<std::uint32_t, std::uint32_t> code_stretch(std::uint32_t pc, const rec
     return {begin, std::max(end, pc + 4)};
 }
 
-// The code of the program for a translation of its own segment (limit_to_new_code): the stretch its analysis reached, the rest of the
-// segment is data. A miss outside that stretch brings the code around it in too (code_stretch), so that the pointers in memory to its
-// neighbours count: a list of start-up routines then comes in one stop, not one stop per routine.
 void program_code_range(recomp::LiveRequest &request, const std::vector<std::uint32_t> &misses) {
     const recomp::StaticProgram *analysis = current_analysis();
     if (!analysis) return;
     auto [begin, end] = analysis->code_range();
     if (begin >= end) return;
-    static const bool no_stretch = !ps2::os::env("PS2_EE_LIVE_NO_STRETCH").empty();   // debugging: the build's stretch only, as before issue 147
+    static const bool no_stretch = !ps2::os::env("PS2_EE_LIVE_NO_STRETCH").empty();
     for (const std::uint32_t pc : misses) {
         if (pc >= begin && pc < end) continue;
         const auto [first, last] = no_stretch ? std::pair{pc, pc + 4} : code_stretch(pc, request);
@@ -622,8 +550,6 @@ void program_code_range(recomp::LiveRequest &request, const std::vector<std::uin
     request.text_end = end;
 }
 
-// The part of the work that needs the program analysis: the calls the program itself makes into the window and what entries.txt knows
-// of this image from before, as entry points of the first translation of the window.
 void add_window_entries(recomp::LiveRequest &request, std::size_t &static_calls, std::size_t &known_entries) {
     std::error_code error;
     if (const recomp::StaticProgram *analysis = current_analysis())
@@ -643,7 +569,6 @@ void add_window_entries(recomp::LiveRequest &request, std::size_t &static_calls,
     request.entries.erase(std::unique(request.entries.begin(), request.entries.end()), request.entries.end());
 }
 
-// Several workers can start in one millisecond. Give each a distinct work directory and library even then.
 std::uint64_t build_id() {
     static std::atomic<std::uint64_t> last{0};
     const auto now = static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::now().time_since_epoch()).count());
@@ -654,8 +579,6 @@ std::uint64_t build_id() {
     }
 }
 
-// Translates, compiles and links one request into a library file of the cache (not loaded yet). `what` names it in messages. A
-// background build compiles below normal priority, never starves into normal on its own, and goes to normal when `urgent` is set.
 Built build_library(recomp::LiveRequest request, const std::string &what, bool background, const std::atomic<bool> *urgent, const std::atomic<bool> *cancel, bool quick = false, bool upgrade = false) {
     Built b;
     const std::string id = lb::hex(build_id(), 11) + (background ? "b" : "") + (request.focused ? "" : "w") + (quick ? "q" : "");
@@ -675,7 +598,7 @@ Built build_library(recomp::LiveRequest request, const std::string &what, bool b
     auto t = Clock::now();
     {
         std::lock_guard lock(g->generate_mutex);
-        if (background && g->quitting.load()) return b;   // the run ended while this build waited for the translator
+        if (background && g->quitting.load()) return b;
         b.generated = recomp::generate_live(request, src);
     }
     b.timing.generate = lb::seconds_since(t);
@@ -687,7 +610,6 @@ Built build_library(recomp::LiveRequest request, const std::string &what, bool b
     lb::Job job;
     for (const auto &e : fs::directory_iterator(src, error))
         if (e.path().extension() == ".cpp") job.sources.push_back(e.path());
-    // The biggest first: the compile ends when the last file does, so the long ones should not start last.
     std::sort(job.sources.begin(), job.sources.end(), [&](const fs::path &a, const fs::path &b) {
         std::error_code e1, e2;
         const auto sa = fs::file_size(a, e1), sb = fs::file_size(b, e2);
@@ -700,14 +622,14 @@ Built build_library(recomp::LiveRequest request, const std::string &what, bool b
     job.flags = quick ? g->quick_flags : g->flags;
     job.jobs = std::min(background ? g->jobs : g->jobs_now, job.sources.size());
     job.jobs_urgent = std::min(g->jobs_now, job.sources.size());
-    job.below_normal = background;   // a waiting game needs this now; a background build leaves the game its processors
+    job.below_normal = background;
     job.starve = !background;
     job.urgent = urgent;
     job.cancel = cancel;
-    job.hold = upgrade ? &g->priority_work : nullptr;   // a build that only improves code waits while a stop or a build the game may need is under way
+    job.hold = upgrade ? &g->priority_work : nullptr;
     job.say = [](const std::string &text) { say("%s", text.c_str()); };
     b.files = job.sources.size();
-    if (!lb::compile_and_link(job, b.timing)) return b;   // the compiler's messages were said
+    if (!lb::compile_and_link(job, b.timing)) return b;
 
     b.library = g->cache / (lb::hex(g->stamp >> 32, 8) + "-" + id + lb::kLibraryExtension);
     fs::rename(job.library, b.library, error);
@@ -720,47 +642,17 @@ Built build_library(recomp::LiveRequest request, const std::string &what, bool b
     return b;
 }
 
-// ---------------------------------------------------------------------------------------------------------------- reuse
+constexpr std::size_t kMaxViews = 256;
+constexpr std::size_t kViewTries = 16;
+constexpr double kViewCovers = 0.9;
+constexpr double kViewFocus = 0.5;
 
-// A library of a window serves it only while every word of code it translated is what memory holds: all of them are its check words
-// (recomp::checks_for_window), and the dispatcher drops the module at the first one that differs. A game that keeps data in the window, or
-// loads a smaller file over a bigger one, breaks that for code that did not change at all: words the analysis took for code that are data
-// after all (a place after a return, a pointer found in memory) or the rest of the file loaded before change, and the whole library goes.
-// The image gets another name (a CRC of all of it), so the next miss in that code is a whole translation again. Steambot Chronicles
-// (#148) loads each menu into 0x00640000 and stopped for 2 to 6 s at the same address under a new name each time a menu opened.
-//
-// A view serves the entries of a module whose code is still word for word in memory. The translated code of an entry goes on, without the
-// dispatcher, to: the next word, the delay slot of a branch, the branch target, the target of a jump or a call, the word after a call, and
-// for a `jr` through any register but ra to any entry of its own unit (the unit's table, recomp/codegen.cpp). Everything else leaves through
-// the dispatcher, which finds the module for that address anew. An entry is served only when every word its code can run that way is a
-// check word of the module and is what memory holds now; a word inside the module that is not a check word (only a module checked by the
-// first words of its entries has those) or a delay slot that is itself a branch or a syscall is not served, since what it does cannot be
-// told from the check words. The view's check words are the words its entries run, checked by the dispatcher like any module's.
-
-constexpr std::size_t kMaxViews = 256;          // views in one run (a view holds its check words and the entry tables that changed)
-constexpr std::size_t kViewTries = 16;          // modules looked at for one miss
-constexpr double kViewCovers = 0.9;             // a view that serves this share of its module's entries stands for a translation of the window
-constexpr double kViewFocus = 0.5;              // a whole translation of a window that still serves this share: a miss there translates only what is missing
-
-// Where a `jr` through a register other than ra can go. The generated code looks the address up in the table of its
-// own 16 KiB unit and goes to that entry directly (recomp/codegen.cpp), so without more knowledge it can reach every entry of its unit
-// (kAny). When the straight line of code before the jr says what the register holds, it reaches only that:
-//   kConst  a constant (lui with ori or addiu): the one address;
-//   kTable  a word of a table at a constant address, picked by an index the code tested first (a C switch: sltiu, beq to the default case,
-//           sll, the table's address, addu, lw): the words of the table, which become check words of the view.
 struct JrReach {
     enum Kind : std::uint8_t { kAny, kConst, kTable } kind = kAny;
-    std::uint32_t target = 0;                         // kConst: the address
-    std::uint32_t table = 0, count = 0, stride = 0;   // kTable: the address of its first word, how many words, bytes from one to the next
+    std::uint32_t target = 0;
+    std::uint32_t table = 0, count = 0, stride = 0;
 };
 
-// What the register of the jr at module offset `at` holds. word(off) is the instruction word at module offset off when the module
-// translated it and memory holds it now (nothing otherwise); join(off) says whether code can come to off other than from the word before it
-// (an entry of a unit, the target of a branch, a jump or a call, the place a call returns to). The line of code looked at runs back from the
-// jr to a join, to a word that is not translated, to a branch or a jump, at most kLook words; what the registers hold where it starts is not
-// known. It may pass one `beq rC, zero` (or beql) that leaves the line when rC is zero, the test for a switch's default case: on the line,
-// rC is not zero, so the register an `sltiu rC, rI, n` before compared is below n. A value is followed only through the few instructions a
-// switch uses; any other instruction makes what it writes (rt and rd, whichever it is) unknown.
 template <class Word, class Join>
 JrReach jr_reach(std::uint32_t base, std::uint32_t at, const Word &word, const Join &join) {
     constexpr std::uint32_t kLook = 32;
@@ -780,7 +672,6 @@ JrReach jr_reach(std::uint32_t base, std::uint32_t at, const Word &word, const J
             continue;
         }
         if (f == recomp::Flow::Stop) break;
-        // A branch or a jump at q: the line starts after its delay slot, unless it is the test for the default case.
         const bool test = guard == UINT32_MAX && (i.op == Op::Beq || i.op == Op::Beql) && (i.rs() == 0) != (i.rt() == 0) && q + 8 <= at;
         if (!test) {
             start = q + 8 <= at ? q + 8 : at;
@@ -789,9 +680,6 @@ JrReach jr_reach(std::uint32_t base, std::uint32_t at, const Word &word, const J
         guard = q;
         start = q;
     }
-    // What the registers hold, as far as it is known: kBelow  the whole 64-bit value is below n (unsigned);
-    // kAddr  the low 32 bits are c + (i << s) for some i below n; kLoaded  the low 32 bits are the word at c + (i << s) for some i below n;
-    // kTest  1 when register r (as it was compared, not written since) is below n, else 0.
     struct Abs {
         enum Kind : std::uint8_t { kUnknown, kConst, kBelow, kAddr, kLoaded, kTest } kind = kUnknown;
         std::uint32_t c = 0, n = 0;
@@ -828,7 +716,7 @@ JrReach jr_reach(std::uint32_t base, std::uint32_t at, const Word &word, const J
         if (off == guard) {
             const Abs t = r[i.rs() ? i.rs() : i.rt()];
             if (t.kind == Abs::kTest) set(t.r, {Abs::kBelow, 0, t.n});
-            if (i.op == Op::Beql) off += 4;   // not taken: its delay slot does not run
+            if (i.op == Op::Beql) off += 4;
             continue;
         }
         const Abs a = r[i.rs()], b = r[i.rt()];
@@ -859,17 +747,14 @@ JrReach jr_reach(std::uint32_t base, std::uint32_t at, const Word &word, const J
 
 struct ViewPlan {
     bool ok = false;
-    std::vector<std::uint32_t> checks;                    // {offset, word}
-    std::vector<std::uint32_t> served;                    // sorted offsets of reached standalone instructions (not delay-slot-only)
-    std::vector<std::vector<std::uint16_t>> tables;       // per unit; empty: the module's own table serves (it lost no entry)
+    std::vector<std::uint32_t> checks;
+    std::vector<std::uint32_t> served;
+    std::vector<std::vector<std::uint16_t>> tables;
     std::size_t entries = 0, of = 0;
-    std::size_t switches = 0, bounded = 0;                // jr through a register other than ra looked at, and those jr_reach bounded
+    std::size_t switches = 0, bounded = 0;
     std::string why;
 };
 
-// What a view of module m would serve now. pc not 0: only if it serves pc (and the search ends early when pc cannot be served). pc 0: a
-// whole window that is wanted only when the view serves `wanted` of the module's entries, so a module of which more words differ is not
-// looked at further.
 ViewPlan plan_view(const ps2::CoveringModule &source, std::uint32_t pc, double wanted = kViewCovers) {
     const ps2::ModuleInfo &m = *source.module;
     ViewPlan p;
@@ -904,18 +789,15 @@ ViewPlan plan_view(const ps2::CoveringModule &source, std::uint32_t pc, double w
             if (off - m.units[u].base < m.units[u].size) return u;
         return -1;
     };
-    // Why a word is not served, for the log (PS2_EE_LIVE_VERBOSE=1 says it for each module looked at for a miss).
     struct Fail {
         const char *what = "";
         std::uint32_t at = 0;
-        bool differs = false;   // the word is not what was translated (the log says both)
+        bool differs = false;
     } fail;
     const auto no = [&](const char *what, std::uint32_t at, bool differs = false) {
         fail = {what, at, differs};
         return false;
     };
-    // Code can come to these words other than from the word before (jr_reach): the entries of the units (the dispatcher, a jr) and the
-    // targets of the module's branches, jumps and calls and the places its calls return to. Made when the first jr needs it.
     std::vector<std::uint8_t> joins;
     const auto join = [&](std::uint32_t off) {
         if (joins.empty()) {
@@ -941,29 +823,23 @@ ViewPlan plan_view(const ps2::CoveringModule &source, std::uint32_t pc, double w
         if (k < 0 || !same(k)) return std::nullopt;
         return ck[2 * k + 1];
     };
-    std::unordered_map<std::uint32_t, JrReach> reaches;   // by check word index, for every jr through a register other than ra looked at
+    std::unordered_map<std::uint32_t, JrReach> reaches;
     const auto reach_of = [&](std::uint32_t k) -> const JrReach & {
         auto at = reaches.find(k);
         if (at != reaches.end()) return at->second;
         JrReach r = g->reuse >= 2 ? jr_reach(base, ck[2 * k], translated, join) : JrReach{};
-        // A table must lie inside the module, where its words can be check words of the view.
         if (r.kind == JrReach::kTable && (r.table - base >= m.size || (m.size - (r.table - base)) / r.stride < r.count)) r = {};
         return reaches.emplace(k, r).first->second;
     };
-    // Where the code of check word k goes on to (check word indices; n + u stands for every entry of unit u) and its delay slot. False when
-    // k is not served (`fail` says why): its word or its slot's differs from memory, or it can go on to a word inside the module that is not
-    // a check word.
     const auto next_of = [&](std::uint32_t k, std::vector<std::uint32_t> &out, std::int64_t &slot) {
         out.clear();
         slot = -1;
         const std::uint32_t off = ck[2 * k];
-        // A view proves only hard words. Even a hard word can be an entry whose native guard
-        // checks more words. Serving it after that guard failed would dispatch back to itself.
         if (source.soft_entry(off)) return no("needs an entry-specific check", off);
         if (now(off) != ck[2 * k + 1]) return no("differs from what was translated", off, true);
         bool ok = true;
         const auto to = [&](std::uint32_t target) {
-            if (target >= m.size) return;   // outside the module (or below it): the dispatcher
+            if (target >= m.size) return;
             const std::int64_t t = index_of(target);
             if (t >= 0) out.push_back(static_cast<std::uint32_t>(t));
             else if (ok) ok = no("is inside the module but was not translated by it", target);
@@ -981,7 +857,6 @@ ViewPlan plan_view(const ps2::CoveringModule &source, std::uint32_t pc, double w
         const recomp::Insn ds = recomp::decode(ck[2 * slot + 1], base + off + 4);
         if (recomp::has_delay_slot(ds.op) || ds.op == recomp::Op::Syscall) return no("(a delay slot) is a branch or a system call", off + 4);
         const std::uint32_t target = i.branch_target_of() - base;
-        // A branch that is always taken (`b`, written beq zero, zero; bgez zero) never goes on after its delay slot.
         switch (f) {
         case recomp::Flow::Branch:
         case recomp::Flow::BranchLikely:
@@ -1004,7 +879,6 @@ ViewPlan plan_view(const ps2::CoveringModule &source, std::uint32_t pc, double w
                     out.push_back(n + static_cast<std::uint32_t>(u));
                     break;
                 }
-                // Only the entries of its unit the register can hold: what is not an entry of the unit leaves through the dispatcher.
                 const ps2::UnitInfo &unit = m.units[u];
                 const auto aim = [&](std::uint32_t address) {
                     const std::uint32_t rel = address - base - unit.base;
@@ -1024,7 +898,6 @@ ViewPlan plan_view(const ps2::CoveringModule &source, std::uint32_t pc, double w
         }
         return ok;
     };
-    // The entries of unit u as check word indices; false when one is not a check word.
     const auto unit_entries = [&](std::uint32_t u, std::vector<std::uint32_t> &out) {
         out.clear();
         const ps2::UnitInfo &unit = m.units[u];
@@ -1039,8 +912,6 @@ ViewPlan plan_view(const ps2::CoveringModule &source, std::uint32_t pc, double w
     std::vector<std::uint32_t> next;
     std::int64_t slot = -1;
 
-    // A settled window (no pc): a module of which more words differ than the view may lack is not looked at further (it would not serve
-    // what is wanted).
     if (!pc) {
         std::uint32_t differ = 0;
         for (std::uint32_t k = 0; k < n; ++k) differ += !same(k);
@@ -1050,15 +921,13 @@ ViewPlan plan_view(const ps2::CoveringModule &source, std::uint32_t pc, double w
         }
     }
 
-    // The quick look for a miss: can pc be served at all? Everything its code can run, until the first word that rules it out. The path to
-    // that word is kept for the log: a jr on it that can go to any entry of its unit is the usual reason for code that did not change.
     if (pc) {
         const std::int64_t start = pc - base < m.size ? index_of(pc - base) : -1;
         if (start < 0) {
             p.why = "pc is not a word of its code";
             return p;
         }
-        std::vector<std::int32_t> from(n + m.count, -2);   // -2: not seen; -1: the start
+        std::vector<std::int32_t> from(n + m.count, -2);
         std::vector<std::uint32_t> stack{static_cast<std::uint32_t>(start)};
         from[start] = -1;
         while (!stack.empty()) {
@@ -1066,7 +935,7 @@ ViewPlan plan_view(const ps2::CoveringModule &source, std::uint32_t pc, double w
             stack.pop_back();
             if (v >= n ? !unit_entries(v - n, next) : !next_of(v, next, slot)) {
                 char text[320];
-                std::uint32_t jr = UINT32_MAX;   // the last jr on the path that can go to any entry of its unit
+                std::uint32_t jr = UINT32_MAX;
                 for (std::int64_t w = v; w >= 0 && from[w] >= -1; w = from[w])
                     if (w >= n && from[w] >= 0) {
                         jr = ck[2 * from[w]];
@@ -1094,7 +963,6 @@ ViewPlan plan_view(const ps2::CoveringModule &source, std::uint32_t pc, double w
         }
     }
 
-    // The whole module: every word that is not served, and everything whose code can reach one, is out.
     const std::uint32_t nodes = n + m.count;
     std::vector<std::uint8_t> bad(nodes, 0);
     std::vector<std::int32_t> slots(n, -1);
@@ -1113,7 +981,6 @@ ViewPlan plan_view(const ps2::CoveringModule &source, std::uint32_t pc, double w
         else
             for (const std::uint32_t t : next) edges.emplace_back(n + u, t);
     }
-    // Both directions as offset lists (compressed rows).
     const auto rows = [&](bool reverse, std::vector<std::uint32_t> &start, std::vector<std::uint32_t> &list) {
         start.assign(nodes + 1, 0);
         list.resize(edges.size());
@@ -1135,7 +1002,6 @@ ViewPlan plan_view(const ps2::CoveringModule &source, std::uint32_t pc, double w
                 stack.push_back(list[e]);
             }
     }
-    // The entries that are served, and what their code runs.
     std::vector<std::uint8_t> reached(nodes, 0);
     p.tables.resize(m.count);
     bool serves_pc = pc == 0;
@@ -1173,7 +1039,7 @@ ViewPlan plan_view(const ps2::CoveringModule &source, std::uint32_t pc, double w
     while (!stack.empty()) {
         const std::uint32_t v = stack.back();
         stack.pop_back();
-        if (bad[v]) {   // cannot be: a word that is served goes on only to words that are served
+        if (bad[v]) {
             p.why = "served code reaches a word that is not";
             return p;
         }
@@ -1183,7 +1049,6 @@ ViewPlan plan_view(const ps2::CoveringModule &source, std::uint32_t pc, double w
                 stack.push_back(list[e]);
             }
     }
-    // The view checks the words its entries run (delay slots included) and the words of the tables its switches read their targets from.
     std::vector<std::pair<std::uint32_t, std::uint32_t>> words;
     for (std::uint32_t k = 0; k < n; ++k)
         if (reached[k]) {
@@ -1193,8 +1058,6 @@ ViewPlan plan_view(const ps2::CoveringModule &source, std::uint32_t pc, double w
         }
     for (const auto &[k, r] : reaches)
         if (reached[k] && r.kind == JrReach::kTable) {
-            // A fresh call reads the checked table. A suspended block may already hold a target
-            // from an earlier table in a register, so this view cannot validate a resume in place.
             p.served.clear();
             for (std::uint32_t x = 0; x < r.count; ++x) {
                 const std::uint32_t off = r.table - base + x * r.stride;
@@ -1211,7 +1074,6 @@ ViewPlan plan_view(const ps2::CoveringModule &source, std::uint32_t pc, double w
     return p;
 }
 
-// Makes the view of m that `plan` describes and hands it to the dispatcher. False when the run has made its share of views.
 bool add_view(const ps2::ModuleInfo &m, int rank, ViewPlan &&plan, const std::string &source) {
     if (g->views.size() >= kMaxViews) {
         if (!g->views_full_said) say("%zu views of translated code were made in this run: no more (each new image is translated as before)", g->views.size());
@@ -1240,7 +1102,6 @@ bool add_view(const ps2::ModuleInfo &m, int rank, ViewPlan &&plan, const std::st
     return true;
 }
 
-// The modules that cover pc, the better rank first and the newest first among equals (the latest image is the likeliest to be back).
 std::vector<ps2::CoveringModule> reuse_candidates(std::uint32_t pc) {
     std::vector<ps2::CoveringModule> c = ps2::modules_covering(pc);
     std::reverse(c.begin(), c.end());
@@ -1248,7 +1109,6 @@ std::vector<ps2::CoveringModule> reuse_candidates(std::uint32_t pc) {
     return c;
 }
 
-// Does module m have an entry at pc (whether in place or not)?
 bool has_entry(const ps2::ModuleInfo &m, std::uint32_t pc) {
     const std::uint32_t off = pc - m.fixed_base;
     for (std::uint32_t u = 0; u < m.count; ++u)
@@ -1256,9 +1116,6 @@ bool has_entry(const ps2::ModuleInfo &m, std::uint32_t pc) {
     return false;
 }
 
-// A miss at pc: when a module translated earlier (this run, or a library of the cache) has pc and its code there is word for word what memory
-// holds, a view of it serves pc and the game goes on with no translation. `where` names the image for the log line.
-// If `reused_rank` / `reused_source` are non-null, writes the rank (0 = quick -O0, 1 = optimized -O1) and source module name.
 bool reuse_for_miss(std::uint32_t pc, const std::string &where, int *reused_rank = nullptr, std::string *reused_source = nullptr) {
     if (!g->reuse || pc & 3u || g->views.size() >= kMaxViews) return false;
     const auto began = Clock::now();
@@ -1285,8 +1142,6 @@ bool reuse_for_miss(std::uint32_t pc, const std::string &where, int *reused_rank
     return false;
 }
 
-// A window settled with content no module serves as a whole: when an earlier module of the same window serves nearly all of it as it is now
-// (kViewCovers), its view stands for the translation the background would make. True when the window is served that way.
 bool reuse_for_window(std::uint32_t base, std::uint32_t extent) {
     if (!g->reuse || g->views.size() >= kMaxViews) return false;
     const auto began = Clock::now();
@@ -1305,13 +1160,6 @@ bool reuse_for_window(std::uint32_t base, std::uint32_t extent) {
     return false;
 }
 
-// A miss at pc in a window that nothing serves, and no module translated before serves it as memory is now: is the code around it mostly
-// what a whole translation of the window made before was made from? Then what is missing is code that translation did not find or that is
-// new, and only what the miss reaches is translated (a short stop) instead of the whole window again. Steambot
-// Chronicles (#148) loads each menu into one window and writes its data there, so a view serves only part of an earlier translation
-// and the next miss in the window was a whole translation again, 1.4 to 3.5 s, every time the map opened.
-// It is: a library of a whole image of the window (g->whole) that covers pc is in place, or a view of one that serves at least kViewFocus of
-// its entries is in place or can be made now. `how` says which, for the log.
 bool mostly_known(std::uint32_t pc, std::string &how) {
     if (g->reuse < 2 || pc & 3u) return false;
     const auto began = Clock::now();
@@ -1346,9 +1194,8 @@ bool mostly_known(std::uint32_t pc, std::string &how) {
     return false;
 }
 
-// The library made with the normal flags for image `name` is in: the views of its quick library are made again from it.
 void refresh_views(const std::string &name) {
-    std::vector<std::pair<std::uint32_t, std::string>> stale;   // {base, source}
+    std::vector<std::pair<std::uint32_t, std::string>> stale;
     for (const std::unique_ptr<View> &v : g->views)
         if (v->rank == 0 && v->source == name) stale.emplace_back(v->base, v->source);
     std::set<std::uint32_t> done;
@@ -1363,13 +1210,6 @@ void refresh_views(const std::string &name) {
     }
 }
 
-// ---------------------------------------------------------------------------------------------------------------- background
-
-// The worker threads: one background build at a time each, in the order the windows settled. Kinds: 0 takes any job, 1 only the builds
-// of misses, 2 only the builds the game may wait for, never one that only improves code. Kind 2 exists because a build
-// that improves code holds back while such a build is queued or running (priority_work, in compile_and_link); with one worker the held
-// build kept the worker, the queued build behind it never ran, and the improvement waited until that build went stale (Tekken 5: 110 s
-// of a 118 s upgrade).
 void worker_main(int kind) {
     crash::enter_thread(crash::Thread::LiveEe);
     for (;;) {
@@ -1400,21 +1240,18 @@ void worker_main(int kind) {
         request.candidates = job->candidates;
         request.entries = job->entries;
         if (job->calls) {
-            // the quick library of program functions an image calls, made again as it was made: the same stretch of code, the same calls
-            // left to what served them then (its own functions serve them now, so served_calls would take them all out)
             request.text_begin = job->text_begin;
             request.text_end = job->text_end;
             request.sparse_checks = true;
             request.served = job->served;
         } else if (job->region) {
-            // code of the program itself (limit_to_new_code): the stretch its analysis reached is code, and the code around the miss
             program_code_range(request, request.entries);
             request.sparse_checks = true;
             request.served = job->served;
         } else if (!request.focused) {
             add_window_entries(request, job->static_calls, job->known_entries);
         } else {
-            request.served = job->served;   // a window mostly served by translations made before (mostly_known): what they serve stays theirs
+            request.served = job->served;
         }
         const std::string what = job->calls ? std::to_string(job->calls) + " functions of the program that an image calls" : "the window " + job->name;
         const Built built = g->quitting.load() || job->cancel.load() ? Built{} : build_library(request, what, true, &job->urgent, &job->cancel, job->quick, job->upgrade);
@@ -1423,8 +1260,6 @@ void worker_main(int kind) {
         job->code = built.generated.code;
         job->entry_points = built.generated.accepted.size();
         job->accepted = built.generated.accepted;
-        // Keep the worker's additional entries for a later upgrade. An upgrade's original entries must stay
-        // immutable while the emulation thread checks them for duplicates in queue_upgrade().
         if (!job->upgrade) job->entries = std::move(request.entries);
         job->library = built.library;
         job->error = built.why;
@@ -1438,12 +1273,10 @@ void worker_main(int kind) {
             g->done_count = g->done.size();
             --g->worker_busy;
         }
-        g->wake.notify_all();   // the optional headless drain may be waiting
+        g->wake.notify_all();
     }
 }
 
-// os::at_run_end: the builds in progress are broken off; true once no thread of this file works any more. A translation cannot be broken
-// off (recomp::generate_live), its compile after it is.
 bool stop_at_run_end() {
     if (!g->end_asked) {
         g->end_asked = true;
@@ -1459,28 +1292,19 @@ bool stop_at_run_end() {
 void quit_worker() {
     if (g->looks) std::fprintf(stderr, "[ee-live] background watch: %llu looks at %zu windows, %.0f us each on average, %.0f us at most; %zu windows translated in the background\n", static_cast<unsigned long long>(g->looks), g->windows.size(),
                                static_cast<double>(g->look_us) / static_cast<double>(g->looks), static_cast<double>(g->look_max_us), g->started.size());
-    if (g->end_asked) return;   // main has waited for the threads already (or given up on one: not a second time)
+    if (g->end_asked) return;
     if (g->prepare.joinable()) g->prepare.join();
     if (!g->worker_started) return;
     g->quitting = true;
     g->wake.notify_all();
-    lb::stop_all();   // a compile in progress ends, so that the worker does too
+    lb::stop_all();
     for (int i = 0; i < 300 && g->worker_busy.load() > 0; ++i) std::this_thread::sleep_for(std::chrono::milliseconds(10));
 }
 
-// The text of a marker file in the cache: which windows were translated as a whole, and whether by a quick build that is still to be
-// followed by one with the normal flags.
 void write_marker(const std::string &name, bool fast) {
     std::ofstream(g->cache / (lb::hex(g->stamp >> 32, 8) + "-whole-" + name + ".mark")) << (fast ? "fast\n" : "whole image translated\n");
 }
 
-// The marker of a quick library whose upgrade is still to come, next to the library in the cache: what the upgrade is made from, so that a
-// later run makes it when the run that made the quick library ended first (queue_pending_upgrades). It goes when the upgrade is in
-// (finish_background). `<library>.calls` is for the program functions an image calls (translate_program_calls), `<library>.image` for a
-// loaded image, which nothing else looks at once its quick library serves it (a window is watched, start_background).
-// Hex numbers; a line "calls|image <base> <size> <text_begin> <text_end> <functions>", then "e <entry> <the word memory held there>" for each
-// entry, "c <pointer>" for each candidate, "s <address>" for each served call and "a <entry>" for each entry the quick library serves. An
-// image also has "f 1" when only what the entries reach was translated, and ends with "m <crc>" and its bytes.
 void write_upgrade_marker(const fs::path &file, const recomp::LiveRequest &request, std::size_t calls, const std::set<std::uint32_t> &accepted) {
     std::ofstream out(file, std::ios::binary);
     out << std::hex << (calls ? "calls " : "image ") << request.base << ' ' << request.image.size() << ' ' << request.text_begin << ' ' << request.text_end << ' ' << calls << '\n';
@@ -1516,7 +1340,7 @@ bool read_upgrade_marker(const fs::path &file, State::PendingUpgrade &p) {
             p.image.resize(p.size);
             if (!in.read(reinterpret_cast<char *>(p.image.data()), p.size)) return false;
             p.name = recomp::window_name(p.base, p.image.data(), p.image.size());
-            if (static_cast<std::uint32_t>(std::strtoul(p.name.c_str() + p.name.rfind('_') + 1, nullptr, 16)) != at) return false;   // not written to the end
+            if (static_cast<std::uint32_t>(std::strtoul(p.name.c_str() + p.name.rfind('_') + 1, nullptr, 16)) != at) return false;
             break;
         } else return false;
     }
@@ -1524,7 +1348,6 @@ bool read_upgrade_marker(const fs::path &file, State::PendingUpgrade &p) {
     return !p.words.empty() && (calls || !p.image.empty());
 }
 
-// A quick library of a loaded image was made: its marker.
 fs::path mark_image(const fs::path &library, const recomp::LiveRequest &request, const std::set<std::uint32_t> &accepted) {
     fs::path marker = library;
     marker.replace_extension(".image");
@@ -1535,14 +1358,8 @@ fs::path mark_image(const fs::path &library, const recomp::LiveRequest &request,
 void enqueue(const std::shared_ptr<BgJob> &job) {
     {
         std::lock_guard lock(g->mutex);
-        // A build the game may wait for goes in front of the ones that only improve code.
-        // Among upgrades, newest goes first (LIFO) so the currently active level overlay
-        // upgrades to -O1 immediately instead of waiting behind old boot/menu overlays.
         auto at = g->queue.begin();
         while (at != g->queue.end() && !(*at)->upgrade) ++at;
-        // The upgrade of a library of program functions an image calls goes last: it is queued right after the image's own upgrade, which
-        // is smaller and improves the code that runs most, and newest-first put it in front of that one (Zone of the Enders: the image's
-        // 3 s compile then waited more than 290 s behind it).
         if (job->calls) at = g->queue.end();
         if (!job->upgrade) ++g->priority_work;
         g->queue.insert(at, job);
@@ -1561,14 +1378,9 @@ void enqueue(const std::shared_ptr<BgJob> &job) {
         }
     }
     g->active.push_back(job);
-    g->wake.notify_all();   // the idle worker may be the one that takes only builds the game may wait for
+    g->wake.notify_all();
 }
 
-// A window with a quick library: the same code again with the normal flags, in the background. The game goes on meanwhile; at a frame
-// boundary the better library is switched in, and it runs from then on (dispatch.cpp, ranks).
-//
-// `candidates` and `entries` are what the quick library was made from, and `quick_accepted` the entries it serves: the better library is
-// made from the same, and it only replaces the quick one (the marker is cleared) when it serves all of them (finish_background).
 void queue_upgrade(std::uint32_t base, const std::string &name, std::vector<std::uint8_t> image, bool sparse = false, std::vector<std::uint32_t> candidates = {}, std::vector<std::uint32_t> entries = {},
                    std::set<std::uint32_t> quick_accepted = {}, bool focused = false, fs::path marker = {}) {
     if (!g->two_step || !g->background || (!focused && !g->fast.count(name)) || g->bg_failures >= 2) return;
@@ -1590,8 +1402,6 @@ void queue_upgrade(std::uint32_t base, const std::string &name, std::vector<std:
     enqueue(job);
 }
 
-// A quick library of program functions an image calls: the same request again with the normal flags, in the background, as queue_upgrade
-// does for a window. It replaces the quick one (rank 1 over 0), and its calls marker goes when it is in (finish_background).
 void queue_calls_upgrade(recomp::LiveRequest request, std::size_t count, std::set<std::uint32_t> accepted, fs::path marker) {
     if (!g->two_step || !g->background || g->bg_failures >= 2) return;
     auto job = std::make_shared<BgJob>();
@@ -1613,10 +1423,9 @@ void queue_calls_upgrade(recomp::LiveRequest request, std::size_t count, std::se
     enqueue(job);
 }
 
-// The emulation thread: takes one finished build into use, if the window still holds what it was made from.
 void finish_background(const std::shared_ptr<BgJob> &job) {
     std::error_code error;
-    if (!job->upgrade) g->async_pcs.clear();   // misses may be requested again once the build is over
+    if (!job->upgrade) g->async_pcs.clear();
     const std::uint32_t size = static_cast<std::uint32_t>(job->image.size());
     if (job->cancel.load()) {
         if (g->verbose) say("the background translation of window 0x%08X (image %s) was ended: the window changed", job->base, job->name.c_str());
@@ -1635,19 +1444,14 @@ void finish_background(const std::shared_ptr<BgJob> &job) {
         return;
     }
     if (job->upgrade) {
-        // The window need not be the same any more: the library is of this content, serves it whenever it is in place (the check words say)
-        // and is taken in like the others. It runs instead of the quick one from now on.
         std::size_t modules = 0;
         if (!load_library(job->library, modules, 1, !job->focused)) {
             say("the library made in the background does not load (%s)", ps2::os::utf8(job->library.filename()).c_str());
             if (++g->bg_failures >= 2) g->background = false;
             return;
         }
-        // The quick library stays in use for what this one does not serve, so the image counts as upgraded only when this one serves every
-        // entry the quick one did; otherwise the marker stays and a later look at the window makes it again.
         std::size_t missing = 0;
         for (const std::uint32_t entry : job->quick_accepted) missing += job->accepted.count(entry) == 0;
-        // The marker goes either way: the same request gives the same library, so a later run would only make it again.
         if (!job->marker.empty()) fs::remove(job->marker, error);
         if (job->calls) {
             if (missing) {
@@ -1673,8 +1477,6 @@ void finish_background(const std::shared_ptr<BgJob> &job) {
         return;
     }
     if (job->miss) {
-        // The game continued meanwhile and may have changed data inside the window. What the library serves is decided word by
-        // word when it is entered, so it is taken in whatever the window holds now.
         std::size_t modules = 0;
         if (!load_library(job->library, modules, job->quick ? 0 : 1, !job->focused)) {
             say("the library made for the miss at 0x%08X does not load (%s)", job->miss_pc, ps2::os::utf8(job->library.filename()).c_str());
@@ -1685,8 +1487,6 @@ void finish_background(const std::shared_ptr<BgJob> &job) {
             if (job->quick) g->fast.insert(job->name);
             write_marker(job->name, job->quick);
         }
-        // A successful handoff resets the retry budget. A later overlay at the same
-        // address still deserves a build, even after many successful replacements.
         if (ps2::has_code(job->miss_pc)) g->async_tries.erase(job->base);
         if (!job->sparse || job->region) remember(job->name, job->base, job->image, {job->miss_pc}, job->region);
         say("switched in after %.1f s of background translation for the miss at 0x%08X (%s 0x%08X, image %s, %u KiB%s): translate %.1f, compile %.1f, link %.1f, %zu entry points, %zu instructions, %zu files",
@@ -1707,9 +1507,6 @@ void finish_background(const std::shared_ptr<BgJob> &job) {
         }
         return;
     }
-    // A result of a guess that went stale is dropped, never used: the window has to hold exactly the image that was translated, in size
-    // and in every byte. (A library also checks every translated word of the code against the window each time it is entered, so a
-    // wrong one could not run anyway; this keeps it from being loaded at all.)
     const bool same = extent_at(job->base) == size && std::memcmp(g_ram + job->base, job->image.data(), size) == 0;
     if (!same) {
         say("dropped the background translation of window 0x%08X (image %s): the window changed while it was built", job->base, job->name.c_str());
@@ -1736,7 +1533,6 @@ void finish_background(const std::shared_ptr<BgJob> &job) {
     if (job->quick) queue_upgrade(job->base, job->name, job->image, false, job->candidates, job->entries, job->accepted);
 }
 
-// The emulation thread: every finished background build, in the order they finished.
 void take_finished() {
     std::vector<std::shared_ptr<BgJob>> finished;
     {
@@ -1750,14 +1546,6 @@ void take_finished() {
     }
 }
 
-// The emulation thread: the game needs code at pc, in the window at `base` that holds the image `name`. When a background build of
-// exactly this image is under way the game waits for it (it goes to normal priority meanwhile); one that has not started is not worth
-// waiting for. True when code for pc is there afterwards.
-// A window run with the game on the window thread (ps2::g_options.keep_alive is set) must go on taking window messages while the game waits
-// for a build of 15 to 35 s: otherwise Windows shows "not responding" after 5 s and ends the program when the player clicks the window
-// (the end of a Metal Gear Solid 3 run with --frames-dir at the stage change: no crash line, exit code 127 in Git Bash; nothing crashed).
-// The build then runs on a helper thread and this thread calls keep_alive about every 20 ms. Without keep_alive (the window has a thread of
-// its own, headless runs) the work simply runs here.
 template <class Work>
 auto while_pumping(Work &&work) -> decltype(work()) {
     if (!ps2::g_options.keep_alive) return work();
@@ -1779,12 +1567,12 @@ auto while_pumping(Work &&work) -> decltype(work()) {
 bool use_background(std::uint32_t pc, std::uint32_t base, const std::string &name) {
     std::shared_ptr<BgJob> job;
     for (const std::shared_ptr<BgJob> &candidate : g->active)
-        if (candidate->base == base && candidate->name == name && !candidate->upgrade) job = candidate;   // an upgrade is not waited for: the window has a library
+        if (candidate->base == base && candidate->name == name && !candidate->upgrade) job = candidate;
     if (!job) return false;
     if (job->state == kQueued) {
         std::lock_guard lock(g->mutex);
         const auto at = std::find(g->queue.begin(), g->queue.end(), job);
-        if (at != g->queue.end()) {   // not started: the translation the game would wait for is the one it can start itself
+        if (at != g->queue.end()) {
             g->queue.erase(at);
             job->state = kCancelled;
             --g->priority_work;
@@ -1815,7 +1603,6 @@ std::uint64_t hash_words(const std::uint8_t *p, std::size_t n) {
     return h;
 }
 
-// Code has "jr ra" in it every few hundred words; a window of data (tables, pictures, sound) hardly ever holds that word.
 bool has_return(const std::uint8_t *p, std::size_t n) {
     for (std::size_t i = 0; i + 4 <= n; i += 4) {
         std::uint32_t w;
@@ -1834,10 +1621,10 @@ bool all_zero(const std::uint8_t *p, std::size_t n) {
     return true;
 }
 
-constexpr std::uint32_t kWatchEvery = 8;      // frames between two looks at the windows (about 0.13 s)
-constexpr int kSettledChecks = 3;             // looks in a row that saw the same content: about 0.4 s of no change
-constexpr int kJobsPerWindow = 4;             // background builds for one window in a run (a window that keeps changing is not chased)
-constexpr std::size_t kMaxActive = 4;         // builds waiting for the worker
+constexpr std::uint32_t kWatchEvery = 8;
+constexpr int kSettledChecks = 3;
+constexpr int kJobsPerWindow = 4;
+constexpr std::size_t kMaxActive = 4;
 
 std::vector<std::uint64_t> unit_hashes(const std::uint8_t *p, std::uint32_t size) {
     std::vector<std::uint64_t> out;
@@ -1845,8 +1632,6 @@ std::vector<std::uint64_t> unit_hashes(const std::uint8_t *p, std::uint32_t size
     return out;
 }
 
-// Windows are 16 KiB steps in one area of memory, each reaching to the end of what the game wrote: a window sits inside another one that
-// holds the same bytes. The translation of the bigger one has the code of the smaller one.
 bool inside_started(std::uint32_t base, std::uint32_t extent, const std::vector<std::uint64_t> &units) {
     for (const State::Started &s : g->started) {
         if (base < s.base || base + extent > s.base + s.size || (base - s.base) % recomp::kWindowUnit) continue;
@@ -1856,12 +1641,9 @@ bool inside_started(std::uint32_t base, std::uint32_t extent, const std::vector<
     return false;
 }
 
-// The content of window `base` (extent bytes) has stopped changing. Starts translating it in the background unless something serves it.
-// False when it has to wait for the worker (the window is looked at again at the next look).
 bool start_background(Watch &w, std::uint32_t base, std::uint32_t extent) {
-    if (all_zero(g_ram + base, extent) || !has_return(g_ram + base, extent)) return true;   // empty, or data
-    if (ps2::window_covered(base, extent)) {   // the build or an earlier library has this code
-        // A quick library from an earlier run, or one made while the window was loading: the better one is made now that it is back.
+    if (all_zero(g_ram + base, extent) || !has_return(g_ram + base, extent)) return true;
+    if (ps2::window_covered(base, extent)) {
         if (g->fast.empty() || w.jobs >= kJobsPerWindow) return true;
         const std::string name = recomp::window_name(base, g_ram + base, extent);
         if (!g->fast.count(name)) return true;
@@ -1870,7 +1652,6 @@ bool start_background(Watch &w, std::uint32_t base, std::uint32_t extent) {
         queue_upgrade(base, name, std::vector<std::uint8_t>(g_ram + base, g_ram + base + extent));
         return true;
     }
-    // An earlier translation of this window serves its content as it is now (other data, the same code): nothing to translate.
     if (reuse_for_window(base, extent)) return true;
     if (w.jobs >= kJobsPerWindow) return true;
     const std::vector<std::uint64_t> units = unit_hashes(g_ram + base, extent);
@@ -1880,7 +1661,7 @@ bool start_background(Watch &w, std::uint32_t base, std::uint32_t extent) {
     job->base = base;
     job->image.assign(g_ram + base, g_ram + base + extent);
     job->name = recomp::window_name(base, job->image.data(), job->image.size());
-    if (g->whole.count(job->name) || !g->bg_seen.insert(job->name).second) return true;   // done before (a library of the cache, or an earlier job)
+    if (g->whole.count(job->name) || !g->bg_seen.insert(job->name).second) return true;
     job->frame = ps2::frame_count();
     job->quick = g->two_step;
     ++w.jobs;
@@ -1890,16 +1671,10 @@ bool start_background(Watch &w, std::uint32_t base, std::uint32_t extent) {
     return true;
 }
 
-// A build whose window has changed (it is still being loaded, or the game put other code there) is of no use: end it, so that the
-// build of what the window holds now does not wait behind it.
 void drop_stale_jobs() {
     for (std::size_t i = 0; i < g->active.size();) {
         const std::shared_ptr<BgJob> job = g->active[i];
         const std::uint32_t size = static_cast<std::uint32_t>(job->image.size());
-        // An upgrade (the quick library's code again with the normal flags) is never stale: it is made from its own copy of the image, its
-        // result is checked word by word against the window whenever it is entered, and it only replaces a library that already serves
-        // this code. A game that keeps data inside the code's 16 KiB units (Metal Gear Solid 3's stage images) changes the window all the time,
-        // and before this the build of 60 to 90 s was ended every time, so that code stayed on the slower -O0 build for good.
         const bool state_ok = (job->state == kQueued || job->state == kRunning) && !job->upgrade && !job->miss;
         if (state_ok && !job->cancel.load() && (extent_at(job->base) != size || std::memcmp(g_ram + job->base, job->image.data(), size) != 0)) {
             job->cancel = true;
@@ -1910,7 +1685,7 @@ void drop_stale_jobs() {
                     g->queue.erase(at);
                     job->state = kCancelled;
                     if (!job->upgrade) --g->priority_work;
-                    g->async_pcs.clear();   // a miss may have reused this queued build, which will never reach finish_background
+                    g->async_pcs.clear();
                     g->active.erase(g->active.begin() + static_cast<std::ptrdiff_t>(i));
                     continue;
                 }
@@ -1920,8 +1695,6 @@ void drop_stale_jobs() {
     }
 }
 
-// A window with code nobody serves has appeared: the stop that may follow it needs the analysis of the program, so it is made now, on a
-// thread of its own, while the game still streams the window in or plays on.
 void prepare_in_background() {
     if (g->prepare_started) return;
     g->prepare_started = true;
@@ -1933,14 +1706,6 @@ void prepare_in_background() {
     });
 }
 
-// Quick libraries that an earlier run made and did not upgrade (markers, read at start): they are made again with the normal flags in the
-// background, as in the run that made them. Until then the quick library serves the code.
-//
-// Loaded images first: their code is what runs most, and the marker has the image itself, so that nothing has to be waited for (the better
-// library can be there before the game loads the image). One at a time and only when nothing else is being built, so that they never take
-// the places of builds for what the game has in memory now; an image that is in memory goes before the others.
-// The program functions an image calls (the biggest build) come after all of them, once memory holds the functions (the first word of
-// every entry as it was).
 void queue_pending_upgrades() {
     if (g->pending.empty() || !g->two_step || g->priority_work.load() || g->active.size() >= kMaxActive) return;
     const auto there = [](const State::PendingUpgrade &p) {
@@ -1982,12 +1747,11 @@ void queue_pending_upgrades() {
     }
 }
 
-// The quick libraries of the cache that serve a loaded image and have neither a better one of the same image nor a marker (State::unmarked).
 void find_unmarked(const std::vector<const ps2::ModuleInfo *> &quick, const std::vector<const ps2::ModuleInfo *> &normal) {
     for (const ps2::ModuleInfo *m : quick) {
         const std::string name = m->name;
         if (name.starts_with("main_") || !m->check_count || m->fixed_base >= kRamSize || kRamSize - m->fixed_base < m->size) continue;
-        if (std::find(g->windows.begin(), g->windows.end(), m->fixed_base) != g->windows.end()) continue;   // watched (start_background)
+        if (std::find(g->windows.begin(), g->windows.end(), m->fixed_base) != g->windows.end()) continue;
         if (std::any_of(g->pending.begin(), g->pending.end(), [&](const State::PendingUpgrade &p) { return p.name == name; })) continue;
         if (std::any_of(g->unmarked.begin(), g->unmarked.end(), [&](const auto &u) { return name == u.first->name; })) continue;
         std::vector<const ps2::ModuleInfo *> same;
@@ -2003,8 +1767,6 @@ void find_unmarked(const std::vector<const ps2::ModuleInfo *> &quick, const std:
     }
 }
 
-// One of them that the game has in memory: made again with the normal flags from the image as memory holds it, its functions taken from the
-// quick library. The check words are the first words of all its functions, so an image that is still being loaded is not taken for it.
 void queue_unmarked() {
     if (g->unmarked.empty() || !g->two_step || g->priority_work.load() || g->active.size() >= kMaxActive) return;
     for (std::size_t i = 0; i < g->unmarked.size(); ++i) {
@@ -2015,12 +1777,10 @@ void queue_unmarked() {
         }
         if (++g->unmarked[i].second < kSettledChecks) continue;
         g->unmarked.erase(g->unmarked.begin() + static_cast<std::ptrdiff_t>(i));
-        if (!g->reused_upgrades.insert(m.name).second) return;   // a miss in it had it made again already (translate_missing)
+        if (!g->reused_upgrades.insert(m.name).second) return;
         std::vector<std::uint32_t> entries, candidates;
-        for (std::uint32_t k = 0; k < m.check_count; ++k)   // the first word of each run of check words is a function
+        for (std::uint32_t k = 0; k < m.check_count; ++k)
             if ((k == 0 || m.checks[2 * k] != m.checks[2 * k - 2] + 4) && has_entry(m, m.fixed_base + m.checks[2 * k])) entries.push_back(m.fixed_base + m.checks[2 * k]);
-        // Every function the quick library serves, as it is (not through function_starts): one that a pointer in memory named and that
-        // follows no return (soft checks, not in `entries`) would be lost, and the quick code would keep serving it (tests/ee_live_image.cpp).
         for (std::uint32_t u = 0; u < m.count; ++u)
             for (std::uint32_t at = 0; at < m.units[u].size; at += 4)
                 if (m.units[u].entries[at >> 2]) candidates.push_back(m.fixed_base + m.units[u].base + at);
@@ -2037,7 +1797,7 @@ void watch_windows() {
     drop_stale_jobs();
     queue_unmarked();
     queue_pending_upgrades();
-    std::vector<std::pair<std::uint32_t, std::size_t>> settled;   // {base, window}
+    std::vector<std::pair<std::uint32_t, std::size_t>> settled;
     for (std::size_t i = 0; i < g->windows.size(); ++i) {
         const std::uint32_t base = g->windows[i];
         if (base >= kRamSize || kRamSize - base < recomp::kWindowUnit) continue;
@@ -2045,7 +1805,7 @@ void watch_windows() {
         const std::uint32_t extent = recomp::window_extent(g_ram, kRamSize, base, g->window_caps[i]);
         const std::uint64_t hash = hash_words(g_ram + base, extent);
         if (hash != w.hash || extent != w.extent) {
-            static const std::string trace = ps2::os::env("PS2_EE_LIVE_WATCH");   // debugging: hex bases of windows whose changes are said
+            static const std::string trace = ps2::os::env("PS2_EE_LIVE_WATCH");
             if (!trace.empty() && trace.find(lb::hex(base, 8)) != std::string::npos) say("window 0x%08X changed: %u KiB, hash %016llx", base, extent / 1024, static_cast<unsigned long long>(hash));
             w.hash = hash;
             w.extent = extent;
@@ -2058,7 +1818,6 @@ void watch_windows() {
         w.handled = true;
         settled.emplace_back(base, i);
     }
-    // The lowest and the biggest first, so that a window inside another one finds the other one started.
     std::sort(settled.begin(), settled.end(), [](const auto &a, const auto &b) { return a.first != b.first ? a.first < b.first : g->watch[a.second].extent > g->watch[b.second].extent; });
     for (const auto &[base, i] : settled)
         if (!start_background(g->watch[i], base, g->watch[i].extent)) g->watch[i].handled = false;
@@ -2070,12 +1829,10 @@ void watch_windows() {
         say("background watch: %llu looks at %zu windows, %.0f us each on average, %.0f us at most", static_cast<unsigned long long>(g->looks), g->windows.size(), static_cast<double>(g->look_us) / static_cast<double>(g->looks), static_cast<double>(g->look_max_us));
 }
 
-}  // namespace
+}
 
 void drain_misses() {
     if (!g || !g->ready) return;
-    // Test runners can finish emulation before a small library has linked. This runs only after gameplay.
-    // Include a settled window serving a miss, but do not wait for later optimisations.
     const auto deadline = Clock::now() + std::chrono::seconds(60);
     while (std::any_of(g->active.begin(), g->active.end(), [](const auto &job) { return !job->upgrade; })) {
         std::unique_lock lock(g->mutex);
@@ -2128,8 +1885,6 @@ void set_program(std::span<const std::uint8_t> elf, const std::string &module) {
     for (const std::uint32_t base : g->windows) g->window_caps.push_back(recomp::window_cap(bytes, base));
     g->file_segments = recomp::file_segments(bytes);
     g->watch.assign(g->windows.size(), Watch{});
-    // What was tried for the memory of the old program says nothing about the new one.
-    // A previous program's pending entries must not be written to entries.txt under the new program's name.
     for (const auto &job : g->active)
         if (job->region) job->cancel = true;
     g->failed.clear();
@@ -2137,7 +1892,7 @@ void set_program(std::span<const std::uint8_t> elf, const std::string &module) {
     g->async_tries.clear();
 }
 
-}  // namespace
+}
 
 void program_changed(std::span<const std::uint8_t> elf, const std::string &name) {
     if (!g) return;
@@ -2168,42 +1923,34 @@ void start(std::span<const std::uint8_t> program, const std::string &cache, cons
     for (const std::uint32_t base : g->windows) g->window_caps.push_back(recomp::window_cap(elf, base));
     g->segments = recomp::code_segments(elf);
     g->file_segments = recomp::file_segments(elf);
-    if (elf.empty()) return;  // the program cannot be read (the runner will say so): nothing to translate for
+    if (elf.empty()) return;
 
-    // PS2_EE_LIVE_OPT=-O0 .. -O3 chooses the optimisation level of the libraries; the game waits while one is made, so a quick compile
-    // beats fast code (docs/ee-live.md has the measurements).
     std::string opt = "-O1";
     if (const std::string v = ps2::os::env("PS2_EE_LIVE_OPT"); !v.empty()) opt = v;
     g->flags = lb::compile_flags(opt);
-    // PS2_EE_LIVE_QUICK=<level> is the level of the first translation of a window, the one the game waits for (default -O0: about half the
-    // compile time, code a few percent slower); it is followed by the same translation at the PS2_EE_LIVE_OPT level in the background.
-    // PS2_EE_LIVE_QUICK=off waits for a build at the normal level.
     std::string quick = "-O0";
     if (const std::string v = ps2::os::env("PS2_EE_LIVE_QUICK"); !v.empty()) quick = v;
     g->quick_flags = lb::compile_flags(quick == "off" ? opt : quick);
     g->two_step = quick != "off" && g->quick_flags != g->flags;
     g->keep_work = !ps2::os::env("PS2_EE_LIVE_KEEP").empty();
     g->priority_worker = ps2::os::env("PS2_EE_LIVE_PRIORITY_WORKER") != "0";
-    if (const std::string v = ps2::os::env("PS2_EE_LIVE_REUSE"); v == "0" || v == "1") g->reuse = v[0] - '0';   // 0: no reuse, 1: the first reuse only
-    g->jobs = std::clamp<std::size_t>(std::thread::hardware_concurrency() * 3 / 4, 2, 9);   // a build in the background: most of the machine, below normal priority
-    g->jobs_now = std::clamp<std::size_t>(std::thread::hardware_concurrency(), 2, 16);   // the game is paused while this runs: all of it
+    if (const std::string v = ps2::os::env("PS2_EE_LIVE_REUSE"); v == "0" || v == "1") g->reuse = v[0] - '0';
+    g->jobs = std::clamp<std::size_t>(std::thread::hardware_concurrency() * 3 / 4, 2, 9);
+    g->jobs_now = std::clamp<std::size_t>(std::thread::hardware_concurrency(), 2, 16);
     if (const std::string v = ps2::os::env("PS2_EE_LIVE_JOBS"); !v.empty()) g->jobs = g->jobs_now = std::clamp<std::size_t>(std::strtoul(v.c_str(), nullptr, 10), 1, 16);
-    // PS2_EE_LIVE_BGJOBS=<n>: compilers at a time for the builds in the background only (the game plays meanwhile); a stop keeps all threads.
     if (const std::string v = ps2::os::env("PS2_EE_LIVE_BGJOBS"); !v.empty()) g->jobs = std::clamp<std::size_t>(std::strtoul(v.c_str(), nullptr, 10), 1, 16);
 
-    // The stamp says which libraries this runner may load: the translator, the headers, the flags and the program they were made for.
     std::uint64_t h = 0xCBF29CE484222325ull;
     h = lb::fnv(h, kGeneratorVersion, std::strlen(kGeneratorVersion));
     for (const char *text : {kLiveHdrCpu, kLiveHdrFpu, kLiveHdrVu, kLiveHdrMemory, kLiveHdrMmi, kLiveHdrGenerated, kLiveHdrEeLiveAbi})
         h = lb::fnv(h, text, std::strlen(text));
     for (const std::string &f : g->flags)
-        if (f.rfind("-O", 0) != 0) h = lb::fnv(h, f.data(), f.size() + 1);   // the level of optimisation does not change what a library computes
+        if (f.rfind("-O", 0) != 0) h = lb::fnv(h, f.data(), f.size() + 1);
     h = lb::fnv(h, elf.data(), elf.size());
     const std::size_t layout = sizeof(Cpu);
     h = lb::fnv(h, &layout, sizeof layout);
     g->stamp = h;
 
-    // What earlier runs left: load it now, and clear out what another version made.
     std::size_t modules = 0, files = 0;
     std::error_code error;
     if (fs::is_directory(g->cache, error)) {
@@ -2216,12 +1963,11 @@ void start(std::span<const std::uint8_t> program, const std::string &cache, cons
                 if (file.compare(0, 8, mine) == 0) {
                     const std::string name = file.substr(15, file.size() - 20);
                     g->whole.insert(name);
-                    if (std::ifstream in(e.path()); in && in.get() == 'f') g->fast.insert(name);   // "fast": only a quick library so far
+                    if (std::ifstream in(e.path()); in && in.get() == 'f') g->fast.insert(name);
                 } else {
                     fs::remove(e.path(), error);
                 }
             } else if (e.is_regular_file() && file.size() > 15 && file[8] == '-' && (file.ends_with(".calls") || file.ends_with(".image"))) {
-                // A quick library whose upgrade the run that made it did not finish
                 State::PendingUpgrade p;
                 if (file.compare(0, 8, mine) == 0 && read_upgrade_marker(e.path(), p)) g->pending.push_back(std::move(p));
                 else fs::remove(e.path(), error);
@@ -2229,20 +1975,18 @@ void start(std::span<const std::uint8_t> program, const std::string &cache, cons
                 if (prefix == mine) libraries.push_back(e.path());
                 else fs::remove(e.path(), error);
             } else if (e.is_directory() && ps2::os::utf8(e.path().filename()).rfind("work-", 0) == 0) {
-                fs::remove_all(e.path(), error);  // a build the last run did not finish
+                fs::remove_all(e.path(), error);
             }
         }
         std::sort(libraries.begin(), libraries.end());
         std::vector<const ps2::ModuleInfo *> quick_modules, normal_modules;
         for (const fs::path &p : libraries) {
-            // Suffix flags after the stamp dash: 'q' marks a quick build (rank 0), 'w' marks a whole (non-focused) build.
             const std::string stem = ps2::os::utf8(p.stem());
             const int rank = stem.find('q', 9) == std::string::npos ? 1 : 0;
             const bool whole = stem.find('w', 9) != std::string::npos;
             if (load_library(p, modules, rank, whole, rank ? &normal_modules : &quick_modules)) ++files;
             else fs::remove(p, error);
         }
-        // A loaded image whose quick library is gone has nothing to upgrade.
         std::erase_if(g->pending, [&](const State::PendingUpgrade &p) {
             if (p.name.empty()) return false;
             fs::path library = p.marker;
@@ -2251,7 +1995,7 @@ void start(std::span<const std::uint8_t> program, const std::string &cache, cons
                 fs::remove(p.marker, error);
                 return true;
             }
-            if (!p.focused) {   // the run may have ended before it wrote the mark of the whole image
+            if (!p.focused) {
                 g->whole.insert(p.name);
                 g->fast.insert(p.name);
             }
@@ -2267,12 +2011,11 @@ void start(std::span<const std::uint8_t> program, const std::string &cache, cons
         return;
     }
     lb::use_environment();
-    // PS2_EE_LIVE_BG=0 switches off the translation of settled windows in the background (frame_tick): only misses are translated then.
     const std::string bg = ps2::os::env("PS2_EE_LIVE_BG");
     g->background = bg != "0" && bg != "off";
     g->verbose = !ps2::os::env("PS2_EE_LIVE_VERBOSE").empty();
     g->watch.assign(g->windows.size(), Watch{});
-    ps2::os::at_exit(quit_worker);   // even with the window watch off, a miss can start a worker
+    ps2::os::at_exit(quit_worker);
     ps2::os::at_run_end(stop_at_run_end);
     g->ready = true;
     say("translating code the build does not have while the game runs%s, with %s, into %s", g->background ? " (windows that settle are translated in the background)" : "", ps2::os::utf8(g->compiler).c_str(), cache.c_str());
@@ -2281,11 +2024,8 @@ void start(std::span<const std::uint8_t> program, const std::string &cache, cons
 bool started() { return g != nullptr; }
 bool active() { return g && g->ready; }
 
-constexpr std::uint32_t kLoadedCap = 0x400000;   // the longest run of memory taken as a loaded program (loaded_run) or as the image of a segment
+constexpr std::uint32_t kLoadedCap = 0x400000;
 
-// Code the game read from the disc into memory that its executable never mentions (Tekken 5: the boot program is a small loader, the game
-// proper is read to 0x001EA000 and called from there). There is no window and no segment to go by, so the run of non-empty 16 KiB units
-// around the address is the image, as for a window, only longer: such a program is 1 to 2 MiB with data between its code.
 bool loaded_run(std::uint32_t pc, std::uint32_t &base, std::uint32_t &size) {
     constexpr std::uint32_t kUnit = recomp::kWindowUnit, kLowest = 0x00100000u;
     if (pc < kLowest || pc >= kRamSize || (pc & 3u)) return false;
@@ -2302,7 +2042,6 @@ bool loaded_run(std::uint32_t pc, std::uint32_t &base, std::uint32_t &size) {
     while (first > kLowest && last - first + kUnit < kLoadedCap / 2 && filled(first - kUnit)) first -= kUnit;
     while (last + 2 * kUnit <= kRamSize && last + kUnit - first < kLoadedCap && filled(last + kUnit)) last += kUnit;
     std::uint32_t begin = first, end = last + kUnit;
-    // What the executable's own file fills (its code and its data, which the game writes all the time) is not part of the image.
     for (const auto &[address, bytes] : g->file_segments) {
         if (pc - address < bytes) return false;
         if (address >= end || address + bytes <= begin) continue;
@@ -2315,10 +2054,6 @@ bool loaded_run(std::uint32_t pc, std::uint32_t &base, std::uint32_t &size) {
     return true;
 }
 
-// Words of memory that point into the image [base, base + size) at something that is not zero: possible function starts. A jump table
-// a data file brought in, a table of callbacks the game filled in at start-up, a function pointer in an object: none of them is in the
-// image, so the search of the image does not see them, and each was one stop of its own (Tekken 5: 918 of 1350). Only those that nothing
-// translated serves yet are of use.
 std::vector<std::uint32_t> pointers_into(std::uint32_t base, std::uint32_t size) {
     std::vector<std::uint32_t> found;
     for (std::uint32_t at = 0; at + 4 <= kRamSize; at += 4) {
@@ -2337,11 +2072,6 @@ std::vector<std::uint32_t> pointers_into(std::uint32_t base, std::uint32_t size)
     return found;
 }
 
-// Keeps of the pointers the ones that can be the start of a function: the instruction before it is the delay slot of a `jr ra` (zero
-// padding between skipped), the way the code of a program is packed, or the `jr ra` itself when its delay slot is a nop. A pointer into the
-// middle of a function (a jump table, a return address, a number that looks like an address) is no entry: for the program's own code the
-// build has found its functions already (it looks at every word of the file), and what such a pointer would add is a copy of a function
-// body from the middle on, with everything that body calls.
 std::vector<std::uint32_t> function_starts(std::vector<std::uint32_t> pointers) {
     constexpr std::uint32_t kJrRa = 0x03E00008u;
     const auto word = [](std::uint32_t at) {
@@ -2361,8 +2091,6 @@ std::vector<std::uint32_t> function_starts(std::vector<std::uint32_t> pointers) 
     return pointers;
 }
 
-// The image for code of the executable's segment [address, address + bytes) around `at`: all of the segment, or the longest stretch kLoadedCap
-// allows around `at` when it is bigger than that. At least two units, so that a short segment still has room for a function's tail.
 void segment_image(std::uint32_t address, std::uint32_t bytes, std::uint32_t at, std::uint32_t &base, std::uint32_t &size) {
     const std::uint32_t first = address & ~3u, last = first + (bytes & ~3u);
     base = first;
@@ -2371,9 +2099,6 @@ void segment_image(std::uint32_t address, std::uint32_t bytes, std::uint32_t at,
     if (size < 2 * recomp::kWindowUnit) size = std::min<std::uint32_t>(2 * recomp::kWindowUnit, kRamSize - base);
 }
 
-// A loaded-code region (flat) whose earlier whole translation at the same base still matches enough of its check words
-// (all words for tiny modules < 8 checks, at least half for larger ones) only needs the missed entry translated; once a
-// different overlay replaces it or a split region starts at a new base, the new overlay is translated as a whole.
 bool flat_whole_present(std::uint32_t pc, std::uint32_t base, std::uint32_t size) {
     if (size < 4) return false;
     const std::vector<ps2::CoveringModule> covering = ps2::modules_covering(pc);
@@ -2391,7 +2116,6 @@ bool flat_whole_present(std::uint32_t pc, std::uint32_t base, std::uint32_t size
         for (std::uint32_t k = 0; k < m.check_count; ++k) {
             const std::uint32_t off = m.checks[2 * k];
             if (off > m.size - 4) { valid = false; break; }
-            // Words outside the current flat region [base, base + size) cannot confirm that the region still holds this overlay.
             if (off > size - 4) {
                 if (++miss > max_miss) break;
                 continue;
@@ -2409,8 +2133,6 @@ bool flat_whole_present(std::uint32_t pc, std::uint32_t base, std::uint32_t size
     return false;
 }
 
-// Prefer executable segments. Some games also put code in writable, file-backed segments (issue #142).
-// Use the same selection for synchronous translation and the worker path.
 bool program_image(std::uint32_t pc, std::uint32_t &base, std::uint32_t &size) {
     for (const auto *segments : {&g->segments, &g->file_segments})
         for (const auto &[address, bytes] : *segments)
@@ -2421,9 +2143,6 @@ bool program_image(std::uint32_t pc, std::uint32_t &base, std::uint32_t &size) {
     return false;
 }
 
-// The targets of the calls and jumps (jal, j) of the image that point into the image and that something translated already serves
-// (the build, a library made earlier, in place now). A translation of a miss in the program's own code leaves them alone: they stay
-// calls through the dispatcher, and the library holds what is new, not the whole call tree below the one function that was missed.
 std::vector<std::uint32_t> served_calls(const std::vector<std::uint8_t> &image, std::uint32_t base) {
     std::vector<std::uint32_t> targets;
     for (std::size_t at = 0; at + 4 <= image.size(); at += 4) {
@@ -2439,21 +2158,12 @@ std::vector<std::uint32_t> served_calls(const std::vector<std::uint8_t> &image, 
     return targets;
 }
 
-// A translation of the program's own segment: its code is the stretch the program's analysis reached, the rest of the segment is data
-// (tables, strings, the game's variables), and a word of memory that points into the data is a number, not a function. What is served
-// already is left alone (served_calls). The checks are the first words of the entries, as for any image with data between its code: a
-// guess that was data and is rewritten takes only its own entry out.
 void limit_to_new_code(recomp::LiveRequest &request, const std::vector<std::uint32_t> &misses) {
     program_code_range(request, misses);
     request.sparse_checks = true;
     request.served = served_calls(request.image, request.base);
 }
 
-// Functions of the program itself that a translated image calls (jal, j) and nothing translated serves. The build never reached them,
-// because only this code calls them (Tekken 5: the loader program's library, called by the game it loads: 47 stops of 0.2 to 1 s).
-// They are translated right after the image, in one more library, instead of one stop each; their addresses go to entries.txt.
-// A quick library's upgrade is not queued here but returned: the caller queues it after the image's own, so that the smaller image (its
-// code is what runs most) gets the normal flags first (Zone of the Enders: 1,916 instructions in the image against 26,356 in its calls).
 struct CallsUpgrade {
     recomp::LiveRequest request;
     std::size_t count = 0;
@@ -2486,7 +2196,7 @@ std::vector<CallsUpgrade> translate_program_calls(const std::vector<std::uint8_t
         std::vector<std::uint32_t> mine;
         for (const std::uint32_t t : targets)
             if (t - seg_base < seg_size) mine.push_back(t);
-        if (mine.empty()) break;   // cannot happen: the first target is inside the image taken around it
+        if (mine.empty()) break;
         targets.erase(std::remove_if(targets.begin(), targets.end(), [&](std::uint32_t t) { return t - seg_base < seg_size; }), targets.end());
         recomp::LiveRequest request;
         request.base = seg_base;
@@ -2496,10 +2206,6 @@ std::vector<CallsUpgrade> translate_program_calls(const std::vector<std::uint8_t
         request.entries = mine;
         request.candidates = function_starts(pointers_into(request.base, static_cast<std::uint32_t>(request.image.size())));
         limit_to_new_code(request, mine);
-        // The game waits for this library (the image calls these functions as soon as it runs), so it is made as the image's own first
-        // library is: quick, with little optimisation, and made again with the normal flags in the background while the game goes on.
-        // With the normal flags straight away, 192 functions of DT Racer took 101 s on a laptop with two fast cores, and the player closed
-        // the game during the wait.
         const bool quick = g->two_step && g->background;
         say("the image calls %zu functions of the program that no translated code has: translating them now%s, the game waits", mine.size(), quick ? " (quick)" : "");
         const auto began = Clock::now();
@@ -2525,22 +2231,19 @@ std::vector<CallsUpgrade> translate_program_calls(const std::vector<std::uint8_t
 
 bool translate_missing(std::uint32_t pc) {
     if (!g || !g->ready || g->failed.count(pc)) return false;
-    ps2::check_program_units();   // what serves the rest of the code is asked below (has_code)
+    ps2::check_program_units();
     const auto began = Clock::now();
     std::error_code error;
-    // The game waits from here on: builds that only improve code start no more compilers until it goes on.
     struct Waiting {
         Waiting() { ++g->priority_work; }
         ~Waiting() { --g->priority_work; }
     } waiting;
 
-    // A window that settled earlier may have been built in the background by now: take it in, and the game goes on without a pause.
     if (g->done_count.load()) {
         take_finished();
         if (ps2::has_code(pc)) return true;
     }
 
-    // Which window is it in: the same rule as scripts/windows.py capture (a window reaches as far as the game wrote to it).
     std::uint32_t base = 0, size = 0;
     bool found = false;
     for (std::size_t i = 0; i < g->windows.size(); ++i) {
@@ -2558,8 +2261,6 @@ bool translate_missing(std::uint32_t pc) {
     if (!found && loaded_run(pc, base, size)) found = flat = true;
     if (!found) {
         g->failed.insert(pc);
-        // Say why loaded_run turned it down (a log of a tester is all that is known of such a stop: Tekken 5, issue 42) and which
-        // translated modules know the address, whether in place or not.
         std::uint32_t words = 0;
         const std::uint32_t unit = pc & ~(recomp::kWindowUnit - 1);
         if (pc < kRamSize && unit + recomp::kWindowUnit <= kRamSize)
@@ -2575,14 +2276,10 @@ bool translate_missing(std::uint32_t pc) {
     std::vector<std::uint8_t> image(g_ram + base, g_ram + base + size);
     const std::string name = (region ? "main_" : "") + recomp::window_name(base, image.data(), image.size());
 
-    // The same code as an image translated before, under another name (the game changed data in the window, or loaded the same file over
-    // other leftovers): its translation serves again, nothing is translated.
-    // If the reused module is still an unoptimized quick (-O0, rank 0) library loaded from an earlier session whose background upgrade
-    // never finished, queue one background -O1 upgrade per source module so the game does not stay permanently stuck on -O0 code.
     int reused_rank = 1;
     std::string reused_source;
     if (reuse_for_miss(pc, std::string(region ? "program code at 0x" : flat ? "loaded code at 0x" : "window 0x") + lb::hex(base, 8) + ", image " + name, &reused_rank, &reused_source)) {
-        const bool waits = std::any_of(g->pending.begin(), g->pending.end(), [&](const State::PendingUpgrade &p) { return p.name == reused_source; });   // made by queue_pending_upgrades
+        const bool waits = std::any_of(g->pending.begin(), g->pending.end(), [&](const State::PendingUpgrade &p) { return p.name == reused_source; });
         if (reused_rank == 0 && g->two_step && g->background && !region && !waits && g->reused_upgrades.insert(reused_source).second) {
             recomp::LiveRequest up;
             up.base = base;
@@ -2597,20 +2294,13 @@ bool translate_missing(std::uint32_t pc) {
         return true;
     }
 
-    // The window settled a while ago and its translation is under way in the background: wait for the rest of it.
     if (!region && !flat && use_background(pc, base, name)) {
         say("switched in after %.1f s of waiting for the background translation", lb::seconds_since(began));
         return true;
     }
 
-    // A window image that was translated as a whole before (by this run or an earlier one) only lacks the entry point that was missed:
-    // translating all of it again for that costs seconds. One that was not (the build has a module of the same code, made from the
-    // entry points it knew) is looked through completely this time.
-    // A view that serves nearly all of an earlier translation of this window is in place: what is missing is new code, translated alone.
     const bool whole_done = g->whole.count(name) != 0 || (flat && flat_whole_present(pc, base, size)) || (!region && !flat && ps2::window_reused(base, size));
-    static const bool force_focus = !ps2::os::env("PS2_EE_LIVE_FOCUS").empty();   // debugging: every miss translates only what it reaches
-    // Most of the window is code translated before (a view serves at least half of a whole translation of it): what is missing is translated,
-    // and calls to what is served stay calls through the dispatcher.
+    static const bool force_focus = !ps2::os::env("PS2_EE_LIVE_FOCUS").empty();
     std::string known;
     const bool partly = !whole_done && !region && !flat && !force_focus && mostly_known(pc, known);
     if (g->verbose) say("miss 0x%08X: %s", pc, ps2::module_report(pc).c_str());
@@ -2623,8 +2313,6 @@ bool translate_missing(std::uint32_t pc) {
     request.image = image;
     request.name = name;
     request.focused = region || whole_done || partly || force_focus;
-    // Loaded code keeps the sparse checks (the first words of its entries): with every word checked, a few changed data words in a big
-    // overlay take its whole library out of use (Metal Gear Solid 3: 29 of 543172 words, then a new 30 s stop).
     request.sparse_checks = flat;
     if (region) limit_to_new_code(request, {pc});
     if (partly) request.served = served_calls(request.image, base);
@@ -2633,14 +2321,9 @@ bool translate_missing(std::uint32_t pc) {
     if (g->verbose && region) say("%zu pointers into the program's code, %zu of them follow a return", request.candidates.size(), function_starts(request.candidates).size());
     if (region) request.candidates = function_starts(std::move(request.candidates));
     const double pointers_s = lb::seconds_since(pointers_began);
-    // The first translation of a whole window is the long one: it is compiled with little optimisation (the game waits for it), and the
-    // same code is made again with the normal flags in the background afterwards. Large flat loaded-code regions (e.g. Ratchet: Deadlocked's
-    // 4 MiB level/station overlay) can also reach hundreds of functions on a focused miss, so use two-step for flat focused misses too.
     const bool quick = (!request.focused || flat) && g->two_step;
     request.entries.push_back(pc);
     std::size_t static_calls = 0, known_entries = 0;
-    // An image that is translated as a whole now: the calls the program itself makes into the window, and what entries.txt knows of this
-    // image from before, are translated together with the entry point that was missed, so that this is not repeated for each of them.
     const auto entries_began = Clock::now();
     if (!request.focused) add_window_entries(request, static_calls, known_entries);
     const double entries_s = lb::seconds_since(entries_began);
@@ -2675,8 +2358,6 @@ bool translate_missing(std::uint32_t pc) {
     say("switched in after %.1f s%s (translate %.1f, compile %.1f, link %.1f): %zu entry points%s%s, %zu pointers found in memory, %zu instructions, %zu files", lb::seconds_since(began), quick ? " (quick)" : "", built.timing.generate, built.timing.compile, built.timing.link,
         built.generated.accepted.size(), static_calls ? " (calls of the program included)" : "", known_entries ? " (entries.txt included)" : "", request.candidates.size(), built.generated.code, built.files);
     if (g->verbose) say("looking for pointers in memory took %.3f s", pointers_s);
-    // Loaded code is not watched like a window: its marker has a later run finish what this one may not (the player may close the game while
-    // it waits for the functions below already).
     fs::path marker;
     if (quick && flat) marker = mark_image(built.library, request, built.generated.accepted);
     std::vector<CallsUpgrade> calls_upgrades;
@@ -2686,7 +2367,7 @@ bool translate_missing(std::uint32_t pc) {
         if (quick) g->fast.insert(name);
         write_marker(name, quick);
     }
-    if (!flat) remember(name, base, image, {pc}, region);   // a loaded program is not an overlay of the build: eerecomp checks those word for word
+    if (!flat) remember(name, base, image, {pc}, region);
     if (quick) {
         g->reused_upgrades.insert(name);
         queue_upgrade(base, name, std::move(image), flat, std::move(request.candidates), std::move(request.entries), std::move(built.generated.accepted), request.focused, std::move(marker));
@@ -2696,7 +2377,7 @@ bool translate_missing(std::uint32_t pc) {
 }
 
 bool nothing_at(std::uint32_t pc) {
-    constexpr std::uint8_t zeros[64] = {};   // a function or a case of a switch may begin with a nop, not with sixteen
+    constexpr std::uint8_t zeros[64] = {};
     if (!g || snapshot::speculating() || pc > kRamSize - sizeof zeros || (pc & 3u) || std::memcmp(g_ram + pc, zeros, sizeof zeros)) return false;
     std::uint32_t base = 0, size = 0;
     for (std::size_t i = 0; i < g->windows.size(); ++i)
@@ -2704,8 +2385,6 @@ bool nothing_at(std::uint32_t pc) {
     return !program_image(pc, base, size) && !loaded_run(pc, base, size);
 }
 
-// The game continues while the worker builds. Keep the background job limit and priority even on a miss:
-// only a synchronous caller that is actually waiting for the result should promote a build to urgent.
 bool translate_missing_async(std::uint32_t pc) {
     if (!g || !g->ready || pc >= kRamSize || (pc & 3u)) return false;
     if (g->done_count.load()) {
@@ -2714,8 +2393,6 @@ bool translate_missing_async(std::uint32_t pc) {
     }
     if (g->async_pcs.count(pc) || g->failed.count(pc)) return false;
     ++g->async_misses;
-    // Compare the code at pc first. Changes to data elsewhere can give the same code several image names
-    // (Metal Gear Solid 3's stage images made five builds of one window that way).
     if (pc <= kRamSize - 256)
         for (const std::shared_ptr<BgJob> &j : g->active)
             if (!j->upgrade && !j->cancel && pc - j->base < j->image.size() && j->image.size() - (pc - j->base) >= 256 && std::memcmp(j->image.data() + (pc - j->base), g_ram + pc, 256) == 0) {
@@ -2741,11 +2418,10 @@ bool translate_missing_async(std::uint32_t pc) {
         say("0x%08X lies outside the program, its %zu windows and loaded code: no library queued", pc, g->windows.size());
         return false;
     }
-    ps2::check_program_units();   // the game may have written over boot code that was serving some calls
+    ps2::check_program_units();
     std::vector<std::uint8_t> image(g_ram + base, g_ram + base + size);
     const std::string name = (region ? "main_" : "") + recomp::window_name(base, image.data(), image.size());
     if (reuse_for_miss(pc, std::string(region ? "program code at 0x" : flat ? "loaded code at 0x" : "window 0x") + lb::hex(base, 8) + ", image " + name)) return true;
-    // A build for this image is already under way (the window settled earlier).
     for (const std::shared_ptr<BgJob> &j : g->active)
         if (j->base == base && j->name == name && !j->upgrade && !j->cancel) {
             g->async_pcs.insert(pc);
@@ -2771,7 +2447,7 @@ bool translate_missing_async(std::uint32_t pc) {
     job->region = region;
     job->sparse = flat;
     job->focused = region || whole_done || partly || force_focus;
-    job->quick = !job->focused && g->two_step && g->background;   // with the watch off, no upgrade would follow
+    job->quick = !job->focused && g->two_step && g->background;
     job->entries.push_back(pc);
     job->candidates = pointers_into(base, size);
     if (region) job->candidates = function_starts(std::move(job->candidates));
@@ -2785,6 +2461,6 @@ bool translate_missing_async(std::uint32_t pc) {
     return false;
 }
 
-}  // namespace ps2::ee::live
+}
 
 #endif

@@ -16,24 +16,6 @@
 #include <cstring>
 #include <unordered_map>
 
-// The main processor interpreter.
-//
-// A game reaches code the build has no translation for (another stage, another path through the menus): the translated program stops
-// there, or the game waits while the code is translated and compiled (ee_live.cpp). This runs that code instead, one instruction at a
-// time, and hands control back to translated code at the first place that has some.
-//
-// It does what recomp/codegen.cpp writes for the same instructions, and charges cycles the way the translated code does, so that a game
-// goes the same way (the same state, the same emulated time) whichever of the two ran a piece of code:
-//   - a plain instruction costs 1, a branch with its delay slot costs 2, whether the branch is taken or not;
-//   - translated code adds the plain instructions up and charges them in blocks: at the next branch (together with the branch's 2), before
-//     a syscall, before COP0 register 25 (the performance counters), at the entry of a block that a branch can reach (a label) and at
-//     the end of a 16 KiB unit. Hardware that is read or written in the middle of a block (a timer, a DMA channel) sees the time of the
-//     last charge, not the exact instruction. So that the interpreter shows hardware the same time, it keeps the same count and charges at
-//     the same places: a label is a target of a branch or jump that the scan of the 16 KiB around it finds (labels_for);
-//   - the preemption point of a backward branch (budget below zero: preempt()) is the same.
-// The first port of this was upstream's pull request 33 (commit 686d9aa, "An EE interpreter for code the translation lacks", MIT), which
-// follows codegen.cpp the same way; this one follows our codegen.cpp (floating point flags, the performance counters, branches in delay
-// slots, the cycle count).
 namespace ps2 {
 
 bool g_turn_trace = false;
@@ -43,8 +25,6 @@ namespace {
 using recomp::Flow;
 using recomp::Insn;
 using enum recomp::Op;
-
-// ---------------------------------------------------------------------------------------------------------------- registers
 
 std::uint32_t w(const Cpu &c, std::uint32_t r) { return r ? c.r[r].w[0] : 0u; }
 std::uint64_t d(const Cpu &c, std::uint32_t r) { return r ? c.r[r].d[0] : 0ull; }
@@ -78,8 +58,6 @@ bool condition_value(Cpu &c, const Insn &i) {
     }
 }
 
-// PS2_WATCH_REGS=3 (memory.cpp, loop_hit): while g_turn_trace is set, a conditional branch, a load and a system call print what they work
-// on, so that the exit test of a watched loop shows in two turns. At most 800 lines.
 int g_turn_lines = 0;
 bool turn_line() {
     if (++g_turn_lines <= 800) return true;
@@ -103,10 +81,6 @@ bool condition(Cpu &c, const Insn &i) {
     return taken;
 }
 
-// ---------------------------------------------------------------------------------------------------------------- plain instructions
-
-// Executes one instruction that does not change the flow of control, the way codegen.cpp's simple() writes it. False when the game was
-// stopped (an instruction the translator does not do either).
 template <recomp::Op OpCode = Count> bool simple_exec(Cpu &c, const Insn &i);
 
 bool simple(Cpu &c, const Insn &i) {
@@ -115,7 +89,7 @@ bool simple(Cpu &c, const Insn &i) {
                       i.op == Lwc1 || i.op == Lqc2;
     const std::uint32_t at = load ? addr(c, i) : 0u;
     const bool ok = simple_exec(c, i);
-    if (i.op == Mfc0 && turn_line()) {  // Count (9) and the other coprocessor 0 registers a loop may measure time with
+    if (i.op == Mfc0 && turn_line()) {
         std::fprintf(stderr, "[loop]     pc %08X Mfc0 $%u -> %X\n", i.pc, i.rd(), w(c, i.rt()));
         return ok;
     }
@@ -426,8 +400,6 @@ template <recomp::Op OpCode> bool simple_exec(Cpu &c, const Insn &i) {
     return true;
 }
 
-// A tier 1 call can only reach an operation on registers. No syscall, interrupt,
-// interlock or hardware access can re-enter the guest while a page is executing.
 template <recomp::Op op> constexpr ee::tier1::Helper register_op() {
     if constexpr ((op >= Mult && op <= Divu) || (op >= Madd && op <= Pexcw) ||
                   (op >= AddS && op <= CvtSW) || (op >= Vaddbc && op <= Vior) ||
@@ -437,7 +409,7 @@ template <recomp::Op op> constexpr ee::tier1::Helper register_op() {
     return nullptr;
 }
 
-}  // namespace
+}
 
 ee::tier1::Helper ee::tier1::register_helper(recomp::Op op) {
     if constexpr (ee::tier1::supported) {
@@ -451,12 +423,9 @@ ee::tier1::Helper ee::tier1::register_helper(recomp::Op op) {
 
 namespace {
 
-// ---------------------------------------------------------------------------------------------------------------- decoding
-
-// decode() and flow() are two calls into another file; the same words come again and again, so the answer is kept by the word.
 struct Decoded {
     std::uint32_t word = 0;
-    recomp::Op op = recomp::Op::Sll;   // what 0 (a nop) decodes to: an empty slot is right for every word that hashes elsewhere
+    recomp::Op op = recomp::Op::Sll;
     Flow flow = Flow::None;
 };
 Decoded g_decoded[4096];
@@ -475,31 +444,21 @@ inline Insn fetch(std::uint32_t pc) {
     return Insn{pc, word, decoded(word).op};
 }
 
-// ---------------------------------------------------------------------------------------------------------------- labels
-
-// Where translated code charges the plain instructions it has added up (the top of this file): at the blocks' starts. A label of the
-// translation is a target of a branch or jump (inside its unit, or an entry of the unit when it is in another one), a function entry and
-// the start of a 16 KiB unit. The interpreter finds the targets by looking through the 16 KiB around the code it runs, and a bit more on
-// both sides (a branch reaches 128 KiB; functions do not branch that far), once per frame and 16 KiB of code and again when the game has
-// flushed its instruction cache (an overlay loaded and called within one frame). It is exact for code the
-// scan sees as the translator saw it; a data word that looks like a branch makes one label too many, which costs nothing but the position
-// of a charge inside a block.
 constexpr std::uint32_t kRegionBytes = 0x4000, kRegionWords = kRegionBytes / 4, kScanMargin = 0x8000;
 
 struct Labels {
     std::uint64_t generation = 0;
     std::uint32_t base = 0;
     std::uint64_t hash = 0;
-    std::uint64_t frame = ~0ull, epoch = 0;   // when the hash was last looked at; the epoch is the one of dispatch_cache.hpp
+    std::uint64_t frame = ~0ull, epoch = 0;
     std::uint64_t bits[kRegionWords / 64] = {};
     bool is(std::uint32_t pc) const {
         const std::uint32_t o = (pc - base) >> 2;
         return (bits[o >> 6] >> (o & 63u)) & 1u;
     }
 };
-std::unordered_map<std::uint32_t, Labels> g_labels;   // by 16 KiB region; nodes stay where they are
+std::unordered_map<std::uint32_t, Labels> g_labels;
 
-// The scan reads the memory itself, not through ld32(): a word of hardware must not be read for looking at it.
 inline std::uint32_t ram_word(std::uint32_t a) {
     std::uint32_t v;
     std::memcpy(&v, g_ram + a, 4);
@@ -521,12 +480,11 @@ void scan_labels(Labels &l) {
     std::uint64_t before[kRegionWords / 64];
     std::memcpy(before, l.bits, sizeof before);
     for (auto &b : l.bits) b = 0;
-    l.bits[0] = 1;   // the start of the unit: translated code charges before it runs on into the next unit
+    l.bits[0] = 1;
     const std::uint32_t from = l.base >= kScanMargin ? l.base - kScanMargin : 0u, to = std::min(l.base + kRegionBytes + kScanMargin, kRamSize);
     for (std::uint32_t a = from; a < to; a += 4) {
         const std::uint32_t word = ram_word(a);
         const std::uint32_t top = word >> 26;
-        // Only jumps and branches can be targets: keep the other words out of decode() (most of the words)
         if (top != 0 && top != 1 && top != 2 && top != 3 && !(top >= 4 && top <= 7) && !(top >= 20 && top <= 23) && top != 16 && top != 17 && top != 18) continue;
         const Insn i = recomp::decode(word, a);
         switch (recomp::flow(i.op)) {
@@ -539,8 +497,6 @@ void scan_labels(Labels &l) {
             l.bits[o >> 6] |= 1ull << (o & 63u);
         }
     }
-    // A tier 1 block depends on the labels and on its own words, which it compares itself. Data beside the code changes in every frame
-    // in some games (Metal Gear Solid 3, Silent Hill 2): the labels stay the same then, and so do the blocks.
     if (std::memcmp(before, l.bits, sizeof before)) ++l.generation;
 }
 
@@ -548,7 +504,7 @@ const std::uint64_t *const g_epoch = soft_epoch_ptr();
 
 const Labels *labels_for(std::uint32_t pc) {
     const std::uint32_t base = pc & ~(kRegionBytes - 1u);
-    static Labels outside;   // code that is not in main memory (the scratchpad): the start of the region is all there is
+    static Labels outside;
     if (base >= kRamSize) {
         outside.base = base;
         outside.epoch = *g_epoch;
@@ -569,10 +525,8 @@ const Labels *labels_for(std::uint32_t pc) {
     return &l;
 }
 
-// ---------------------------------------------------------------------------------------------------------------- accounting
-
-std::uint64_t g_charged = 0;   // cycles charged by the shared execution loop
-std::uint64_t g_entries = 0;   // times dispatch() started it
+std::uint64_t g_charged = 0;
+std::uint64_t g_entries = 0;
 
 void report() {
     if (const auto t = ee::tier1::stats(); t.blocks && !os::env("PS2_EE_TIER1_STATS").empty())
@@ -585,7 +539,7 @@ void report() {
 }
 [[maybe_unused]] const bool g_report_registered = (os::at_exit(report), true);
 
-}  // namespace
+}
 
 std::uint64_t interp_instructions() { return g_charged; }
 
@@ -596,11 +550,8 @@ inline void charge(Cpu &c, std::uint32_t n) {
     g_charged += n;
 }
 
-// ---------------------------------------------------------------------------------------------------------------- control flow
-
 enum class Go { Continue, Return, Dispatch };
 
-// A branch or jump with its delay slot has run, and the code goes on at `pc`. A backward one is where translated code may be preempted.
 inline Go jump(Cpu &c, std::uint32_t target, std::uint32_t from, std::uint32_t &pc) {
     if (target <= from && c.budget < 0 && preempt_at(c, target)) {
         c.pc = target | kUnwind;
@@ -610,19 +561,17 @@ inline Go jump(Cpu &c, std::uint32_t target, std::uint32_t from, std::uint32_t &
     return Go::Continue;
 }
 
-// What the flow of control does once the instruction in hand has run (codegen.cpp, Next).
 struct Next {
     enum Kind { Jump, Call, Return, Indirect, IndirectCall };
     Kind kind;
-    std::uint32_t pc;    // Jump, Call: the target
-    std::uint32_t ret;   // Call, IndirectCall: where the callee returns to
-    std::uint32_t var;   // Return, Indirect, IndirectCall: the target
+    std::uint32_t pc;
+    std::uint32_t ret;
+    std::uint32_t var;
     bool known() const { return kind == Jump || kind == Call; }
 };
 
-constexpr unsigned kMaxNesting = 8;   // codegen.cpp: the same limit on branches in delay slots
+constexpr unsigned kMaxNesting = 8;
 
-// A call to a known target: translated code calls inside its own image without setting c.pc (interp.hpp, call_quiet)
 inline void call_direct(Cpu &c, std::uint32_t target, std::uint32_t from, std::uint32_t depth) {
     if (same_image(from, target)) call_quiet(c, target, depth);
     else call(c, target, depth);
@@ -651,12 +600,6 @@ Go transfer(Cpu &c, const Next &n, std::uint32_t from, std::uint32_t depth, std:
     return Go::Return;
 }
 
-// Runs the instruction at p as the delay slot of the pending transfer `next`, then makes the transfer. A branch there does what
-// ps2autotests recorded on a console (codegen.cpp, slot_flow): the first branch has already sent the fetch to its target, so the
-// instruction at that target becomes the delay slot of the second branch, which then goes to its own target. A branch-likely that is not
-// taken drops that instruction instead. BC1T and BC1F are the exception in the recording: the result is that of the last branch of the
-// chain, as if each one replaced the earlier target and took the instruction after it in memory as its delay slot. A syscall in a delay
-// slot resumes at the destination of the branch.
 Go slot_flow(Cpu &c, std::uint32_t p, const Next &next, unsigned nesting, std::uint32_t depth, std::uint32_t &pc) {
     const Insn x = fetch(p);
     if (x.op == Invalid || nesting > kMaxNesting) {
@@ -712,8 +655,6 @@ Go slot_flow(Cpu &c, std::uint32_t p, const Next &next, unsigned nesting, std::u
     }
     if (!has_condition || go) {
         if (x.op == Bc1f || x.op == Bc1t) return slot_flow(c, p + 4, to, nesting + 1, depth, pc);
-        // When the pending transfer is a jump through a register (jr, jalr), its target is only known now; the instruction there is the
-        // slot all the same (WRC 4: blez, blez in its slot, both to a jr ra).
         return slot_flow(c, next.known() ? next.pc : next.var, to, nesting + 1, depth, pc);
     }
     if (!likely) return transfer(c, next, p, depth, pc);
@@ -723,12 +664,8 @@ Go slot_flow(Cpu &c, std::uint32_t p, const Next &next, unsigned nesting, std::u
     return transfer(c, skipped, p, depth, pc);
 }
 
-}  // namespace
+}
 
-// The delay slot of a chain of branches in delay slots that lies where a register points (codegen.cpp, runtime_slot): the translated code
-// cannot know the instruction, so it asks the dispatcher (dispatch.cpp) to run the one at c.pc here, and makes the transfer to `to` itself
-// when c.pc is `to` afterwards. A syscall there resumes at `to`, as in slot_flow; a branch there (a third level of the chain at an address
-// only known at run time) is not done, as before this existed.
 void delay_slot_at(Cpu &c, std::uint32_t to) {
     const std::uint32_t p = c.pc;
     const Insn x = fetch(p);
@@ -747,7 +684,6 @@ void delay_slot_at(Cpu &c, std::uint32_t to) {
 
 namespace {
 
-// The delay slot of a branch whose slot is not a branch or a syscall: one plain instruction.
 inline bool slot(Cpu &c, const Insn &ds) {
     if (ds.op == Invalid) {
         stop(c, ds.pc, "unsupported delay slot");
@@ -759,14 +695,11 @@ inline bool slot(Cpu &c, const Insn &ds) {
 bool g_verbose = false, g_verbose_known = false;
 std::uint32_t g_reported = 0;
 
-}  // namespace
-
-// ---------------------------------------------------------------------------------------------------------------- the interpreter
+}
 
 void interpret(Cpu &c, std::uint32_t, std::uint32_t depth) { [[clang::musttail]] return interpret_from(c, c.pc, depth); }
 
 void interpret_from(Cpu &c, std::uint32_t start, std::uint32_t depth) {
-    // A translated block interrupted by a code change passes its uncharged instruction count in place of an aligned PC.
     std::uint32_t pending = (start & 1u) ? start >> 2 : 0u;
     std::uint32_t pc = (start & 1u) ? c.pc : start;
     ++g_entries;
@@ -784,12 +717,10 @@ void interpret_from(Cpu &c, std::uint32_t start, std::uint32_t depth) {
     const Labels *labels = labels_for(pc);
     std::uint32_t seen_epoch = modules_epoch();
     bool resumed = pending != 0;
-    bool check = false;          // at the start of a block that a branch reached: look for translated code
-    std::uint32_t from = pc;     // the branch that reached it
+    bool check = false;
+    std::uint32_t from = pc;
 
     for (;;) {
-        // back to translated code at the first branch target that has some. Only when something could have changed since the last look
-        // (a module was added): a look into the modules costs about as much as a hundred instructions.
         if (check) {
             bool look = false;
             if (forced_any || resumed) { look = true; resumed = false; }
@@ -852,7 +783,6 @@ void interpret_from(Cpu &c, std::uint32_t start, std::uint32_t depth) {
                 stop(c, pc, recomp::name(i.op));
                 return;
             }
-            // A branch or jump: it and its delay slot cost 2, with the plain instructions before them
             charge(c, pending + 2u);
             pending = 0;
             from = pc;
@@ -910,11 +840,7 @@ void interpret_from(Cpu &c, std::uint32_t start, std::uint32_t depth) {
                 const std::uint32_t target = compiled ? block.value : w(c, i.rs());
                 if (!slot(c, ds)) return;
                 c.pc = target;
-                // A handler or scheduler may return through another register. These
-                // are dispatcher sentinels, never entry points in guest memory.
                 if (i.rs() == 31 || target == kHandlerReturn || target == kIdle || (target & kUnwind)) return;
-                // A jump through a register: a jump table, or a call that never comes back. Translated code where it lands, the
-                // dispatcher decides (it also starts the translation of what is missing); otherwise the interpreter goes on here.
                 if (!forced_any && !code_translated(target)) {
                     if (ee::live::nothing_at(target)) [[unlikely]] return missing_code(c, target);
                     interp_note_miss(target);
@@ -957,4 +883,4 @@ void interpret_from(Cpu &c, std::uint32_t start, std::uint32_t depth) {
     }
 }
 
-}  // namespace ps2
+}

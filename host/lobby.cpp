@@ -60,8 +60,6 @@ std::vector<std::uint8_t> make_legacy_query(const std::string &game_id, bool pal
     return packet;
 }
 std::vector<std::uint8_t> make_global_query() {
-    // Version 2 query: zero-length game/title and PAL byte 0xFF mean wildcard.
-    // Hosts return their game metadata so this browser can list sessions for every title.
     std::vector<std::uint8_t> packet(kHeaderSize);
     std::copy(kLobbyMagic.begin(), kLobbyMagic.end(), packet.begin());
     packet[8] = kGlobalLobbyVersion;
@@ -111,7 +109,7 @@ std::unique_ptr<librats::Node> make_lobby_node() {
     node->add_subsystem(std::make_unique<librats::MdnsDiscovery>());
     return node;
 }
-}  // namespace
+}
 
 struct LobbyBrowser::Impl {
     struct Inbound {
@@ -131,7 +129,7 @@ struct LobbyBrowser::Impl {
     std::chrono::steady_clock::time_point started{};
 
     void queue(const librats::PeerId &peer, librats::ByteView bytes) {
-        if (bytes.size() > kHeaderSize + 1 + 2 * kMaxText) return;  // longer than any room's notice
+        if (bytes.size() > kHeaderSize + 1 + 2 * kMaxText) return;
         std::lock_guard<std::mutex> lock(inbox_mutex);
         if (inbox.size() >= 512) inbox.erase(inbox.begin(), inbox.begin() + 128);
         inbox.push_back({peer, bytes.to_bytes()});
@@ -267,4 +265,4 @@ void LobbyBrowser::stop() {
 const std::vector<LobbyRoom> &LobbyBrowser::rooms() const { return impl_->found; }
 const std::string &LobbyBrowser::status() const { return impl_->status_text; }
 
-}  // namespace ps2::host
+}

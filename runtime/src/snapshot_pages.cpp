@@ -33,11 +33,8 @@ bool protect(void *base, std::size_t bytes, bool read_only) noexcept {
 #endif
 }
 
-} // namespace
+}
 
-// Install once, after the host crash reporter. Only a write protection fault
-// inside a registered mapping can belong to us. The GS depth trip must be off
-// for these mappings since it uses different permissions on the same pages.
 struct Pages::Handler {
 #if defined(_WIN32)
     static LONG CALLBACK fault(EXCEPTION_POINTERS *e) {
@@ -61,7 +58,6 @@ struct Pages::Handler {
 
     static void fault(int sig, siginfo_t *info, void *context) {
         const int saved = errno;
-        // Bit 1 of the x86 page-fault error code is set for a write.
         if (info && info->si_code == SEGV_ACCERR && (static_cast<ucontext_t *>(context)->uc_mcontext.gregs[REG_ERR] & 2)) {
             auto *owner = active.load(std::memory_order_acquire);
             if (owner && owner->write_fault(reinterpret_cast<std::uintptr_t>(info->si_addr))) {
@@ -71,9 +67,6 @@ struct Pages::Handler {
         }
         errno = saved;
         if (previous.sa_handler == SIG_DFL || previous.sa_handler == SIG_IGN) {
-            // Return to a synchronous fault with the default action restored
-            // so the kernel reports the original fault address. A signal
-            // sent explicitly (e.g. raise) won't recur by itself.
             const bool sent = info && info->si_code <= 0;
             if (sent && previous.sa_handler == SIG_IGN) return;
             struct sigaction action{};
@@ -117,10 +110,6 @@ bool Pages::add(void *base, std::size_t bytes) {
 
 bool Pages::begin() {
     if (!pages_ || recording_) return false;
-    // Changing protection on all 40+ MiB twice a frame costs several ms
-    // even if nothing is written. Keep the clean pages read-only across
-    // frames. Only pages written recently or during committed execution
-    // are writable and need an eager copy here.
     if (active.load(std::memory_order_acquire) == this) {
         const auto count = writable_.load(std::memory_order_relaxed);
         for (std::size_t i = 0; i < count; ++i)
@@ -165,13 +154,9 @@ bool Pages::write_fault(std::uintptr_t address) noexcept {
         auto &state = state_[index];
         State expected = Clean;
         if (!state.compare_exchange_strong(expected, Copying, std::memory_order_acquire)) {
-            // Another writer may have taken the same fault before the page
-            // became writable. Retry its store only once the copy is safe.
             while (expected == Copying) expected = state.load(std::memory_order_acquire);
             return expected == Writable;
         }
-        // The per-page claim bounds the log to one entry per registered page.
-        // Pack old bytes in fault order for a sequential read during rollback.
         const auto slot = writable_.fetch_add(1, std::memory_order_relaxed);
         auto *page = r.base + n * page_size;
         dirty_[slot] = {page, static_cast<std::uint32_t>(index), 0};
@@ -186,8 +171,6 @@ bool Pages::write_fault(std::uintptr_t address) noexcept {
 void Pages::rollback() {
     if (!recording_) return;
     logged_ = writable_.load(std::memory_order_relaxed);
-    // Identical redraws can make a whole framebuffer appear idle at once.
-    // Spread the cost of rearming it and its next write faults over frames.
     std::size_t rearm_budget = 8 + logged_ / 16;
     std::size_t kept = 0;
     for (std::size_t i = 0; i < logged_; ++i) {
@@ -197,8 +180,6 @@ void Pages::rollback() {
             std::memcpy(d.page, old, page_size);
             d.idle = 0;
         } else if (++d.idle >= 8 && rearm_budget && protect(d.page, page_size, true)) {
-            // Age out pages outside the current working set. Until rearmed
-            // every writable page must remain on the next begin's copy list.
             --rearm_budget;
             state_[d.index].store(Clean, std::memory_order_relaxed);
             continue;
@@ -223,4 +204,4 @@ void Pages::discard() {
     recording_ = false;
 }
 
-} // namespace ps2::snapshot
+}

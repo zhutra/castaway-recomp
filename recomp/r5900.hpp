@@ -64,7 +64,6 @@ struct Insn {
     std::uint32_t fs() const { return rd(); }
     std::uint32_t ft() const { return rt(); }
     std::uint32_t fd() const { return sa(); }
-    // VU integer operands use the low four bits of the encoded register field.
     std::uint32_t is() const { return (word >> 11) & 15u; }
     std::uint32_t it() const { return (word >> 16) & 15u; }
     std::uint32_t id() const { return (word >> 6) & 15u; }
@@ -96,19 +95,9 @@ Flow flow(Op op);
 bool has_delay_slot(Op op);
 std::string disassemble(const Insn &insn);
 
-// What an instruction does to the flags of the first vector unit that its macro instructions set (the MAC register
-// and the low four bits of the status register; the sticky status bits are not part of this, they are always kept):
-//   Sets   it writes all of them, whatever they were (the arithmetic of COP2, with any destination mask);
-//   Keeps  it cannot read them, cannot leave the straight line and cannot let anything else look at the machine: work
-//          on registers only (the vector unit's other instructions, plain integer and float arithmetic);
-//   Reads  everything else. Not only CFC2, CTC2 and VCALLMS: also every load and store (a hardware register can start
-//          anything), every syscall, trap and branch, and whatever this list does not know.
 enum class Vu0Flags { Sets, Keeps, Reads };
 Vu0Flags vu0_flag_effect(const Insn &insn);
 
-// True when the flags that the instruction at `pc` sets cannot be seen by anything: on the straight line after it
-// another instruction sets them again, with nothing but Keeps instructions in between. `next(pc, insn)` fills in the
-// instruction at an address and answers false where the straight line ends (a label, a branch, the end of the code).
 template <typename Next>
 bool vu0_flags_dead(std::uint32_t pc, Next &&next) {
     for (int k = 0; k < 64; ++k) {
@@ -124,23 +113,12 @@ bool vu0_flags_dead(std::uint32_t pc, Next &&next) {
     return false;
 }
 
-// What an instruction writes in the registers of the first vector unit: the register (0 to 31 vf, 32 ACC, 64 none of
-// them, 65 not known: a COP2 instruction this table does not list), the lanes (destination bits, x = 8) and whether the
-// values are results of the unit's own flag-setting arithmetic, which never leaves a denormal. MAX, MINI, MOVE, ABS, the
-// conversions, LQC2 and QMTC2 can write anything. Only COP2 instructions and LQC2 write these registers.
 struct Vu0Write {
     unsigned reg = 64u, lanes = 0u;
     bool arithmetic = false;
 };
 Vu0Write vu0_vf_write(const Insn &insn);
 
-// True when the lanes `lanes` of vf[reg] (32: ACC), as the instruction at `pc` reads them, are known to hold no
-// denormal, so that the flush of the four-lane helpers can be left out (runtime/include/ps2/vu.hpp, fl<K>): on the
-// straight line before it, flag-setting arithmetic wrote each of those lanes last. The walk back crosses the Sets and
-// Keeps instructions of vu0_flag_effect and LQC2 (whose write counts); it ends, as not known, at every other
-// instruction and at a write of one of the lanes by anything but that arithmetic. vf0 holds (0, 0, 0, 1).
-// `prev(pc, insn)` fills in the instruction in front of `pc` and answers false where the straight line ends there:
-// something can jump to pc, the code starts there, or the instruction in front is a branch or the delay slot of one.
 template <typename Prev>
 bool vu0_known_flushed(std::uint32_t pc, unsigned reg, unsigned lanes, Prev &&prev) {
     lanes &= 15u;
@@ -151,7 +129,7 @@ bool vu0_known_flushed(std::uint32_t pc, unsigned reg, unsigned lanes, Prev &&pr
         if (!prev(pc, insn)) return false;
         if (insn.op != Op::Lqc2 && vu0_flag_effect(insn) == Vu0Flags::Reads) return false;
         const Vu0Write write = vu0_vf_write(insn);
-        if (write.reg == 65u) return false;  // an instruction the table does not know: it could write anything
+        if (write.reg == 65u) return false;
         if (write.reg == reg && (write.lanes & lanes)) {
             if (!write.arithmetic) return false;
             lanes &= ~write.lanes;

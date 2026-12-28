@@ -1,13 +1,5 @@
 #pragma once
 
-// How a library of main processor code that was compiled while the game ran (runtime/src/ee_live.cpp, docs/ee-live.md) reaches the
-// runner. The library is not linked to the runner: the runner hands it a table of the functions the generated code calls, and the
-// base of its memory, when the library is loaded. This header is used in two places:
-//   - the runner includes it and fills an EeLiveHost with the real functions;
-//   - the library (compiled against the copy embedded in the runner) defines each function below as a forwarder to the table, in the
-//     one file that defines PS2_LIVE_EE_DEFINE before including generated.hpp (the table.cpp that recomp/codegen.cpp writes).
-// Adding a function the generated code calls means adding it to the list: both sides follow.
-
 #include "cpu.hpp"
 #include "memory.hpp"
 
@@ -15,7 +7,6 @@
 
 namespace ps2 {
 
-// X(return type, name, (parameters), (arguments))
 #define PS2_EE_LIVE_FUNCTIONS(X)                                                                                                \
     X(void, call, (Cpu &c, std::uint32_t target, std::uint32_t depth), (c, target, depth))                                     \
     X(void, bad_entry, (Cpu &c, std::uint32_t unit_base), (c, unit_base))                                                      \
@@ -55,11 +46,11 @@ namespace ps2 {
     X(bool, view_in_place, (std::uint32_t pc, void (*unit)(Cpu &, std::uint32_t, std::uint32_t)), (pc, unit))
 
 struct EeLiveHost {
-    std::uint64_t layout;            // sizeof(Cpu) and friends: a library built for another layout is refused
-    std::uint8_t *ram;               // g_ram and g_spr, which do not move
+    std::uint64_t layout;
+    std::uint8_t *ram;
     std::uint8_t *spr;
-    const std::uint64_t *soft_epoch; // monotonic epoch bumped on invalidations and frame ticks
-    bool watch_on;                   // the write watch (memory.hpp), copied when the library is loaded
+    const std::uint64_t *soft_epoch;
+    bool watch_on;
     std::uint32_t watch_base, watch_end;
     void (*dispatch)(Cpu &c, std::uint32_t entry, std::uint32_t depth);
 #define X(R, name, params, args) R(*name) params;
@@ -67,11 +58,9 @@ struct EeLiveHost {
 #undef X
 };
 
-}  // namespace ps2
+}
 
 #ifdef PS2_LIVE_EE_DEFINE
-// Inside the library only: what the generated code declared in generated.hpp / memory.hpp / cpu.hpp is defined here, once, and
-// forwards to the runner. dispatch is a tail call so that the code units keep their stack as in a build of the game.
 namespace ps2 {
 const EeLiveHost *g_ee_host = nullptr;
 std::uint8_t *g_live_ram = nullptr;
@@ -84,5 +73,5 @@ void dispatch(Cpu &c, std::uint32_t entry, std::uint32_t depth) { [[clang::mustt
     R name params { return g_ee_host->name args; }
 PS2_EE_LIVE_FUNCTIONS(X)
 #undef X
-}  // namespace ps2
+}
 #endif

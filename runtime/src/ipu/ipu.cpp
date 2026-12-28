@@ -34,9 +34,9 @@ struct BadCode {};
 
 constexpr std::uint32_t kEcd = 0x4000u, kScd = 0x8000u, kReset = 0x40000000u;
 constexpr std::size_t kFifoBytes = 128;
-constexpr std::uint32_t kD3Qwc = 0x1000B020u;   // fromIPU's quadword count
-constexpr std::uint32_t kD3Chcr = 0x1000B000u;  // fromIPU's control (STR bit 8)
-constexpr int kOutEvent = hw::kEventDma0 + 3;  // the held end of a fromIPU transfer (hold_output_end)
+constexpr std::uint32_t kD3Qwc = 0x1000B020u;
+constexpr std::uint32_t kD3Chcr = 0x1000B000u;
+constexpr int kOutEvent = hw::kEventDma0 + 3;
 
 constexpr std::uint8_t kDefaultIntra[64] = {
     8,  16, 19, 22, 26, 27, 29, 34, 16, 16, 22, 24, 27, 29, 34, 37, 19, 22, 26, 27, 29, 34, 34, 38, 22, 22, 26, 27, 29, 34, 37, 40,
@@ -66,8 +66,6 @@ constexpr unsigned kShortCode = 9;
 struct DctLookup {
     unsigned bits = 0;
     std::vector<DctEntry> entries;
-    // The same by the first nine bits alone, 2 KB where `entries` (16 bits) takes 256; a length of 255 says that the code is longer (or
-    // undefined, for some of the bits behind). Those codes all start with six zeros, so they stay within the first few KB of `entries`.
     DctEntry short_codes[1u << kShortCode];
 };
 
@@ -116,8 +114,6 @@ const Tables &tables() {
 
 enum Command { kBclr, kIdec, kBdec, kVdec, kFdec, kSetiq, kSetvq, kCsc, kPack, kSetth };
 
-// The bytes that have arrived and are not used up yet. They lie in one piece that moves through a larger buffer, so taking a quadword in
-// is a copy of 16 bytes and dropping the used ones moves nothing (every command does both; a film gives thousands of commands a picture).
 class Input {
 public:
     std::size_t size() const { return static_cast<std::size_t>(end_ - begin_); }
@@ -128,7 +124,6 @@ public:
         std::memcpy(room(n), bytes, n);
         end_ += n;
     }
-    // Room for n bytes at the end; took() says how many of them were written.
     std::uint8_t *room(std::size_t n) {
         if (static_cast<std::size_t>(buffer_.data() + buffer_.size() - end_) < n) [[unlikely]] make_room(n);
         return end_;
@@ -154,14 +149,13 @@ private:
 Input g_in;
 std::size_t g_bit = 0;
 
-// What the decoder has made and fromIPU has not taken yet, from g_out_pos on. New bytes are handed out unwritten: a picture is a megabyte here.
 class Output {
 public:
     std::size_t size() const { return size_; }
     bool empty() const { return !size_; }
     const std::uint8_t *data() const { return buffer_.get(); }
     void clear() { size_ = 0; }
-    void cut(std::size_t size) { size_ = size; }  // back to a size it had
+    void cut(std::size_t size) { size_ = size; }
     std::uint8_t *add(std::size_t n) {
         if (size_ + n > room_) [[unlikely]] {
             const std::size_t room = (size_ + n) * 2;
@@ -194,11 +188,8 @@ std::uint16_t g_vqclut[16];
 std::uint16_t g_th0 = 0, g_th1 = 0;
 std::int16_t g_dc[3];
 std::uint64_t g_commands[16], g_stalls = 0, g_out_qwords = 0;
-// The last quadword of a fromIPU transfer waits for kOutEvent (hold_output_end). Not in the save state: it is set exactly while that
-// event is pending, and loading a state finds it again from the event (state below).
 bool g_out_held = false;
 
-// PS2_DUMP_IPU=file writes every byte the IPU takes in (DMA or FIFO writes) to that file, to compare the game's feed with the disc.
 void dump_input(const std::uint8_t *bytes, std::size_t n) {
     static std::FILE *file = [] {
         const std::string name = os::env("PS2_DUMP_IPU");
@@ -207,13 +198,10 @@ void dump_input(const std::uint8_t *bytes, std::size_t n) {
     if (file) std::fwrite(bytes, 1, n, file);
 }
 
-// PS2_DUMP_IPU_BITS=file writes only the bytes the decoder commands used up, in order and once (not the raw macroblocks CSC takes
-// from the same FIFO, not data thrown away by BCLR): the film's own bit stream as the player fed it, so it can be parsed offline.
 bool g_csc_active = false;
 std::size_t g_dump_pos = 0;
 void dump_bits_to(std::size_t end);
 
-// As many quadwords as it takes for `n` more bytes; false when the DMA has no more (what came until then stays).
 bool fetch(std::size_t n) {
     const std::size_t quadwords = (n + 15) / 16;
     std::uint8_t *const at = g_in.room(quadwords * 16);
@@ -227,7 +215,6 @@ __attribute__((noinline)) bool have_slow(std::size_t bits) {
     return fetch((g_bit + bits + 7) / 8 - g_in.size());
 }
 
-// Read many times per macroblock: the check is inline, the refill from the DMA is not
 inline bool have(std::size_t bits) {
     if (g_in.size() * 8 >= g_bit + bits) [[likely]] return true;
     return have_slow(bits);
@@ -239,7 +226,7 @@ __attribute__((always_inline)) inline std::uint32_t bits_at(std::size_t bit, uns
     if (!n) return 0;
     std::uint64_t v = 0;
     const std::size_t byte = bit >> 3;
-    if (byte + 8 <= g_in.size()) {  // the usual case: eight bytes in one go (one load and a byte swap, the same value as the loop below)
+    if (byte + 8 <= g_in.size()) {
         const std::uint8_t *p = g_in.data() + byte;
         v = (static_cast<std::uint64_t>(p[0]) << 56) | (static_cast<std::uint64_t>(p[1]) << 48) | (static_cast<std::uint64_t>(p[2]) << 40) | (static_cast<std::uint64_t>(p[3]) << 32) |
             (static_cast<std::uint64_t>(p[4]) << 24) | (static_cast<std::uint64_t>(p[5]) << 16) | (static_cast<std::uint64_t>(p[6]) << 8) | static_cast<std::uint64_t>(p[7]);
@@ -249,7 +236,7 @@ __attribute__((always_inline)) inline std::uint32_t bits_at(std::size_t bit, uns
     return static_cast<std::uint32_t>((v << (bit & 7u)) >> (64 - n));
 }
 
-#define PS2_IPU_INLINE __attribute__((always_inline)) inline  // the small commands are nothing but these
+#define PS2_IPU_INLINE __attribute__((always_inline)) inline
 PS2_IPU_INLINE std::uint32_t peek(unsigned n) {
     if (!have(n)) throw NeedData{};
     return bits_at(g_bit, n);
@@ -301,7 +288,7 @@ void dump_bits_to(std::size_t end) {
 
 void commit() {
     const std::size_t drop = std::min(g_bit / 128 * 16, g_in.size() / 16 * 16);
-    if (!drop) return;  // nothing to drop: the rest below would do nothing (most commands use only a few bits)
+    if (!drop) return;
     if (!g_csc_active) dump_bits_to(drop);
     g_dump_pos = g_dump_pos > drop ? g_dump_pos - drop : 0;
     g_in.drop(drop);
@@ -354,9 +341,6 @@ __attribute__((noinline)) bool read_coefficient(const DctLookup &l, int &run, in
     return true;
 }
 
-// The inverse transform is in idct.cpp.
-
-// The next 57 bits, most significant bit first, bits past the end of the input read as zero (the same bits as bits_at gives).
 inline std::uint64_t window(std::size_t bit) {
     const std::size_t byte = bit >> 3;
     std::uint64_t v;
@@ -370,17 +354,8 @@ inline std::uint64_t window(std::size_t bit) {
     return v << (bit & 7u);
 }
 
-// How the plain calls treat one symbol of a block: with as many bits left as the table's look-ahead (peek_soft asks for table.bits, 16
-// at the most) asking for the look-ahead fetches nothing, and a symbol that then turns out to need no more bits than are left is read without any further
-// question: the plain calls would not have fetched either. A symbol that needs more than is left (a long escape code near the end of
-// what has arrived) is handed to the plain calls, from the same start, so it fetches, waits for data or fails as it always did.
 inline std::size_t bits_left() { return g_in.size() * 8 > g_bit ? g_in.size() * 8 - g_bit : 0; }
 
-// `n` bytes as `for (i < n) out[i] = get(8)` gives them, with the same fetches and the same failure point: the bytes already in the
-// input are taken in one go (get(8) would fetch for none of them), and only a byte that needs a fetch goes through get(), which fetches,
-// waits for data or fails exactly as the plain loop does at that byte. CSC reads its 384-byte macroblocks this way (the God of War II
-// film converts millions of them; one get() per byte was about a tenth of the emulation thread).
-// When they start on a byte (always, for CSC) `out` is not needed: they are used where they lie. Returns where they are.
 const std::uint8_t *get_bytes(std::uint8_t *out, std::size_t n) {
     if (!(g_bit & 7u)) {
         const std::size_t at = g_bit / 8;
@@ -405,9 +380,6 @@ const std::uint8_t *get_bytes(std::uint8_t *out, std::size_t n) {
 }
 
 void decode_block(std::int16_t *out, int channel, bool intra, std::uint32_t qsc) {
-    // Each coefficient is dequantised as soon as it is read, with the formula a pass over all of them did afterwards (that pass skipped a
-    // zero, as `put` does): the positions only rise, so every one is written once, and the sum for the mismatch control is the same
-    // integer sum. The control register and the matrices cannot change while a block is decoded (only a register write or a command does).
     const std::uint8_t *scan = alternate_scan() ? kAlternate : kZigzag;
     const std::uint8_t *weights = intra ? g_intra_iq : g_nonintra_iq;
     const bool mp1 = mpeg1();
@@ -429,7 +401,7 @@ void decode_block(std::int16_t *out, int channel, bool intra, std::uint32_t qsc)
     const bool table_one = &table == &tables().dct1;
     if (intra) {
         g_dc[channel] = static_cast<std::int16_t>(g_dc[channel] + read_dc_diff(channel));
-        const int x = std::clamp(g_dc[channel] * (8 >> dc_precision()), -2048, 2047);  // the intra DC term (scan position 0 is 0 in both scans)
+        const int x = std::clamp(g_dc[channel] * (8 >> dc_precision()), -2048, 2047);
         f[0] = x;
         sum += x;
         index = 1;
@@ -438,7 +410,6 @@ void decode_block(std::int16_t *out, int channel, bool intra, std::uint32_t qsc)
         index = 1;
     }
     for (;;) {
-        // One load of the input gives 57 bits, which is two to ten symbols; the longest takes 28.
         const std::size_t left = bits_left(), look = std::max<std::size_t>(table.bits, 4);
         const std::uint64_t loaded = window(g_bit);
         unsigned spent = 0;
@@ -485,7 +456,7 @@ void decode_block(std::int16_t *out, int channel, bool intra, std::uint32_t qsc)
                 level = (e.level ^ sign) - sign;
                 used += 1;
             }
-            if (spent + used > left) break;  // it needs more than has arrived: the plain calls below, from its start
+            if (spent + used > left) break;
             spent += used;
             index += run;
             if (index >= 64) {
@@ -514,13 +485,10 @@ void decode_block(std::int16_t *out, int channel, bool intra, std::uint32_t qsc)
 }
 
 void decode_macroblock(std::int16_t *raw, bool intra, bool field, bool dc_reset, std::uint32_t qsc) {
-    // The transform rounds to nearest (ps2/fpu.hpp). It is the only part of the IPU that calculates with floats, and switching the settings
-    // costs as much as one of the small commands (VDEC, FDEC) that a film is made of, nine of them for each macroblock.
     const fp::HostFloats host;
     const unsigned cbp = intra ? 0x3Fu : decode(tables().cbp) & 0xFFu;
     if (dc_reset) g_dc[0] = g_dc[1] = g_dc[2] = static_cast<std::int16_t>(128 << dc_precision());
     for (int b = 0; b < 6; ++b) {
-        // The four luma blocks lie side by side in 16 pixels a row (every other row of both fields with the field transform), then Cb and Cr
         alignas(32) std::int16_t block[64];
         const bool coded = cbp & (32u >> b);
         if (coded) decode_block(block, b < 4 ? 0 : b - 3, intra, qsc);
@@ -531,8 +499,6 @@ void decode_macroblock(std::int16_t *raw, bool intra, bool field, bool dc_reset,
     }
 }
 
-// The colour conversion of one 16 x 16 macroblock (4:2:0 in, RGB32 or RGB16 out), written straight to the output. The formulas are the
-// plain ones; the chroma terms are worked out once per chroma sample instead of once per pixel, and the output is a template choice.
 template <bool Rgb16>
 void convert_block(const std::uint8_t *raw, std::uint8_t *dst) {
     const int th0 = g_th0, th1 = g_th1;
@@ -566,8 +532,6 @@ void convert_block(const std::uint8_t *raw, std::uint8_t *dst) {
 }
 
 #if defined(__AVX2__)
-// The same conversion eight pixels at a time (integer arithmetic only, so the same values in every pixel, checked against the plain
-// version above on random macroblocks and thresholds). One row of 16 pixels is two vectors; the chroma terms are shared by two pixels.
 template <bool Rgb16>
 void convert_block_avx2(const std::uint8_t *raw, std::uint8_t *dst) {
     const __m256i th0 = _mm256_set1_epi32(g_th0), th1 = _mm256_set1_epi32(g_th1);
@@ -738,10 +702,6 @@ bool run_command() {
             std::int16_t raw[384];
             const bool intra = (cmd >> 27) & 1u;
             decode_macroblock(raw, intra, (cmd >> 25) & 1u, (cmd >> 26) & 1u, (cmd >> 16) & 0x1Fu);
-            // An intra macroblock comes out as pixels, saturated to 0..255 (MPEG-2 video, ISO/IEC 13818-2: a reconstructed block is
-            // saturated to 0..255, and an intra block has no prediction to add; IDEC does the same before its colour conversion); only
-            // a non-intra one is a signed difference. Games that pack BDEC's intra output straight to bytes got the IDCT's small
-            // negative ringing as large values (a report for Ace Combat 04's briefing video, its "VERSION" text: -28 packed as 228).
             if (intra)
                 for (std::int16_t &v : raw) v = static_cast<std::int16_t>(std::clamp<int>(v, 0, 255));
             emit_raw16(raw);
@@ -777,10 +737,6 @@ bool run_command() {
         return ok;
     }
     case kFdec: {
-        // A player that ends a film looks for the sequence end code (00 00 01 B7) with FDEC, and waits for the IPU to be idle OR for
-        // ECD in IPU_CTRL (Robotech: Battlecry's film player does). When the end code is at the read position, or where this
-        // command's result will be taken from, ECD is set at once: the command itself may then wait for bits behind the end of the
-        // last film, which nothing sends (the stream ends with the code).
         for (const std::size_t at : {g_bit, g_bit + (cmd & 0x3Fu)})
             if (g_in.size() * 8 >= at + 32 && bits_at(at, 32) == 0x1B7u) g_ctrl |= kEcd;
         const bool ok = atomic([&] {
@@ -880,7 +836,6 @@ void step() {
     top_up();
 }
 
-// PS2_TRACE_IPU or PS2_TRACE_DMA: what becomes of a held fromIPU end, and IPU resets (#146: the logo's held end never showed up)
 bool trace_hold() {
     static const bool trace = std::getenv("PS2_TRACE_IPU") != nullptr || std::getenv("PS2_TRACE_DMA") != nullptr;
     return trace;
@@ -902,24 +857,6 @@ void cancel_held_output() {
     if (scheduled_at(kOutEvent) != UINT64_MAX) schedule(kOutEvent, UINT64_MAX, [] {});
 }
 
-// A fromIPU transfer that starts while the IPU already holds every quadword it will take (the program gave the command first and
-// starts the channel behind it) would end here inside the CHCR write that starts it, before the program's next instruction. On the
-// console the IPU's output FIFO holds 8 quadwords: the picture goes out only as fast as it is decoded and the bus takes it, so such a
-// transfer ends long after its start, and a program may acknowledge and enable the channel's interrupt right behind the start.
-// Harry Potter and the Prisoner of Azkaban (#146) does: its logo picture is 512 x 512 (65,536 quadwords, one more than a DMA
-// count holds), it gives IDEC, starts fromIPU for the first half, and its fromIPU handler starts the second half. Ending at the start
-// lost that interrupt, so the handler never ran for the logo; it started the stale second half much later, after the film's first
-// colour conversion, and that transfer never ended: the film stopped at its first B-picture, waiting for it.
-// So the data goes to memory at once, as before, all but the last quadword: that one, and with it the channel's end and its
-// interrupt, comes 2 cycles a quadword later (the bus time, as the VIF1 read-back in dmac.cpp). The GIF chain the game starts
-// behind it reads what is in memory right away and, under D_CTRL stall control (dmac.cpp), waits at D_STADR for that last
-// quadword and for the second half, so it cannot end before both ends have reached the handler. A transfer the waiting output
-// cannot fill still ends when a later command gives the rest, unchanged.
-// The slice now running is cut to that end, so that a program that waits for it in a loop goes on when it comes. Without the cut it
-// went on at the end of the slice, up to 20,000 cycles later. Devil May Cry's castle gate waits so for each of the 256 macroblocks of a
-// film picture: 5.1 million cycles a picture, more than a refresh has, so one refresh in seven showed no new one
-// (tests/ipu_out_slice.cpp). The 2 cycles a quadword are our plan for the end, not a value measured on a console; PCSX2 estimates 200
-// to 330 cycles for a macroblock of 64 quadwords, and any of these leaves that game most of its refresh.
 void hold_output_end() {
     const std::uint32_t qwc = dmac::read(kD3Qwc);
     const std::size_t waiting = (g_out.size() - g_out_pos) / 16;
@@ -981,8 +918,6 @@ std::uint32_t read32(std::uint32_t a) {
     }
 }
 
-// A 64-bit load of a register pair (the game reads the command result this way, about 6,700 times a frame in God of War II's film):
-// the two 32-bit reads, which change nothing, in one call
 std::uint64_t read64(std::uint32_t a) {
     const std::uint32_t low = read32(a);
     return low | (static_cast<std::uint64_t>(read32(a + 4)) << 32);
@@ -1002,9 +937,6 @@ void write32(std::uint32_t a, std::uint32_t v) {
         g_qsc = (v >> 16) & 0x1Fu;
         g_first = true;
         g_count = v & 0x7FFu;
-        // On real hardware IDEC takes hundreds of cycles to produce its first macroblock. Holding fromIPU briefly when it is
-        // already running avoids draining decoded output synchronously inside the IPU_CMD write before the program finishes
-        // configuring its real fromIPU transfer (e.g. Atelier Iris 2, issue #111).
         if (g_last == kIdec && !g_out_held && (dmac::read(kD3Chcr) & 0x100u)) {
             g_out_held = true;
             schedule(kOutEvent, now() + 128ull, release_output);
@@ -1062,7 +994,6 @@ void read_fifo(std::uint8_t *qword) {
 }
 
 void dma_started(int channel) {
-    // PS2_IPU_OUT_AT_ONCE=1: the old way, such a transfer ends inside its start (to compare, or if a film plays worse with the hold)
     static const bool at_once = os::env("PS2_IPU_OUT_AT_ONCE") == "1";
     if (channel == 3 && !g_out_held && !at_once) hold_output_end();
     step();
@@ -1125,8 +1056,6 @@ void state(ps2::state::Stream &s) {
         s.pod(g_stalls);
         s.pod(g_out_qwords);
     } else if (s.loading()) {
-        // The machine's events are loaded before this, without the action of the one for a held fromIPU end (hold_output_end): it is
-        // pending exactly while an end is held, so it gives the flag back and gets its action.
         const std::uint64_t at = scheduled_at(kOutEvent);
         g_out_held = at != UINT64_MAX;
         if (g_out_held) schedule(kOutEvent, at, release_output);

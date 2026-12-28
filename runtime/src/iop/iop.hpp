@@ -57,8 +57,6 @@ std::uint32_t read32(std::uint32_t a);
 void write8(std::uint32_t a, std::uint8_t v);
 void write16(std::uint32_t a, std::uint16_t v);
 void write32(std::uint32_t a, std::uint32_t v);
-// PS2_WATCH_IOP (hw.cpp): the library functions that write memory on the IOP's behalf say so here
-// PS2_WATCH_IOP's range (0 and 0 when off); the interpreter's inline stores go the slow way while it is set
 extern std::uint32_t g_watch_lo, g_watch_hi;
 void watch_copy(const char *what, std::uint32_t dst, std::uint32_t src, std::uint32_t bytes, std::uint32_t caller);
 
@@ -67,8 +65,6 @@ std::uint32_t register_hle(const std::string &library, std::uint32_t index, HleF
 void call_hle(Cpu &c, std::uint32_t id);
 
 void reset();
-// The IOP starts again with only its own (native) modules, as after SIF command 0x80000003 with no image: every module, thread,
-// semaphore, timer, interrupt handler, file and RPC server of the game is gone and the SIF state is new. The clock goes on.
 void soft_reset();
 void run(std::uint64_t ee_cycles);
 std::uint64_t run_until_ee_interrupt(std::uint64_t ee_cycles);
@@ -77,18 +73,13 @@ void raise_interrupt(unsigned line);
 void vblank(bool start);
 bool idle();
 void dump();
-// The F9 report's thread list, the same words as the end-of-run list. Only on the emulation thread.
-std::string thread_summary();  // one plain line
-std::string thread_report();   // one line per started thread
+std::string thread_summary();
+std::string thread_report();
 
 std::int32_t load_module(const std::string &path, const std::string &args, std::function<void(int, int)> done = {});
 std::int32_t load_module_buffer(const std::vector<std::uint8_t> &data, const std::string &path, const std::string &args,
                                 std::function<void(int, int)> done = {});
-// modload's LoadModuleBuffer and StartModule: link a module without running it, then run its start routine later
-// Where modload is asked to put a module: position 0 the lowest free place, 1 the highest, 2 at `addr`. With position 2 and an offset, `addr` is
-// a block of AllocLoadMemory and the module goes `offset` bytes into it (1: behind the block's last module).
 struct Placement { std::uint32_t position = 0, addr = 0, offset = 0; };
-// Without a placement: the lowest free place, and -1 for any refusal. With one a refusal gives modload's error code.
 std::int32_t link_module(const std::vector<std::uint8_t> &data, const std::string &path, const Placement *place = nullptr);
 bool start_module(int id, const std::string &args, std::function<void(int, int)> done);
 void set_trace(bool modules, bool hle);

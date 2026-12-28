@@ -1,7 +1,6 @@
 // Part of ps2-native-recomp, GPL-3.0-or-later. Stands in for the PCSX2 header of the same name: only what its graphics part uses.
 #pragma once
 
-// The few questions PCSX2 asks the cpuinfo library, answered by the compiler's own runtime.
 #if defined(__x86_64__)
 #include <cpuid.h>
 #include <cstring>

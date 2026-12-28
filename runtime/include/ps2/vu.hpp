@@ -174,9 +174,6 @@ inline void clip(Vu0Regs &v, unsigned fs, unsigned ft) {
     v.clip = ((v.clip << 6) | flags) & 0xFFFFFFu;
 }
 
-// VU status register Q-unit bits: bit 4 = I (invalid: 0/0, sqrt/rsqrt of negative),
-// bit 5 = D (divide by zero: non-zero / 0), and bits 10/11 = sticky IS/DS (flag << 6).
-// Every DIV/SQRT/RSQRT clears I and D, sets any new exception bit, and ORs it into IS/DS.
 inline void div_status(Vu0Regs &v, std::uint32_t flag) {
     v.status = (v.status & ~0x30u) | flag | (flag << 6);
 }
@@ -190,8 +187,6 @@ inline void div(Vu0Regs &v, std::uint32_t s, std::uint32_t t) {
 inline void sqrt(Vu0Regs &v, std::uint32_t t) {
     const std::uint32_t b = fp::flush(t);
     v.q = fp::sqrt(b);
-    // Negative non-zero operand sets I/IS (e.g., Ratchet: Deadlocked tests STATUS.I
-    // via CFC2 vi16 after VSQRT to detect degenerate light-aligned capsule shadows).
     const std::uint32_t flag = ((b & fp::kSign) && (b & fp::kAbs)) ? 0x10u : 0u;
     div_status(v, flag);
 }
@@ -219,26 +214,6 @@ inline std::uint32_t rand_next(std::uint32_t r) {
     return ((r << 1) | bit) & 0x7FFFFFu;
 }
 
-// ---------------------------------------------------------------------------------------------------------------------
-// The same instructions on four lanes at once, for the code the recompiler writes (recomp/codegen.cpp). Every function
-// named <old name>4 leaves the registers, the flags and the sticky bits exactly as the helper above of the old name
-// does; the helpers above stay, because the interpreter and code translated earlier call them.
-//
-// How the numbers are made: fp::add and fp::mul are the console's arithmetic done bit by bit. Here the PC's own float
-// unit does the work and the difference is put right afterwards:
-//   - a multiply is done in double precision, where the product of two floats is exact, and cut to 24 bits;
-//   - an add first cuts the smaller operand at the guard bit of the larger one (the console keeps one bit below the
-//     last place and drops the rest before it adds, which is what makes its subtractions differ from a PC's), adds,
-//     and takes one step back when the PC rounded the sum away from zero (the rest of the sum tells: it is exact);
-//   - denormals go in and come out as zeros with their sign.
-// A PC float has no numbers with an exponent of 255, which are ordinary numbers on the console. A lane that meets one
-// (as an operand, as a result, or the one product that cannot be told from an underflow) is marked, and an instruction
-// with a marked lane it writes is handed to the old helper as a whole. So the fast path never sees an overflow, and
-// its flags are only "zero" and "sign".
-//
-// The template argument says whether the MAC register and the low four status bits are wanted. The recompiler passes
-// 0 when the next thing that touches them, on the straight line after the instruction, is another instruction that
-// sets them (recomp::vu0_flags_dead). The sticky status bits are kept either way.
 #if defined(__clang__) || defined(__GNUC__)
 #define PS2_VU4 inline __attribute__((always_inline))
 #define PS2_VU4_INLINE __attribute__((always_inline))
@@ -246,8 +221,6 @@ inline std::uint32_t rand_next(std::uint32_t r) {
 #define PS2_VU4 inline
 #define PS2_VU4_INLINE
 #endif
-// The way out to the old helper (a lane with an exponent of 255, or the one product on the edge of underflow) is rare
-// and stays a call, so the code around an instruction holds the fast path only.
 #if defined(__clang__) || defined(__GNUC__)
 #define PS2_VU4_COLD __attribute__((noinline, cold))
 #else
@@ -259,7 +232,6 @@ namespace v4 {
 using f64x4 = double __attribute__((vector_size(32)));
 using u64x4 = std::uint64_t __attribute__((vector_size(32)));
 
-// Lane x is bit 0 of tops() and bit 3 of a flag nibble and of `dest`, hence the table that turns four bits around.
 inline constexpr std::uint8_t kRev[16] = {0, 8, 4, 12, 2, 10, 6, 14, 1, 9, 5, 13, 3, 11, 7, 15};
 #define PS2_VU4_ROW(d) {(d) & 8u ? ~0u : 0u, (d) & 4u ? ~0u : 0u, (d) & 2u ? ~0u : 0u, (d) & 1u ? ~0u : 0u}
 alignas(16) inline constexpr std::uint32_t kLanes[16][4] = {
@@ -275,7 +247,6 @@ PS2_VU4 u32x4 lanes(unsigned dest) {
     return m;
 }
 
-// What an instruction leaves in the MAC and status registers, by the lanes that are zero (bits 0 to 3, x first) and negative (bits 4 to 7).
 struct FlagTables {
     std::uint8_t mac[256], low[256], sticky[256];
 };
@@ -289,7 +260,6 @@ inline constexpr FlagTables kFlags = [] {
     return t;
 }();
 
-// The top bit of every lane, x in bit 0.
 PS2_VU4 unsigned tops(u32x4 m) {
 #if defined(__SSE2__) && (defined(__x86_64__) || defined(__i386__))
     return static_cast<unsigned>(__builtin_ia32_movmskps((f32x4)m));
@@ -297,7 +267,6 @@ PS2_VU4 unsigned tops(u32x4 m) {
     return __builtin_reduce_or((m >> 31) << u32x4{0u, 1u, 2u, 3u});
 #endif
 }
-// The same of three at once: a in bits 0 to 3, b in 4 to 7, c in 8 to 11.
 PS2_VU4 unsigned tops3(u32x4 a, u32x4 b, u32x4 c) {
 #if defined(__SSE2__) && (defined(__x86_64__) || defined(__i386__))
     using s8x16 = signed char __attribute__((vector_size(16)));
@@ -308,21 +277,15 @@ PS2_VU4 unsigned tops3(u32x4 a, u32x4 b, u32x4 c) {
 #endif
 }
 
-// fp::flush: a denormal is a zero with its sign.
 PS2_VU4 u32x4 flush(u32x4 x) { return x & ((u32x4)((x & 0x7F800000u) != 0u) | 0x80000000u); }
 
-// fp::add of two operands that went through flush().
 PS2_VU4 u32x4 add_flushed(u32x4 a, u32x4 b, u32x4 &bad) {
     const u32x4 swap = (u32x4)((s32x4)(b & 0x7FFFFFFFu) > (s32x4)(a & 0x7FFFFFFFu));
     const u32x4 x = (a ^ b) & swap;
     const u32x4 big = a ^ x;
     u32x4 small = b ^ x;
-    // fp::add shifts the smaller significand right by the difference of the exponents and keeps one bit below the last
-    // place of the larger: of `small` the bits from 2^(difference - 1) up stay, and nothing from a difference of 25.
     const u32x4 diff = ((big >> 23) - (small >> 23)) & 0xFFu;
 #if defined(__AVX2__)
-    // With AVX2 every lane shifts by its own count, and a count of 32 or more gives 0: ~0 << diff is -(2^diff), the same
-    // mask as below without its way through a float.
     const s32x4 cut = (s32x4)__builtin_ia32_psllv4si((s32x4)splat(~0u), (s32x4)diff);
     small &= (u32x4)(cut >> 1) & (u32x4)((s32x4)diff < 25);
 #else
@@ -330,9 +293,6 @@ PS2_VU4 u32x4 add_flushed(u32x4 a, u32x4 b, u32x4 &bad) {
     const u32x4 pow2 = (u32x4)__builtin_convertvector((f32x4)(((u32x4)d + 127u) << 23), s32x4);
     small &= (u32x4)((s32x4)(0u - pow2) >> 1) & (u32x4)(d < 25);
 #endif
-    // What is left adds without losing anything but the PC's own rounding. `rest` is that sum's error, exact because
-    // `big` is the larger operand: when it is not zero and points the other way than the sum, the sum was rounded away
-    // from zero and the float one step below is the cut-off one.
     const f32x4 fb = (f32x4)big, fs = (f32x4)small;
     const f32x4 sum = fb + fs;
     const f32x4 rest = fs - (sum - fb);
@@ -341,8 +301,6 @@ PS2_VU4 u32x4 add_flushed(u32x4 a, u32x4 b, u32x4 &bad) {
     return flush((u32x4)sum + away);
 }
 
-// fp::mul of two operands that went through flush(). The product of two floats is exact as a double; without its low
-// 29 bits it is a float. A result of exactly 2^-126 is marked: a product just below it rounds up to it on the way back.
 PS2_VU4 u32x4 mul_flushed(u32x4 a, u32x4 b, u32x4 &bad) {
     const f64x4 p = __builtin_convertvector((f32x4)a, f64x4) * __builtin_convertvector((f32x4)b, f64x4);
     const u32x4 r = (u32x4)__builtin_convertvector((f64x4)((u64x4)p & static_cast<std::uint64_t>(0xFFFFFFFFE0000000ull)), f32x4);
@@ -352,16 +310,6 @@ PS2_VU4 u32x4 mul_flushed(u32x4 a, u32x4 b, u32x4 &bad) {
 }
 
 #if PS2_GUEST_CUTS
-// The same two with the processor cutting and flushing by itself (GuestFloats, ps2/fpu.hpp): the thread rounds toward zero, reads a denormal
-// as the zero with its sign and writes one as such. What is left of the repairs:
-//   - the add still cuts the smaller operand at the guard bit of the larger one first. ~0 << (difference - 1) is the mask, all of it 0 from a
-//     difference of 25; made as (-128 << difference) >> 8, which is ~0 for the larger operand itself. Both operands take their mask, so
-//     nothing has to be swapped.
-//   - an overflow gives the largest float, and an operand with an exponent of 255 gives an infinity or a NaN. `top` keeps the largest
-//     magnitude an instruction met; put() hands everything from the largest float up to the old helper, which also gives the right answer
-//     when the largest float was right.
-// The compiler assumes the normal rounding, so it must never see a constant operand: it would work the result out itself, or take x + -0 or
-// x * 1 for x and keep a denormal. hide() costs no instruction.
 PS2_VU4 u32x4 hide(u32x4 x) {
     __asm__("" : "+x"(x));
     return x;
@@ -397,13 +345,9 @@ PS2_VU4 u32x4 mul_guest(u32x4 a, u32x4 b, u32x4 &top) {
 }
 #endif
 
-// An operand the recompiler knows to be flushed already (K: a result of the unit's own arithmetic, which never holds a denormal;
-// recomp::vu0_known_flushed in recomp/r5900.hpp) skips flush(). PS2_VU4_CHECK_KNOWN: a build that tests every such claim and reports one
-// that is wrong.
 #if defined(PS2_VU4_CHECK_KNOWN)
 void known_flush_miss(u32x4 x);
 #endif
-// `m`: the lanes the claim is about (the instruction's dest; the rest of the result is thrown away).
 template <bool K> PS2_VU4 u32x4 fl(u32x4 x, [[maybe_unused]] u32x4 m) {
 #if defined(PS2_VU4_CHECK_KNOWN)
     if (K && __builtin_reduce_or((u32x4)(flush(x) != x) & m)) known_flush_miss(x);
@@ -412,11 +356,9 @@ template <bool K> PS2_VU4 u32x4 fl(u32x4 x, [[maybe_unused]] u32x4 m) {
 }
 
 #if PS2_GUEST_CUTS
-// The lanes that go to the old helper: the largest float and everything above it.
 PS2_VU4 u32x4 marked(u32x4 top) { return (u32x4)((s32x4)top > 0x7F7FFFFE); }
 PS2_VU4 u32x4 madd_guest(u32x4 acc, u32x4 a, u32x4 b, u32x4 &top) { return add_guest(acc, mul_guest(a, b, top), top); }
 PS2_VU4 u32x4 msub_guest(u32x4 acc, u32x4 a, u32x4 b, u32x4 &top) { return add_guest(acc, mul_guest(a, b, top) ^ 0x80000000u, top); }
-// These five are what compiled VU0 programs call (recomp/vurecomp_gen.cpp): `bad` gets the sign bit of the lanes to do again, as below.
 #define PS2_VU4_MARKS(call) u32x4 top{}; const u32x4 r = call; bad |= marked(top); return r
 PS2_VU4 u32x4 add(u32x4 a, u32x4 b, u32x4 &bad) { PS2_VU4_MARKS(add_guest(a, b, top)); }
 PS2_VU4 u32x4 sub(u32x4 a, u32x4 b, u32x4 &bad) { PS2_VU4_MARKS(add_guest(a, b ^ 0x80000000u, top)); }
@@ -424,7 +366,6 @@ PS2_VU4 u32x4 mul(u32x4 a, u32x4 b, u32x4 &bad) { PS2_VU4_MARKS(mul_guest(a, b, 
 PS2_VU4 u32x4 madd(u32x4 acc, u32x4 a, u32x4 b, u32x4 &bad) { PS2_VU4_MARKS(madd_guest(acc, a, b, top)); }
 PS2_VU4 u32x4 msub(u32x4 acc, u32x4 a, u32x4 b, u32x4 &bad) { PS2_VU4_MARKS(msub_guest(acc, a, b, top)); }
 #undef PS2_VU4_MARKS
-// What the macro instructions below call: `top` goes to put(). Whether an operand is flushed already makes no difference here.
 template <bool KS, bool KT> PS2_VU4 u32x4 add_k(u32x4 a, u32x4 b, u32x4 &top, u32x4) { return add_guest(a, b, top); }
 template <bool KS, bool KT> PS2_VU4 u32x4 sub_k(u32x4 a, u32x4 b, u32x4 &top, u32x4) { return add_guest(a, b ^ 0x80000000u, top); }
 template <bool KS, bool KT> PS2_VU4 u32x4 mul_k(u32x4 a, u32x4 b, u32x4 &top, u32x4) { return mul_guest(a, b, top); }
@@ -443,7 +384,6 @@ PS2_VU4 u32x4 msub(u32x4 acc, u32x4 a, u32x4 b, u32x4 &bad) {
     return add_flushed(flush(acc), product ^ 0x80000000u, bad);
 }
 
-// The same with the K arguments (KS, KT: the operands; KA: the accumulator). With all of them false these are the ones above.
 template <bool KS, bool KT> PS2_VU4 u32x4 add_k(u32x4 a, u32x4 b, u32x4 &bad, u32x4 m) { return add_flushed(fl<KS>(a, m), fl<KT>(b, m), bad); }
 template <bool KS, bool KT> PS2_VU4 u32x4 sub_k(u32x4 a, u32x4 b, u32x4 &bad, u32x4 m) { return add_flushed(fl<KS>(a, m), fl<KT>(b, m) ^ 0x80000000u, bad); }
 template <bool KS, bool KT> PS2_VU4 u32x4 mul_k(u32x4 a, u32x4 b, u32x4 &bad, u32x4 m) { return mul_flushed(fl<KS>(a, m), fl<KT>(b, m), bad); }
@@ -459,8 +399,6 @@ template <bool KA, bool KS, bool KT> PS2_VU4 u32x4 msub_k(u32x4 acc, u32x4 a, u3
 PS2_VU4 u32x4 marked(u32x4 bad) { return bad; }
 #endif
 
-// fp::max and fp::min, as vmax and vmin of the compiled VU1 programs (ps2/vu_ops.hpp): the bits as signed integers, with every bit but the sign
-// turned over where both are negative.
 PS2_VU4 u32x4 turn(u32x4 a, u32x4 b) { return (u32x4)((s32x4)(a & b) >> 31) >> 1; }
 PS2_VU4 u32x4 max(u32x4 a, u32x4 b) {
     const u32x4 t = turn(a, b);
@@ -471,10 +409,6 @@ PS2_VU4 u32x4 min(u32x4 a, u32x4 b) {
     return (u32x4)__builtin_elementwise_min((s32x4)(a ^ t), (s32x4)(b ^ t)) ^ t;
 }
 
-// The end of every flag-setting instruction: the lanes of `dest` go into `to` (when `store`), with their flags. A marked lane among them
-// hands the instruction to the old helper instead, before anything was written.
-// The flags are those of macro_flags for a result of the fast path (zeros and ordinary numbers only, so no overflow bit). With F false only
-// the sticky bits are added: the instruction that follows sets the MAC register and the low status bits anew.
 template <bool F, typename Slow>
 PS2_VU4 void put(Vu0Regs &v, unsigned dest, Reg128 &to, bool store, u32x4 r, u32x4 bad, Slow slow) {
     const u32x4 m = lanes(dest);
@@ -493,7 +427,6 @@ PS2_VU4 void put(Vu0Regs &v, unsigned dest, Reg128 &to, bool store, u32x4 r, u32
     }
 }
 
-// apply(): the lanes of `dest` go into vf[fd], no flags.
 PS2_VU4 void keep(Vu0Regs &v, unsigned dest, unsigned fd, u32x4 r) {
     const u32x4 m = lanes(dest);
     if (fd) v.vf[fd].uw4 = (r & m) | (v.vf[fd].uw4 & ~m);
@@ -501,8 +434,6 @@ PS2_VU4 void keep(Vu0Regs &v, unsigned dest, unsigned fd, u32x4 r) {
 
 }
 
-// The way out as calls with plain arguments: a lambda that is a call itself had its captures written to the stack before the test, nine stores for
-// every instruction.
 #define PS2_VU4_OUT(name) \
     inline PS2_VU4_COLD void name##_out(Vu0Regs &v, unsigned dest, unsigned fd, unsigned fs, unsigned ft) { name(v, dest, fd, fs, ft); } \
     inline PS2_VU4_COLD void name##bc_out(Vu0Regs &v, unsigned dest, unsigned fd, unsigned fs, std::uint32_t bc) { name##bc(v, dest, fd, fs, bc); } \
@@ -579,11 +510,6 @@ PS2_VU4 void mr32_4(Vu0Regs &v, unsigned dest, unsigned ft, unsigned fs) {
     const u32x4 s = v.vf[fs].uw4;
     v4::keep(v, dest, ft, __builtin_shufflevector(s, s, 1, 2, 3, 0));
 }
-// ftoi(), fp::to_fixed on four lanes (no flags). A lane whose exponent plus `fraction` is 158 or more becomes the largest
-// number of its sign; a zero, a denormal, or a value that is below one after the scaling becomes 0. Every other lane is
-// the value times 2^fraction (exact: a power of two times a normal float, below 2^31) cut towards zero by the PC's own
-// conversion, which is what to_fixed's shift of the significand does. The lanes of the first two kinds are zeroed before
-// the conversion, so it never sees a number it cannot convert.
 PS2_VU4 void ftoi4(Vu0Regs &v, unsigned dest, unsigned ft, unsigned fs, int fraction) {
     const u32x4 x = v.vf[fs].uw4;
     const s32x4 e = (s32x4)((x >> 23) & 0xFFu) + fraction;

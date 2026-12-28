@@ -24,14 +24,9 @@ Probe g_probe;
 std::uint64_t g_size = 0;
 std::uint32_t g_layer1 = 0;
 std::map<std::string, Entry> g_index;
-// A two-layer disc has a file system on each layer, often with the same paths in both. The plain search (cdvdman's sceCdSearchFile,
-// fileio's cdrom0:) reads layer 0's only, so g_index keeps layer 0's entry when both have a path; g_index1 holds layer 1's entries for
-// sceCdLayerSearchFile with layer 1 (ps2sdk cdvdman.c, AFL-2.0: sceCdSearchFile is sceCdLayerSearchFile(..., 0), and only layer 1 adds
-// the layer's start). Before 2026-11-10 layer 1's entry replaced layer 0's, and Champions of Norrath (issue #57) got the layer 1
-// copy of \BG\DATA, read its directory (whose sectors count from layer 1's start) and loaded its data from the wrong layer.
 std::map<std::string, Entry> g_index1;
 bool g_walking_layer1 = false;
-bool g_indexed = false;  // the reads while the file system is being read are not the game's
+bool g_indexed = false;
 
 std::uint32_t u32(const std::uint8_t *p) {
     std::uint32_t v;
@@ -44,8 +39,6 @@ std::string upper(std::string s) {
     return s;
 }
 
-// The image is untrusted (a damaged rip, or a crafted file): a directory that cannot be right is left out with one line, never
-// read past its buffer. No real directory is near this size (a record is at least 34 bytes: 16 MiB is half a million names).
 constexpr std::uint32_t kMaxDirectory = 16u << 20;
 
 void damaged(const std::string &prefix, std::uint32_t sector, const char *why) {
@@ -55,7 +48,6 @@ void damaged(const std::string &prefix, std::uint32_t sector, const char *why) {
 
 void walk(std::uint32_t base, std::uint32_t lba, std::uint32_t size, const std::string &prefix, int depth, std::set<std::uint64_t> &seen) {
     if (depth > 16) return;
-    // A directory that points back at itself or at a parent would be walked again and again: each extent is walked once.
     if (!seen.insert(std::uint64_t{base} + lba).second) return;
     if (size > kMaxDirectory) return damaged(prefix, base + lba, "too large");
     std::vector<std::uint8_t> data((size + kSector - 1) / kSector * kSector);
@@ -67,7 +59,6 @@ void walk(std::uint32_t base, std::uint32_t lba, std::uint32_t size, const std::
             off = (off / kSector + 1) * kSector;
             continue;
         }
-        // ISO 9660 (ECMA-119 9.1): a directory record is 33 bytes plus the name (at least one byte), all inside the directory.
         if (length < 34 || off + length > data.size()) return damaged(prefix, base + lba, "a record runs past its end");
         const std::uint8_t *rec = &data[off];
         off += length;
@@ -85,7 +76,7 @@ void walk(std::uint32_t base, std::uint32_t lba, std::uint32_t size, const std::
         const Entry entry{base + u32(rec + 2), u32(rec + 10), dir};
         if (g_walking_layer1) {
             g_index1[path] = entry;
-            g_index.emplace(path, entry);  // layer 0's entry wins
+            g_index.emplace(path, entry);
         } else {
             g_index[path] = entry;
         }
@@ -131,12 +122,9 @@ bool open(const std::string &path) {
         std::fclose(file);
         return false;
     }
-    // A second image (a disc swap) replaces the first: its file is closed once the reader no longer uses it, so it is neither
-    // leaked nor kept locked.
     std::FILE *previous = g_file;
     g_file = file;
     const bool opened = open(path, static_cast<std::uint64_t>(end), [file](std::uint64_t offset, void *out, std::size_t bytes) -> std::size_t {
-        // A failed seek reads nothing (read() then says "short read") instead of the sectors at the old position.
 #if defined(_WIN32)
         if (_fseeki64(file, static_cast<long long>(offset), SEEK_SET) != 0) return 0;
 #else
@@ -152,7 +140,7 @@ bool open(const std::string &name, std::uint64_t size, Reader reader, Probe prob
     g_reader = std::move(reader);
     g_probe = std::move(probe);
     g_size = size;
-    g_layer1 = 0;  // a second image without a second layer must not keep the first one's
+    g_layer1 = 0;
     g_index.clear();
     g_index1.clear();
     g_indexed = false;
@@ -190,14 +178,11 @@ bool read(std::uint32_t sector, std::uint32_t count, void *out) {
     if (cost::on()) cost::g_disc_bytes += want;
     const auto started = hitch::on() ? hitch::Clock::now() : hitch::Clock::time_point{};
     const std::size_t got = g_reader(static_cast<std::uint64_t>(sector) * kSector, out, want);
-    if (hitch::on()) {  // PS2_HITCH_LOG=<ms>: a disc read that held the game up (one third of the limit, since a frame has other work too)
+    if (hitch::on()) {
         const double ms = hitch::ms_since(started);
         if (ms > hitch::threshold_ms() / 3) std::fprintf(stderr, "[hitch] disc read of %u sectors at sector %u (%.1f MB) took %.1f ms\n", count, sector, want / 1048576.0, ms);
     }
     if (got < want) std::memset(static_cast<std::uint8_t *>(out) + got, 0, want - got);
-    // A game on a two-layer disc reads the second layer with the same sector numbers, which simply continue: the layer
-    // boundary is not a gap in the image. Say so once, and say it when a read comes back short (the rest is filled with
-    // zeros, which would otherwise go unnoticed). PS2_TRACE_DISC=1 prints every read in layer 1 and past the 4 GiB line.
     static const bool trace = !os::env("PS2_TRACE_DISC").empty();
     static std::uint32_t short_reads = 0, layer1_reads = 0;
     if (g_indexed && g_layer1 && count && sector + count > g_layer1 && (!layer1_reads++ || trace))
@@ -209,9 +194,6 @@ bool read(std::uint32_t sector, std::uint32_t count, void *out) {
 
 namespace {
 
-// FNV-1a of one sector, to compare with the same sector read by another program (scripts/disc.py reads the image with
-// plain Python). The 4 GiB line lies in the second layer of a two-layer disc, and a read there is the one a 32-bit offset
-// would get wrong.
 std::uint64_t checksum(std::uint32_t sector) {
     std::uint8_t data[kSector];
     read(sector, 1, data);
@@ -255,9 +237,6 @@ std::optional<Entry> find(const std::string &raw) {
     const std::string key = index_key(raw);
     auto it = g_index.find(key);
     if (it != g_index.end()) return it->second;
-    // The console's search compares only the first 12 characters of a file's name (cdvdman_cmpname in ps2sdk's cdvdman.c, AFL-2.0), so a
-    // longer name finds the 8.3 file it starts with. Heroes of Might and Magic: Quest for the DragonBone Staff restarts the IOP with
-    // \IRX\IOPRP214.IMG.IMG;1 and needs \IRX\IOPRP214.IMG (issue #321). Folder names are compared whole.
     constexpr std::size_t kCompared = 12;
     const auto slash = key.rfind('/');
     const std::size_t name = slash == std::string::npos ? 0 : slash + 1;
@@ -272,7 +251,7 @@ std::optional<Entry> find(const std::string &raw, int layer) {
         const auto it = g_index1.find(index_key(raw));
         if (it != g_index1.end()) return it->second;
     }
-    return find(raw);  // layer 0, a one-layer disc, or a path only layer 0 has (as before)
+    return find(raw);
 }
 
 namespace {
@@ -289,7 +268,6 @@ bool read_boot_file(const std::string &path, std::size_t limit, std::vector<std:
         return false;
     }
     out.resize(entry->size);
-    // Boot is host I/O. Guest read() pads short sector reads with zeroes; here every file byte must be present.
     if (g_reader(offset, out.data(), out.size()) != out.size()) {
         out.clear();
         why = path + ": short read from the disc image";
@@ -313,12 +291,11 @@ bool read_boot_elf(std::string &program, std::vector<std::uint8_t> &elf, std::st
         why = "no disc image is open";
         return false;
     }
-    // These are host allocation limits for untrusted file metadata, not PS2 hardware limits.
     std::vector<std::uint8_t> cnf;
     if (!read_boot_file("SYSTEM.CNF", 64u << 10, cnf, why)) return false;
     std::string_view text(reinterpret_cast<const char *>(cnf.data()), cnf.size());
     if (text.starts_with("\xEF\xBB\xBF")) text.remove_prefix(3);
-    text = text.substr(0, text.find('\0'));  // tolerate a padded configuration file
+    text = text.substr(0, text.find('\0'));
     while (!text.empty()) {
         const auto end = text.find('\n');
         const auto line = text.substr(0, end);

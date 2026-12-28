@@ -1,13 +1,3 @@
-// Hardware drawing trial: the graphics chip's triangles and sprites drawn by the card's fixed-function rasterizer.
-// The vertex stage places the corners (GS pixel x,y is the centre of pixel x,y here, hence the + 0.5), the fixed-function part covers the pixels
-// and interpolates colour, texture coordinates, fog and depth linearly in screen space (the chip does the same, w is 1 everywhere), and the
-// fragment stage does what the chip does to ONE pixel after that (gs.wgsl, plot()): texture read, texture function, fog, alpha test.
-// The shader also blends RGB when the equation needs no destination. The remaining blending, the depth test and the colour write mask
-// are the card's own (render pipeline state), chosen per run by hwdraw.cpp from the
-// chip's ALPHA/TEST/ZBUF/FRAME registers. Textures come from the decoded copy (`decode` in gs.wgsl) in `decoded`, or, with DIRECT, are read
-// straight from graphics memory by this shader (the same swizzle and palette rules as gs.wgsl: addr, convert, expand16).
-// Rules used are the ones in gs.wgsl; nothing here comes from another emulator.
-
 struct VIn {
     @location(0) pos: vec2<f32>,
     @location(1) z: f32,
@@ -44,23 +34,23 @@ struct VOutScaled {
 
 @group(0) @binding(0) var<storage, read> setups: array<u32>;
 @group(0) @binding(1) var<storage, read> decoded: array<u32>;
-@group(0) @binding(2) var<uniform> view: vec4<f32>;  // target width and height in pixels
-@group(0) @binding(3) var<storage, read> vram: array<u32>;  // graphics memory (the render passes never write it; word * SCALE * SCALE + k)
-@group(0) @binding(4) var<storage, read> tables: array<u32>;  // the swizzle tables of gs.wgsl
-@group(0) @binding(5) var<storage, read> clut: array<u32>;  // the palettes, 512 entries per slot
-@group(0) @binding(6) var src_tex: texture_2d<f32>;  // the picture another target holds, when a shape's texture IS that picture (setup word 41 bit 0)
+@group(0) @binding(2) var<uniform> view: vec4<f32>;
+@group(0) @binding(3) var<storage, read> vram: array<u32>;
+@group(0) @binding(4) var<storage, read> tables: array<u32>;
+@group(0) @binding(5) var<storage, read> clut: array<u32>;
+@group(0) @binding(6) var src_tex: texture_2d<f32>;
 
-override SCALE: u32 = 1u;  // internal resolution scale (PS2_SCALE, 1..4)
-override SHARP: u32 = 0u;  // PS2_SHARP_2D: narrow bilinear blend on 1:1 2D sprites
-override EDGE_CLAMP: bool = true;  // PS2_SCALE_EDGES: clamp 2D-rect triangle UVs to covered native pixels when upscaled
-override ALPHA_ONLY: bool = false;  // the draw that writes only the alpha channel (raw alpha), for shapes that blend with their alpha as the factor
-override PROBE: u32 = 0u;  // PS2_GPU_HW_PROBE (measuring aid, wrong picture): 1 = nearest sampling only
-override DIRECT: bool = false;  // textures are read from graphics memory here instead of from `decoded`
-override BMODE: u32 = 0u;  // 0 as is, 1 shift for rounding, 2 / 3 floor / ceil(Cs * C), 4 the shader computes the whole blend
-override BFAC: u32 = 0u;  // the chip's factor C: 0 the shape's alpha, 1 FIX (setup word 9); both count 0x80 as 1.0 and may be larger
-override BINV: bool = false;  // BMODE 1: the card's factor for the colour is one minus the blend factor
-override RND: f32 = 0.0;  // BMODE 1: the shift, in levels of the result (negative for reverse subtract, 0 = off)
-override DEPTH_ONLY: bool = false;  // the second draw of a shape whose depth write depends on its alpha test: depth only, discards what failed
+override SCALE: u32 = 1u;
+override SHARP: u32 = 0u;
+override EDGE_CLAMP: bool = true;
+override ALPHA_ONLY: bool = false;
+override PROBE: u32 = 0u;
+override DIRECT: bool = false;
+override BMODE: u32 = 0u;
+override BFAC: u32 = 0u;
+override BINV: bool = false;
+override RND: f32 = 0.0;
+override DEPTH_ONLY: bool = false;
 
 const STRIDE: u32 = 48u;
 const F_TME: u32 = 2u;
@@ -119,8 +109,6 @@ fn unpack(c: u32) -> vec4<f32> {
     return vec4<f32>(vec4<u32>(c & 0xFFu, (c >> 8u) & 0xFFu, (c >> 16u) & 0xFFu, c >> 24u));
 }
 
-// The smooth filter as the GS does it, the same as the painter (gs.wgsl, blend4): the position in whole sixteenths of a texel, each row mixed
-// across and the fraction cut off, then the two rows mixed and cut again. The texels are whole numbers, so every step is exact in floats.
 fn cut_twice(t00: vec4<f32>, t10: vec4<f32>, t01: vec4<f32>, t11: vec4<f32>, fx: f32, fy: f32) -> vec4<f32> {
     let gx = floor(fx * 16.0);
     let gy = floor(fy * 16.0);
@@ -129,10 +117,6 @@ fn cut_twice(t00: vec4<f32>, t10: vec4<f32>, t01: vec4<f32>, t11: vec4<f32>, fx:
     return min(floor((top * (16.0 - gy) + bottom * gy) * 0.0625), vec4<f32>(255.0));
 }
 
-
-// ---- Reading a texel straight from graphics memory (the rules of gs.wgsl: addr, convert, expand16). Everything about a texture sits in the
-// setup: the format words of the texture at [25..29] (base, pages per row, table, bits, mask), PSM [14], palette format [16], palette offset
-// [17], alpha values [20], palette slot [22].
 struct Fmt {
     base: u32,
     per_row: u32,
@@ -152,7 +136,7 @@ struct Tex {
     tpsm: u32,
     cpsm: u32,
     csa: u32,
-    cbase: u32,  // first palette entry of this texture: 512 per slot, plus 16 per palette offset for 4-bit textures
+    cbase: u32,
     ta0: u32,
     ta1: u32,
     aem: bool,
@@ -174,11 +158,9 @@ fn load_tex(b: u32) -> Tex {
     return t;
 }
 
-// The chip's address of a texel is a sum of three parts: the page of the x part, the page of the y part, and the position inside the page from a
-// table (gs.wgsl, addr()). The two page parts and the table row depend on x or y alone, so a bilinear sample works them out twice, not four times.
 struct Axis {
-    lo: u32,    // x: position inside the page (column); y: the table row, already shifted by the page width
-    page: u32,  // x: byte offset of the page column; y: the memory base plus the byte offset of the page row
+    lo: u32,
+    page: u32,
 }
 
 fn axis_x(t: Tex, x: u32) -> Axis {
@@ -192,7 +174,6 @@ fn axis_y(t: Tex, y: u32) -> Axis {
     return Axis((y & ((1u << phs) - 1u)) << pws, t.tf.base + (y >> phs) * t.tf.per_row * 8192u);
 }
 
-// the raw texel (palette index, 16-bit colour or 32-bit colour) at one position and subpixel k, no branches
 fn raw_axes_k(t: Tex, ax: Axis, ay: Axis, k: u32) -> u32 {
     let f = t.tf;
     let n = tables[f.table + ay.lo + ax.lo];
@@ -216,16 +197,12 @@ fn wrap_sub(h: i32, size: i32, m: u32, mn: u32, mx: u32) -> vec2<u32> {
     return vec2<u32>(wt, r);
 }
 
-// A texel of a picture the card holds (hw.cpp: same base address, same width, a format whose texel can be rebuilt from the four channels). The channels are
-// the raw texel as graphics memory would hold it: 32-bit colour as it is; 16-bit colour cut to 5/5/5/1 bits (what the chip stores, so a picture that was
-// blended in 8 bits reads as the chip would read it); then the usual convert() of the texture's own format (24-bit: texture alpha, 16-bit: expand16).
 fn target_raw(t: Tex, x: i32, y: i32) -> u32 {
-    let p = min(vec2<i32>(x, y), vec2<i32>(textureDimensions(src_tex)) - vec2<i32>(1, 1));  // only reached past the edge with PS2_GPU_HW_OVERSHOOT=1
+    let p = min(vec2<i32>(x, y), vec2<i32>(textureDimensions(src_tex)) - vec2<i32>(1, 1));
     let c = vec4<u32>(clamp(textureLoad(src_tex, p, 0) * 255.0 + vec4<f32>(0.5), vec4<f32>(0.0), vec4<f32>(255.0)));
     if (t.tpsm == 0x02u || t.tpsm == 0x0Au) {
         return ((c.x >> 3u) & 31u) | (((c.y >> 3u) & 31u) << 5u) | (((c.z >> 3u) & 31u) << 10u) | ((c.w >> 7u) << 15u);
     }
-    // indices in the top byte of a 32-bit picture: its alpha channel (8 bits, the low or the high nibble), as raw_axes reads them from memory
     if (t.tpsm == 0x1Bu) {
         return c.w;
     }
@@ -238,7 +215,6 @@ fn target_raw(t: Tex, x: i32, y: i32) -> u32 {
     return c.x | (c.y << 8u) | (c.z << 16u) | (c.w << 24u);
 }
 
-// edge_mem (setup word 41 bit 1): a texel past the picture's edge is read from graphics memory (the card path made sure memory is current there), not clamped to the edge
 fn target_texel(t: Tex, x: u32, y: u32, edge_mem: bool) -> vec4<f32> {
     let d = textureDimensions(src_tex);
     if (edge_mem && (x >= d.x || y >= d.y)) {
@@ -265,7 +241,6 @@ fn texel_axes(t: Tex, ax: Axis, ay: Axis) -> vec4<f32> {
     return unpack(convert(t, raw_axes(t, ax, ay)));
 }
 
-// convert() for four raw texels at once: the palette reads of the four taps are issued together
 fn convert4(t: Tex, r: vec4<u32>) -> vec4<u32> {
     switch t.tpsm {
         case 0x13u, 0x1Bu, 0x14u, 0x24u, 0x2Cu {
@@ -334,8 +309,6 @@ fn convert(t: Tex, raw: u32) -> u32 {
     }
 }
 
-// What the chip does to one pixel: colour (0..255 per channel, as floats), the raw alpha, and, for the dual-source draw, the card's blend factor
-// (the shape alpha counted with 0x80 as 1.0, `factor`) and whether the alpha channel is written (`awrite`: 0 where a failed alpha test keeps the old alpha).
 struct Shaded {
     rgb: vec3<f32>,
     alpha: f32,
@@ -360,7 +333,7 @@ fn shade(in: VOut, bounds: vec2<u32>) -> Shaded {
             fog_dy = dpdy(in.fog);
         }
     }
-    if (DEPTH_ONLY && PROBE == 3u) {  // measuring aid (wrong picture): the depth draw does nothing, so what is left is the cost of the triangles themselves
+    if (DEPTH_ONLY && PROBE == 3u) {
         var none: Shaded;
         return none;
     }
@@ -421,7 +394,7 @@ fn shade(in: VOut, bounds: vec2<u32>) -> Shaded {
     var g = i32(col.y + 0.001);
     var bl = i32(col.z + 0.001);
     var a = i32(col.w + 0.001);
-    if ((flags & F_TME) != 0u && PROBE != 4u) {  // PROBE 4 (wrong picture): no texture at all, the cost of the rest
+    if ((flags & F_TME) != 0u && PROBE != 4u) {
         let tw = setups[b + 15u] & 0xFFu;
         let th = setups[b + 15u] >> 8u;
         var u: f32;
@@ -634,8 +607,6 @@ fn shade(in: VOut, bounds: vec2<u32>) -> Shaded {
                 ok = av != aref;
             }
         }
-        // what a failed test does is the chip's AFAIL: 0 keep (nothing written), 1 frame only, 2 depth only, 3 colour only.
-        // The first draw (colour) drops the pixel for 0 and 2; the depth-only draw drops it for everything but 2.
         let fail = (modes >> 4u) & 3u;
         if (!ok && fail == 3u) {
             keep_alpha = true;
@@ -649,7 +620,7 @@ fn shade(in: VOut, bounds: vec2<u32>) -> Shaded {
                 if (fail != 1u) {
                     discard;
                 }
-            } else if (fail == 0u || (fail == 2u && (modes & 7u) != 0u)) {  // (a test that never passes with "depth only on failure" is one draw with the colour mask off: classify() in hwdraw.cpp, the depth must be written)
+            } else if (fail == 0u || (fail == 2u && (modes & 7u) != 0u)) {
                 discard;
             }
         }
@@ -658,9 +629,8 @@ fn shade(in: VOut, bounds: vec2<u32>) -> Shaded {
     var levels = vec3<f32>(f32(r & 255), f32(g & 255), f32(bl & 255));
     s.factor = f32(min(a, 128)) / 128.0;
     if (BMODE != 0u) {
-        let cf = select(a, i32(setups[b + 9u]), BFAC == 1u);  // the chip's factor, 0x80 = 1.0
+        let cf = select(a, i32(setups[b + 9u]), BFAC == 1u);
         if (BMODE == 4u) {
-            // A, B and D can only be Cs or zero. Keep the product signed so a negative result shifts down as in gs.wgsl.
             let cs = vec3<i32>(r, g, bl);
             let zero = vec3<i32>(0);
             let av = select(zero, cs, ((modes >> 12u) & 3u) == 0u);
@@ -669,13 +639,9 @@ fn shade(in: VOut, bounds: vec2<u32>) -> Shaded {
             let o = (((av - bv) * cf) >> vec3<u32>(7u)) + dv;
             levels = vec3<f32>(select(o & vec3<i32>(255), clamp(o, zero, vec3<i32>(255)), (flags & F_COLCLAMP) != 0u));
         } else if (BMODE >= 2u) {
-            // The forms Cs * C added to or taken from the target: the product is computed here as the chip does ((Cs * C) >> 7, taken from below or above) and the card only
-            // adds it (its factors are one), so nothing is rounded by the card. A product over 255 saturates the same way in the card.
             let m = vec3<i32>(r & 255, g & 255, bl & 255) * cf + vec3<i32>(select(0, 127, BMODE == 3u));
             levels = vec3<f32>(min(m >> vec3<u32>(7u), vec3<i32>(255)));
         } else if (cf > 0) {
-            // Shift Cs by RND / F whole levels (F = n / 255), so the card's result moves down by about half a level before rounding to nearest.
-            // For reverse subtract RND is negative: Cs goes up, and the card subtracts it from Cd.
             let n = floor(f32(min(cf, 128)) * 255.0 / 128.0 + 0.5);
             let fq = select(n, 255.0 - n, BINV) / 255.0;
             if (fq > 0.0) {
@@ -684,13 +650,12 @@ fn shade(in: VOut, bounds: vec2<u32>) -> Shaded {
         }
     }
     s.rgb = levels / 255.0;
-    s.alpha = f32((a & 255) | select(0, 128, (flags & F_FBA) != 0u)) / 255.0;  // FBA forces the stored alpha's top bit
+    s.alpha = f32((a & 255) | select(0, 128, (flags & F_FBA) != 0u)) / 255.0;
     s.awrite = select(1.0, 0.0, keep_alpha);
     return s;
 }
 
 fn frag_color(in: VOut, bounds: vec2<u32>) -> vec4<f32> {
-    // the output alpha: the card's blend factor when the draw blends with the shape's alpha (the chip counts 0x80 as 1.0), else the alpha itself
     let s = shade(in, bounds);
     var out_a = s.alpha;
     if ((setups[in.si * STRIDE + 40u] & 1u) != 0u && !ALPHA_ONLY) {
@@ -737,9 +702,6 @@ fn fs_dual_scaled(in: VOut, @location(4) @interpolate(flat) bounds: vec2<u32>) -
 }
 //DUAL_END
 
-// ---- the depth of a target loaded from graphics memory. A depth texture cannot be written by a compute shader, so a full-screen
-// triangle (cut to the wanted rectangle by the scissor) writes the depth the chip's memory holds, 24 or 16 bits as the card's float (exact: 24 bits fit in a float).
-// The format words of the depth buffer (base, pages per row, table, bits, mask) are in the setup record whose number is passed via instance_index.
 struct FullOut {
     @builtin(position) pos: vec4<f32>,
     @location(0) @interpolate(flat) si: u32,

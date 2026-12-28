@@ -1,6 +1,3 @@
-// Alpha range of decoded textures: the smallest and largest alpha of each entry of the cache, so that the draw layer can cancel an
-// alpha test that cannot fail or cannot pass. One workgroup row per entry; `decoded` holds one 32-bit word per texel with the alpha in the top byte, in the units
-// the decode pass writes (0x80 is the chip's 1.0).
 struct Entry {
     offset: u32,
     words: u32,

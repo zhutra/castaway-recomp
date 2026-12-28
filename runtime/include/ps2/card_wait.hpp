@@ -1,9 +1,5 @@
 #pragma once
 
-// How long the drawing thread has stood still waiting for the graphics card since the start: for the next screen picture (long while the
-// card is still busy with the earlier ones) and for data read back from the card. Always on: two clock reads per wait. The window
-// (host/slow_hint.hpp) uses it to tell a slow graphics card from a slow processor; it works on every driver, also on those
-// without timestamp queries, where gpu_busy_ms() means nothing.
 #include <atomic>
 #include <chrono>
 #include <cstdint>
@@ -28,4 +24,4 @@ struct Scope {
     }
 };
 
-}  // namespace ps2::card_wait
+}

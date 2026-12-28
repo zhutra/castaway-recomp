@@ -81,7 +81,6 @@ void set_game(std::string serial, std::uint32_t crc, std::string title)
 	g_crc = crc;
 }
 
-// The lost device. All of it runs on the drawing thread, except refuse_loss (the emulation thread, while the drawing thread goes on).
 static void (*g_on_loss)(const char* why) = nullptr;
 static void (*g_on_closing)() = nullptr;
 static std::atomic<bool> g_lost{false}, g_refused{false}, g_dead{false}, g_can_reopen{false};
@@ -112,18 +111,11 @@ void refuse_loss(const char* why)
 {
 	g_refused = true;
 	if (dead() && g_can_reopen)
-		g_dead = false; // its next present opens a new device
+		g_dead = false;
 	else if (dead())
-		pxFailRel(why); // as without us: the message, then the end
+		pxFailRel(why);
 }
 
-// PS2_GS_LOSE=<n>:<way>: at the n-th vertical blank with this renderer the device is lost. For tests only. The ways:
-//   report  BeginPresent says so once (PCSX2 opens a new device)
-//   twice   and every time after that (its rule of 15 seconds)
-//   gone    once, and no new device opens
-//   list    Direct3D 12: a wrong command makes it refuse one list
-//   lists   every list from then on
-//   removed Direct3D 12: the device is really removed (ID3D12Device5::RemoveDevice)
 struct TestLoss
 {
 	u64 at = 0, now = 0;
@@ -149,7 +141,7 @@ static TestLoss& test_loss()
 
 void count_vsync() { test_loss().now++; }
 
-}  // namespace ps2::gs::pcsx2
+}
 
 bool ps2_gs_test_loss(const char* way)
 {
@@ -206,11 +198,8 @@ using namespace ps2::gs::pcsx2;
 
 #if !defined(_WIN32) && !defined(__APPLE__)
 #include <dlfcn.h>
-// The shader compiler of the Vulkan renderer is the system's package; its file has another name on Debian and Ubuntu. The first name that
-// loads (VKShaderCache.cpp opens it), null: none.
 const char* ps2_shaderc_library()
 {
-	// PS2_SHADERC=<file>: the one a download brings along (castaway/linux_tools.sh)
 	if (const char* own = std::getenv("PS2_SHADERC"); own && *own)
 	{
 		if (void* library = dlopen(own, RTLD_LAZY))
@@ -234,9 +223,6 @@ const char* ps2_shaderc_library()
 
 static const std::uint8_t* g_registers = nullptr;
 
-// How finished pictures reach the screen, the same choice as the classic renderer's (gpu.cpp): Mailbox, the newest picture at each refresh of the
-// screen, so none is swapped halfway down the screen (tearing) and the game never waits for the screen. With the speed limit off (PS2_NO_LIMIT, a
-// measuring run) pictures go out at once. PS2_PRESENT_MODE=fifo, mailbox or immediate asks for one of them.
 static GSVSyncMode present_mode()
 {
 	const char* no_limit = std::getenv("PS2_NO_LIMIT");
@@ -263,8 +249,6 @@ static bool open_renderer(GSRendererType type, std::uint8_t* registers)
 	const GSVSyncMode wanted = present_mode();
 	if (!GSopen(EmuConfig.GS, type, registers, wanted, false))
 		return false;
-	// A Vulkan driver without Mailbox: PCSX2 takes FIFO, and then the game waits for a screen that is slower than it. The classic renderer takes
-	// Immediate there (FIFO only when there is nothing else), and so does this one.
 	if (wanted == GSVSyncMode::Mailbox && g_gs_device->GetVSyncMode() == GSVSyncMode::FIFO)
 		GSSetVSyncMode(GSVSyncMode::Disabled, false);
 	constexpr const char* names[] = {"Immediate", "Fifo", "Mailbox"};
@@ -313,8 +297,6 @@ extern "C" bool ps2_pcsx2_gs_open(const char* renderer, std::uint8_t* registers)
 							 "Fedora: libshaderc)\n");
 		return false;
 	}
-	// PS2_GS_FETCH=0: shaders read the picture they draw on behind barriers, not with the driver's framebuffer fetch. NVIDIA's and AMD's drivers do
-	// not offer that; Mesa's software driver does, and draws God of War wrong with it
 	if (const char* fetch = std::getenv("PS2_GS_FETCH"); fetch && !std::strcmp(fetch, "0"))
 		EmuConfig.GS.DisableFramebufferFetch = true;
 #endif
@@ -348,9 +330,8 @@ namespace EmuFolders
 	std::string Snapshots;
 	std::string Textures;
 	std::string Videos;
-} // namespace EmuFolders
+}
 
-// Windows and Linux files of common/ that hold these two also hold much we do not need (WinMisc.cpp, LnxMisc.cpp).
 u64 GetTickFrequency() { return 1000000000; }
 u64 GetCPUTicks()
 {
@@ -364,7 +345,6 @@ void Threading::SleepUntil(u64 ticks)
 
 void CrashHandler::WriteDumpForCaller() {}
 
-// No libpng, jpeg or webp: no screenshot files from in here.
 RGBA8Image::RGBA8Image() = default;
 RGBA8Image::RGBA8Image(RGBA8Image&&) = default;
 bool RGBA8Image::SaveToFile(const char*, u8) const { return false; }
@@ -421,7 +401,7 @@ namespace Host
 	bool IsFullscreen() { return false; }
 	void SetFullscreen(bool) {}
 	void RunOnCPUThread(std::function<void()> function, bool) { function(); }
-} // namespace Host
+}
 
 const char* ReportVideoMode()
 {
@@ -449,9 +429,8 @@ namespace VMManager
 		static const std::vector<u32> none;
 		return none;
 	}
-} // namespace VMManager
+}
 
-// No video recording.
 namespace GSCapture
 {
 	bool BeginCapture(float, GSVector2i, float, std::string) { return false; }
@@ -462,7 +441,6 @@ namespace GSCapture
 	GSVector2i GetSize() { return {}; }
 	std::string GetNextCaptureFileName() { return {}; }
 	void Flush() {}
-} // namespace GSCapture
+}
 
-// No libpng: PCSX2's debug pictures are not written. Our runner saves its own screenshots.
 bool GSPng::Save(GSPng::Format, const std::string&, const u8*, int, int, int, int, bool) { return false; }

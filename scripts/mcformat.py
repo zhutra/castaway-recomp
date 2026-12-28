@@ -35,9 +35,6 @@ import struct
 import sys
 import time
 
-# ---------------------------------------------------------------------------------------------------------------------
-# Card geometry. [mymc] PS2MC_STANDARD_PAGE_SIZE, PS2MC_STANDARD_PAGES_PER_CARD, PS2MC_STANDARD_PAGES_PER_ERASE_BLOCK,
-# PS2MC_CLUSTER_SIZE; [mcman] the card answers command 0x26 with the same three numbers (page 512, block 16 pages, 16384 pages).
 PAGE_SIZE = 512
 SPARE_SIZE = ((PAGE_SIZE + 127) // 128) * 4  # [mymc] _calculate_derived: 4 bytes per 128 bytes; [mcman] mcman_sparesize: page/32
 RAW_PAGE = PAGE_SIZE + SPARE_SIZE
@@ -50,7 +47,6 @@ CLUSTERS_PER_BLOCK = PAGES_PER_BLOCK // PAGES_PER_CLUSTER
 BLOCKS_PER_CARD = PAGES_PER_CARD // PAGES_PER_BLOCK
 CARD_BYTES = PAGES_PER_CARD * RAW_PAGE
 
-# [mymc] constants at the top of ps2mc.py; [mcman] SUPERBLOCK_MAGIC and SUPERBLOCK_VERSION in main.c
 MAGIC = b"Sony PS2 Memory Card Format "
 VERSION = b"1.2.0.0"
 FAT_ALLOCATED_BIT = 0x80000000
@@ -60,7 +56,6 @@ MAX_INDIRECT_FAT_CLUSTERS = 32
 INDIRECT_FAT_OFFSET = 0x2000
 ENTRIES_PER_CLUSTER = CLUSTER_SIZE // 4
 
-# [mymc] ps2mc_dir.py
 DIRENT_LENGTH = 512
 DF_READ, DF_WRITE, DF_EXECUTE, DF_DIR, DF_0400, DF_HIDDEN, DF_EXISTS = 0x0001, 0x0002, 0x0004, 0x0020, 0x0400, 0x2000, 0x8000
 DF_FILE = 0x0010
@@ -72,14 +67,6 @@ CARD_TYPE_PS2 = 2      # [mymc] write_superblock; the only type a PS2 card may h
 CARD_FLAGS = 0x2B      # [mymc] write_superblock; the card reports the same byte for command 0x26 ([mcman] McGetCardSpec: flags = p[2])
 
 
-# ---------------------------------------------------------------------------------------------------------------------
-# ECC. [mymc] ps2mc_ecc.py _ecc_calculate and [mcman] McDataChecksum compute the same three bytes for each 128 bytes of data:
-#   column parity starts at 0x77 and takes, for every data byte, the parity of the byte's bits under the masks
-#   0x55 0x33 0x0F (bits 0 to 2) and 0xAA 0xCC 0xF0 (bits 4 to 6); line parity starts at 0x7F and, for every byte whose bits
-#   have odd parity, takes the byte's index (~index for the first line byte, index for the second).
-# The loop below is the plain form. The fast form further down gives the same answer, because the column parity of a whole
-# chunk depends only on the XOR of all its bytes and the line parity only on which indexes hold odd-parity bytes; the
-# self test compares both on random data and against the first entries of [mcman]'s xor table.
 _PARITY = [bin(b).count("1") & 1 for b in range(256)]
 _COLUMN_MASKS = (0x55, 0x33, 0x0F, 0x00, 0xAA, 0xCC, 0xF0)
 _COLUMN = [sum(_PARITY[b & m] << i for i, m in enumerate(_COLUMN_MASKS)) for b in range(256)]
@@ -98,7 +85,6 @@ def ecc_plain(chunk):
 
 _PARITY_TABLE = bytes(_PARITY)
 _popcount = int.bit_count if hasattr(int, "bit_count") else (lambda n: bin(n).count("1"))  # int.bit_count needs Python 3.10
-# for each bit j of the byte index: a 128-byte mask with 0x01 where the index has that bit set
 _INDEX_MASKS = [int.from_bytes(bytes((i >> j) & 1 for i in range(128)), "little") for j in range(7)]
 
 
@@ -116,7 +102,6 @@ def ecc_chunk(chunk):
     total = _PARITY[folded]  # parity of the number of odd-parity bytes
     line0 = 0x7F
     for j in range(7):
-        # ~i has bit j set where i does not, so the byte count with odd parity enters as well
         if (total ^ (_popcount(odd & _INDEX_MASKS[j]) & 1)):
             line0 ^= 1 << j
     return bytes((0x77 ^ _COLUMN[folded], line0, line1))
@@ -143,8 +128,6 @@ def ecc_verdict(chunk, stored):
     return "bad"
 
 
-# ---------------------------------------------------------------------------------------------------------------------
-# Making a card
 def tod(when):
     """A date as the 8 bytes of a directory entry: [mymc] ps2mc_dir.py _tod_fmt "<xBBBBBH" = zero, second, minute, hour, day,
     month, year. The console clock runs on Japan time (UTC+9)."""
@@ -173,17 +156,6 @@ def layout():
                 alloc_offset=alloc_offset, alloc_end=alloc_end, backup1=backup1, backup2=backup2)
 
 
-# ---------------------------------------------------------------------------------------------------------------------
-# Files and folders on a new card (--put, --folder). Each entry and each cluster is made when [mymc] would make it, so the card
-# looks like one mymc writes from an empty card with the same steps:
-#  - [mymc] create_dir_entry: a new entry goes after the folder's last one. A folder takes its first cluster before its entry is
-#    written and gets "." (its parent's first cluster and its own index there) and ".." (cluster 0). A file starts empty (length
-#    0, cluster 0xFFFFFFFF) and gets its clusters as its bytes are written ([mymc] ps2mc_file.write), each cluster padded with 0.
-#  - [mymc] allocate_cluster: the lowest free cluster first. A folder holds two entries per cluster and takes another cluster
-#    when an entry does not fit.
-#  - The entry count of the top folder is in its "." entry, the count of any other folder in its entry in the parent (the way
-#    check_file_system below reads them).
-# Modes: [mymc] open() makes files DF_FILE | DF_RWX | DF_0400 and mkdir() folders DF_DIR | DF_RWX | DF_0400, both DF_EXISTS.
 MODE_FILE = DF_READ | DF_WRITE | DF_EXECUTE | DF_FILE | DF_0400 | DF_EXISTS     # 0x8417
 MODE_FOLDER = DF_READ | DF_WRITE | DF_EXECUTE | DF_DIR | DF_0400 | DF_EXISTS    # 0x8427, also the mode of a folder's "." and ".."
 MAX_NAME = 31  # [mymc] create_dir_entry keeps name[:32]; one byte less keeps the 0 that ends a name inside those 32 bytes
@@ -320,26 +292,19 @@ def make_card(when, break_ecc=(), items=(), summary=None):
         for page in range(start // PAGE_SIZE, -(-(start + len(content)) // PAGE_SIZE)):
             used[page] = 1
 
-    # indirect FAT (cluster 8): it lists the FAT clusters 9 to 40, the rest is 0xFFFFFFFF [mymc] format()
     ifc = [lay["first_ifc"] + lay["ifc_clusters"] + i for i in range(lay["fat_clusters"])]
     ifc += [0xFFFFFFFF] * (ENTRIES_PER_CLUSTER - len(ifc))
     put_cluster(lay["first_ifc"], struct.pack("<%dL" % ENTRIES_PER_CLUSTER, *ifc))
 
-    # FAT: cluster 0 is the root directory (in use, end of chain), then whatever the files and folders use; the other clusters up
-    # to alloc_end are free, the ones after that (the two backup blocks and the rounding of the table) are marked in use so
-    # nothing is put there [mymc] format()
     fat = tree.fat + [FAT_CHAIN_END] * (lay["fat_entries"] - lay["alloc_end"])
     for n in range(lay["fat_clusters"]):
         put_cluster(ifc[n], struct.pack("<%dL" % ENTRIES_PER_CLUSTER, *fat[n * ENTRIES_PER_CLUSTER:(n + 1) * ENTRIES_PER_CLUSTER]))
 
-    # root directory: "." and ".." in the first allocatable cluster [mymc] format(), [mcman] McCreateDirentry; then the clusters
-    # of the files and folders
     for cluster, content in tree.clusters():
         put_cluster(lay["alloc_offset"] + cluster, content)
     if summary is not None:
         summary.update(files=tree.files, folders=len(tree.folders) - 1, clusters=sum(1 for e in tree.fat if e & FAT_ALLOCATED_BIT))
 
-    # superblock (page 0) [mymc] pack_superblock/write_superblock
     ifc_list = [lay["first_ifc"] + i for i in range(lay["ifc_clusters"])] + [0] * (MAX_INDIRECT_FAT_CLUSTERS - lay["ifc_clusters"])
     superblock = struct.pack(SUPERBLOCK_FORMAT, MAGIC, VERSION, PAGE_SIZE, PAGES_PER_CLUSTER, PAGES_PER_BLOCK, 0xFF00,
                              CLUSTERS_PER_CARD, lay["alloc_offset"], lay["alloc_end"], 0, lay["backup1"], lay["backup2"],
@@ -347,11 +312,6 @@ def make_card(when, break_ecc=(), items=(), summary=None):
     data[0:PAGE_SIZE] = superblock + bytes(PAGE_SIZE - len(superblock))
     used[0] = 1
 
-    # raw pages: data + ECC for the pages the format wrote; all the others are erased, 0xFF in the data and in the spare bytes,
-    # which is how a card looks after a console formats it: [mcman] mcman_format2 tests every block of the card with
-    # mcman_writecluster, which ends by erasing the block and checking for 0xFF. The second backup block must be erased too
-    # [mymc] write_superblock, [mcman] mcman_checkBackupBlocks reads its first two pages and expects 0xFFFFFFFF there.
-    # (mymc fills the whole card with zero pages that have the ECC of zeros instead; a console accepts both.)
     erased_first = lay["backup2"] * PAGES_PER_BLOCK
     assert not any(used[erased_first:erased_first + PAGES_PER_BLOCK])
     out = bytearray()
@@ -370,24 +330,10 @@ def make_card(when, break_ecc=(), items=(), summary=None):
     return bytes(out)
 
 
-# ---------------------------------------------------------------------------------------------------------------------
-# Checking a card
 def read_u32s(buf):
     return struct.unpack("<%dL" % (len(buf) // 4), buf)
 
 
-# The file system rules below come from [mymc] ps2mc.py (fat_chain, lookup_fat, dir_open, read_allocatable_cluster) and
-# [mcman] main.c (mcman_getFATentry, mcman_readdirentry, mcman_getdirinfo), which agree:
-#  - The allocation table (FAT) has one 32-bit entry per allocatable cluster; entry n belongs to cluster alloc_offset + n.
-#    The superblock lists the "indirect FAT" clusters; they list the clusters of the FAT itself.
-#  - Bit 31 set means "in use", the other 31 bits are the NEXT cluster of the same file or directory; 0xFFFFFFFF is the last
-#    cluster of a chain; 0x7FFFFFFF (bit 31 clear) is a free cluster.
-#  - Every directory, the root directory included, is a chain of clusters of 1024 bytes holding 512-byte entries, two per
-#    cluster. The first entry of a directory ("." ) says how many entries it has. So a root directory with three entries
-#    takes two clusters and its FAT entry 0 is 0x80000001 (in use, next cluster 1). That is valid and what a console writes
-#    once there are two saves; only an empty or one-save root fits in one cluster, with FAT entry 0 = 0xFFFFFFFF.
-#  - A file's data is a chain of ceil(length / 1024) clusters, starting at the entry's cluster field (also relative to
-#    alloc_offset). Entries without the "exists" flag (0x8000) are deleted and own nothing.
 def check_file_system(raw, page_data, alloc_offset, alloc_end, root_cluster, backup2, ifc_raw, ppc, ppb, clusters):
     """Checks the backup block, the FAT and every chain of every directory and file. Returns the number of problems."""
     problems = 0
@@ -399,7 +345,6 @@ def check_file_system(raw, page_data, alloc_offset, alloc_end, root_cluster, bac
         problems += 1
         print("  PROBLEM: " + text)
 
-    # the second backup block must be erased [mcman] mcman_checkBackupBlocks
     if backup2 * ppb + 1 >= len(raw) // RAW_PAGE:
         problem("backup block %d is outside the card" % backup2)
     else:
@@ -408,7 +353,6 @@ def check_file_system(raw, page_data, alloc_offset, alloc_end, root_cluster, bac
         if first != 0xFFFFFFFF or second != 0xFFFFFFFF:
             problem("backup block %d is not erased (a game would treat that as an interrupted write)" % backup2)
 
-    # load the FAT through the indirect FAT [mymc] ps2mc.py __init__ (fat_matrix)
     per = ENTRIES_PER_CLUSTER
     fat_clusters = -(-alloc_end // per)
     ifc_needed = -(-fat_clusters // per)
@@ -471,8 +415,6 @@ def check_file_system(raw, page_data, alloc_offset, alloc_end, root_cluster, bac
         if not chain:
             continue
         data = b"".join(cluster_bytes(alloc_offset + c) for c in chain)
-        # the entry count is in the "." entry of the root directory; in any other directory the "." entry holds 0 and the
-        # count is the length field of the entry that points at the directory, as [mymc] dir_open does (seen on the card Gran Turismo 4 wrote)
         count = struct.unpack("<L", data[4:8])[0] if expected is None else expected
         if not 2 <= count <= len(data) // DIRENT_LENGTH:
             problem("directory %s says it has %d entries, its %d cluster(s) hold at most %d" % (path, count, len(chain), len(data) // DIRENT_LENGTH))
@@ -506,7 +448,6 @@ def check_file_system(raw, page_data, alloc_offset, alloc_end, root_cluster, bac
         print("  top level folders: " + ", ".join("%s (%d files)" % t for t in sorted(top)))
     lost = [c for c in range(alloc_end) if fat[c] & FAT_ALLOCATED_BIT and c not in owner]
     if lost:
-        # a leak, not damage (an interrupted write can leave one): a note, not a problem
         print("  note: %d cluster(s) are marked in use but belong to no file or folder (first: %s)" % (len(lost), ", ".join(map(str, lost[:5]))))
     return problems
 
@@ -554,7 +495,6 @@ def check_card(path):
         print("  ... and %d more" % (len(bad) - 20))
     problems += len(bad)
 
-    # layout check of a formatted card
     def page_data(n):
         return raw[n * RAW_PAGE:n * RAW_PAGE + PAGE_SIZE]
 
@@ -589,11 +529,9 @@ def selftest():
         assert ecc_plain(chunk) == ecc_chunk(chunk), chunk.hex()
     for chunk in (bytes(128), b"\xFF" * 128, bytes(range(128)), bytes([1]) + bytes(127), bytes(127) + b"\x80"):
         assert ecc_plain(chunk) == ecc_chunk(chunk)
-    # [mcman] mcman_xortable[0..7] = 00 87 96 11 A5 22 33 B4: bit 7 is the byte's parity, bits 0 to 6 its column parity mask
     for b, entry in enumerate((0x00, 0x87, 0x96, 0x11, 0xA5, 0x22, 0x33, 0xB4)):
         assert entry == (_PARITY[b] << 7 | _COLUMN[b]), b
     assert ecc_chunk(bytes(128)) == bytes((0x77, 0x7F, 0x7F)) == ecc_chunk(b"\xFF" * 128)  # zeros and 0xFF give the same ECC
-    # one flipped bit in the data is found as 'corrected', two flipped bits as 'bad'
     chunk = bytearray(bytes(rng.randrange(256) for _ in range(128)))
     stored = ecc_chunk(bytes(chunk))
     assert ecc_verdict(bytes(chunk), stored) == "ok"

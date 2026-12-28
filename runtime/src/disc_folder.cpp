@@ -21,10 +21,10 @@ namespace ps2::disc {
 namespace {
 
 struct Span {
-    std::uint64_t disk_offset;  // start byte offset on the virtual ISO (sector * 2048)
-    std::uint64_t length;       // valid byte length of this span
-    std::uint64_t file_offset;  // byte offset inside the target host file
-    std::uint32_t file_id;      // index into VirtualDisc::files
+    std::uint64_t disk_offset;
+    std::uint64_t length;
+    std::uint64_t file_offset;
+    std::uint32_t file_id;
 };
 
 struct VirtualDisc {
@@ -97,7 +97,6 @@ struct VirtualDisc {
         const std::uint64_t req_start = offset;
         const std::uint64_t req_end = offset + clamped;
 
-        // Binary search for the first span whose end (disk_offset + length) > req_start.
         auto it = std::upper_bound(spans.begin(), spans.end(), req_start, [](std::uint64_t pos, const Span &s) {
             return pos < s.disk_offset + s.length;
         });
@@ -150,7 +149,6 @@ bool open_folder(const std::string &path) {
     if (!in) return false;
 
     auto vdisc = std::make_shared<VirtualDisc>();
-    // File ID 0 is always disc_meta.bin (system/PVD/directory metadata sectors).
     vdisc->files.push_back((base_dir / "disc_meta.bin").string());
 
     std::string line;
@@ -206,7 +204,6 @@ bool open_folder(const std::string &path) {
         return a.length > b.length;
     });
 
-    // Deduplicate any aliased ISO file extents that start at the exact same sector.
     std::vector<Span> unique_spans;
     unique_spans.reserve(vdisc->spans.size());
     for (const Span &s : vdisc->spans) {

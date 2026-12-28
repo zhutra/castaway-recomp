@@ -14,7 +14,6 @@
 #include <vector>
 
 #ifdef __EMSCRIPTEN__
-// the browser build builds the lists in place
 #elif defined(__linux__)
 #include <climits>
 #include <linux/futex.h>
@@ -39,10 +38,9 @@ float u2f(std::uint32_t u) {
 }
 
 struct Geometry {
-    int scale = 1, tile = 8, per_row = 128;  // resolution scale, tile size in pixels, tiles along one row of the screen
-    int strips = 0;                           // strips per tile (tile / 2) when the lists are kept per strip, else 0
-    double strip_ratio = 4.0;                 // a batch gets lists per strip when they hold at most this many times the entries of its lists per tile
-    // Precomputed constants derived from scale / tile / per_row so add_spans() and finish() avoid divisions per shape or span.
+    int scale = 1, tile = 8, per_row = 128;
+    int strips = 0;
+    double strip_ratio = 4.0;
     bool tile_pow2 = true;
     int tile_shift = 3;
     bool row_pow2 = true;
@@ -55,18 +53,15 @@ struct Geometry {
 Geometry g_geo;
 bool g_configured = false;
 
-constexpr int kStripSlots = 4;               // counts kept per tile with strips (the most strips a tile has: 8 pixels / 2)
-constexpr std::uint32_t kTileBits = 0x0FFFFFFFu;  // low 28 bits hold tile index (ty * per_row + tx0, at most 2048^2 = 4M < 2^22);
-                                                  // with strips the top 4 bits carry the strips the shape's box reaches in that row; without strips they are 0
+constexpr int kStripSlots = 4;
+constexpr std::uint32_t kTileBits = 0x0FFFFFFFu;
 
 struct Span {
-    std::uint32_t tile;  // ty * per_row + tx0 (plus strip mask in bits 28..31 when strips != 0)
-    std::uint16_t len;   // number of tiles in this row span (tx1 - tx0 + 1)
-    std::uint16_t prim;  // index of the shape in the batch (a batch has at most 65536 shapes)
+    std::uint32_t tile;
+    std::uint16_t len;
+    std::uint16_t prim;
 };
 
-// With strips: which strips of tile row `ty` the box rows [y0, y1] (in pixels, unscaled) reach, shifted into bits 28..31 of `Span::tile`.
-// A strip is two rows of upscaled pixels; the raster program's box test compares the unscaled row of each of them.
 inline std::uint32_t strip_mask_hi(int ty, int y0, int y1, int sc, int tile, int strips) {
     if (!strips) return 0u;
     const int top = ty * tile;
@@ -75,7 +70,6 @@ inline std::uint32_t strip_mask_hi(int ty, int y0, int y1, int sc, int tile, int
     return mask << 28;
 }
 
-// The spans of a batch's shapes, in order (add_spans). Filled by hand: the capacity is made sure of once per shape, not checked at every push.
 struct SpanBuf {
     std::unique_ptr<Span[]> spans;
     std::size_t used = 0, capacity = 0;
@@ -94,21 +88,19 @@ struct SpanBuf {
     void clear() { used = 0; }
 };
 
-// The scratch of one thread that builds lists: a count per tile, the place in the lists per tile, the touched tiles in the order they were first touched
-// and the spans. Every thread that builds has its own.
 struct Builder {
     std::vector<std::uint32_t> count, fill, touched;
-    std::vector<std::uint32_t> strip_count, strip_fill;  // with strips: kStripSlots counts and places per tile
+    std::vector<std::uint32_t> strip_count, strip_fill;
     SpanBuf spans;
-    std::uint32_t touched_n = 0;  // tiles in `touched`
-    std::uint32_t total = 0;      // sum of count[t] across all touched tiles (avoids a recount pass in finish())
-    std::size_t counted = 0;      // spans already counted
+    std::uint32_t touched_n = 0;
+    std::uint32_t total = 0;
+    std::size_t counted = 0;
 
     void prepare() {
         const std::size_t tiles = static_cast<std::size_t>(g_geo.per_row) * static_cast<std::size_t>(g_geo.per_row) + 8;
         const std::size_t slots = g_geo.strips ? tiles * kStripSlots : 0;
         if (count.size() == tiles && strip_count.size() == slots) return;
-        count.assign(tiles, 0);  // 8 words to spare, as when the counting rounds of build were unrolled four wide (they wrote past a span's last tile)
+        count.assign(tiles, 0);
         fill.assign(tiles, 0);
         touched.assign(tiles + 8, 0);
         strip_count.assign(slots, 0);
@@ -116,8 +108,6 @@ struct Builder {
     }
     Lists finish_strips(Room room, void *context);
     void add_slanted_spans(const std::uint32_t *rec, int tx0, int ty0, int tx1, int ty1, int by0, int by1, std::uint16_t prim, const Geometry &geo);
-    // A batch in steps: begin, add its shapes in order (all at once, or a part whenever more are drawn: the spans and counts come out the same,
-    // since they are made shape by shape and span by span in the same order either way), finish for the table and the lists.
     void begin() {
         prepare();
         spans.clear();
@@ -127,7 +117,7 @@ struct Builder {
     }
     void add(const std::uint32_t *prims, std::uint32_t from, std::uint32_t to);
     Lists finish(Room room, void *context);
-    void abandon() {  // a batch given up half way: the counts back to zero for the next one
+    void abandon() {
         for (std::uint32_t n = 0; n < touched_n; ++n) {
             count[touched[n]] = 0;
             if (g_geo.strips) std::memset(&strip_count[static_cast<std::size_t>(touched[n]) * kStripSlots], 0, kStripSlots * 4);
@@ -150,15 +140,13 @@ void Builder::add_slanted_spans(const std::uint32_t *rec, int tx0, int ty0, int 
         for (int ty = ty0; ty <= ty1; ++ty, row_base += per_row)
             spans.push_back({row_base | strip_mask_hi(ty, by0, by1, sc, tile, strips), len, prim});
     };
-    // The three edges of the triangle are the lanes of a vector (lane 3 repeats lane 0 and is not used). Every lane does the same double
-    // operations, in the same order and without fused multiply-add, as the scalar loop of the earlier versions did, so the spans are the same.
     typedef double V4 __attribute__((vector_size(32)));
     typedef long long M4 __attribute__((vector_size(32)));
     const double px0 = u2f(rec[4]), px1 = u2f(rec[6]), px2 = u2f(rec[8]), py0 = u2f(rec[5]), py1 = u2f(rec[7]), py2 = u2f(rec[9]);
     const double inv = u2f(rec[10]);
-    const V4 xa = {px1, px2, px0, px0}, xb = {px2, px0, px1, px0}, ya = {py1, py2, py0, py0}, yb = {py2, py0, py1, py0};  // edge e runs from point a to point b: {1, 2}, {2, 0}, {0, 1}
+    const V4 xa = {px1, px2, px0, px0}, xb = {px2, px0, px1, px0}, ya = {py1, py2, py0, py0}, yb = {py2, py0, py1, py0};
     const V4 ca = (ya - yb) * inv, cb = (xb - xa) * inv, cc = (xa * yb - xb * ya) * inv;
-    const V4 limit = {1.7976931348623157e308, 1.7976931348623157e308, 1.7976931348623157e308, 1.7976931348623157e308};  // DBL_MAX: a value is finite when |v| <= it
+    const V4 limit = {1.7976931348623157e308, 1.7976931348623157e308, 1.7976931348623157e308, 1.7976931348623157e308};
     const M4 finite = (__builtin_elementwise_abs(ca) <= limit) & (__builtin_elementwise_abs(cb) <= limit) & (__builtin_elementwise_abs(cc) <= limit);
     if (!(finite[0] & finite[1] & finite[2])) {
         whole();
@@ -166,9 +154,9 @@ void Builder::add_slanted_spans(const std::uint32_t *rec, int tx0, int ty0, int 
     }
     const V4 zero = {0.0, 0.0, 0.0, 0.0};
     const M4 positive = ca > zero, negative = ca < zero, slanted = positive | negative;
-    const V4 divided_m = (-cb) / ca, divided_q = (-cc) / ca;  // the lanes of a vertical edge (ca == 0) are not used
+    const V4 divided_m = (-cb) / ca, divided_q = (-cc) / ca;
     const V4 vm = (V4)(((M4)divided_m & slanted) | ((M4)cb & ~slanted)), vq = (V4)(((M4)divided_q & slanted) | ((M4)cc & ~slanted));
-    const M4 kind_v = negative - positive;  // +1 for an edge that bounds the triangle on the left, -1 on the right, 0 for a vertical one
+    const M4 kind_v = negative - positive;
     const int kind[3] = {static_cast<int>(kind_v[0]), static_cast<int>(kind_v[1]), static_cast<int>(kind_v[2])};
     const double span = geo.span;
     const bool span_pow2 = geo.span_pow2;
@@ -177,7 +165,6 @@ void Builder::add_slanted_spans(const std::uint32_t *rec, int tx0, int ty0, int 
     for (int ty = ty0; ty <= ty1; ++ty, row_base += per_row) {
         const double y0 = ty * span - 1.0, y1 = (ty + 1) * span + 1.0;
         const V4 a0 = vm * y0, a1 = vm * y1;
-        // std::min(a0, a1) is (a1 < a0 ? a1 : a0), std::max(a0, a1) is (a0 < a1 ? a1 : a0)
         const M4 smaller = a1 < a0, larger = a0 < a1;
         const V4 low = (V4)(((M4)a1 & smaller) | ((M4)a0 & ~smaller)) + vq, high = (V4)(((M4)a1 & larger) | ((M4)a0 & ~larger)) + vq;
         double left = -1e30, right = 1e30;
@@ -201,10 +188,6 @@ void Builder::add_slanted_spans(const std::uint32_t *rec, int tx0, int ty0, int 
 }
 
 void Builder::add(const std::uint32_t *prims, std::uint32_t from, std::uint32_t to) {
-    // Count how many shapes touch each tile. `touched` lists the tiles in the order they are first touched. A plain loop with a branch on the first
-    // touch: on the God of War ship fight (1.6 million shapes, 4.2 million spans, 41 % of them one tile long) it took 13 ms where the form unrolled
-    // four wide with a running touched count (no branch per tile) took 20: that count chained every tile to the one before it. The same for the
-    // lists below (10 ms against 11).
     const Geometry geo = g_geo;
     const int sc = geo.scale, tile = geo.tile, strips = geo.strips;
     const bool tile_pow2 = geo.tile_pow2;
@@ -222,7 +205,7 @@ void Builder::add(const std::uint32_t *prims, std::uint32_t from, std::uint32_t 
         const int ty1 = tile_pow2 ? (sy1 >> tile_shift) : (sy1 / tile);
         const int rows = ty1 - ty0 + 1;
         if (rows <= 0) continue;
-        spans.ensure(static_cast<std::size_t>(rows));  // at most one span per tile row
+        spans.ensure(static_cast<std::size_t>(rows));
         const std::uint16_t prim = static_cast<std::uint16_t>(i);
         if ((rec[1] & kKindMask) != 0 || tx1 - tx0 < 2) {
             const std::uint16_t len = static_cast<std::uint16_t>(tx1 - tx0 + 1);
@@ -237,7 +220,6 @@ void Builder::add(const std::uint32_t *prims, std::uint32_t from, std::uint32_t 
             add_slanted_spans(rec, tx0, ty0, tx1, ty1, by0, by1, prim, geo);
         }
     }
-    // One loop over all the new spans (not one per shape): its exits are easy to predict.
     std::uint32_t *const count = this->count.data();
     std::uint32_t *const touched = this->touched.data();
     std::uint32_t touched_n = this->touched_n;
@@ -245,7 +227,6 @@ void Builder::add(const std::uint32_t *prims, std::uint32_t from, std::uint32_t 
     const Span *const span_list = spans.spans.get();
     const std::size_t span_count = spans.size();
     if (strips) {
-        // The same, and per strip: one count for each strip the span's row reaches (its bits in the top of `tile`), without a branch per strip.
         std::uint32_t *const strip_count = this->strip_count.data();
         for (std::size_t k = counted; k < span_count; ++k) {
             const Span sp = span_list[k];
@@ -290,14 +271,11 @@ Lists Builder::finish(Room room, void *context) {
     const std::uint32_t *const touched = this->touched.data();
     const std::uint32_t total = this->total;
     if (geo.strips) {
-        // Lists per strip only when the shapes are small next to a tile: the strips' entries are then well under `strips` times the tile's. A batch
-        // of big shapes (full-screen passes, a film's pictures) would walk nearly the same lists in `strips` times as many workgroups.
         std::uint64_t strip_total = 0;
         for (std::uint32_t n = 0; n < touched_n; ++n) {
             const std::uint32_t *const s = strip_count.data() + static_cast<std::size_t>(touched[n]) * kStripSlots;
             strip_total += s[0] + s[1] + s[2] + s[3];
         }
-        // (ratio 0 keeps every batch per tile, an empty one too)
         if (geo.strip_ratio > 0.0 && static_cast<double>(strip_total) <= geo.strip_ratio * static_cast<double>(total)) return finish_strips(room, context);
         for (std::uint32_t n = 0; n < touched_n; ++n) std::memset(strip_count.data() + static_cast<std::size_t>(touched[n]) * kStripSlots, 0, kStripSlots * 4);
     }
@@ -310,7 +288,6 @@ Lists Builder::finish(Room room, void *context) {
     if (list_words) grown[words - 1] = 0;
     std::uint32_t cursor = 0;
     std::uint32_t *const fill = this->fill.data();
-    // Zero count[t] in the same pass as prefix-summing it: count[t] is never read again after this loop, saving a full random-access pass over count[].
     if (geo.row_pow2) {
         const std::uint32_t row_mask = geo.row_mask, row_shift = geo.row_shift;
         for (std::uint32_t i = 0; i < tiles; ++i) {
@@ -350,7 +327,7 @@ Lists Builder::finish(Room room, void *context) {
         for (std::size_t k = 0; k < span_count; ++k) {
             const Span sp = span_list[k];
             const std::uint16_t index = sp.prim;
-            std::uint32_t *const fptr = fill + (sp.tile & kTileBits);  // (the strip bits off)
+            std::uint32_t *const fptr = fill + (sp.tile & kTileBits);
             const std::uint32_t len = sp.len;
             for (std::uint32_t j = 0; j < len; ++j) {
                 const std::uint32_t f = fptr[j]++;
@@ -370,8 +347,6 @@ Lists Builder::finish(Room room, void *context) {
     return lists;
 }
 
-// finish with strips: the tiles in the same order, each with one list per strip (configure in tiles.hpp). A strip's list is its tile's list without the
-// shapes whose box misses the strip's rows, in the same order.
 Lists Builder::finish_strips(Room room, void *context) {
     const Geometry geo = g_geo;
     std::uint32_t *const count = this->count.data();
@@ -440,23 +415,20 @@ Lists Builder::finish_strips(Room room, void *context) {
     return lists;
 }
 
-Builder g_own;  // the calling thread's (the window thread's) scratch for build_now
+Builder g_own;
 
-// ---- PS2_TILE_LOG ----------------------------------------------------------------------------------------------------------------------------
-
-// PS2_TILE_LOG, read on first use (not when the program loads), so switches.txt can set it
 bool log_on() { static const bool on = !os::env("PS2_TILE_LOG").empty(); return on; }
-std::uint64_t log_batches() { static const std::uint64_t n = log_on() ? std::strtoull(os::env("PS2_TILE_LOG").c_str(), nullptr, 10) : 0; return n; }  // PS2_TILE_LOG=<n>, n > 1: also print the fingerprint after the first n batches
-std::uint64_t g_hash = 0xCBF29CE484222325ull, g_batches = 0, g_entries = 0, g_words = 0;  // the window thread's (note_lists)
-std::uint64_t g_waits = 0, g_wait_ns = 0;                                                  // finish waits (window thread)
+std::uint64_t log_batches() { static const std::uint64_t n = log_on() ? std::strtoull(os::env("PS2_TILE_LOG").c_str(), nullptr, 10) : 0; return n; }
+std::uint64_t g_hash = 0xCBF29CE484222325ull, g_batches = 0, g_entries = 0, g_words = 0;
+std::uint64_t g_waits = 0, g_wait_ns = 0;
 constexpr std::uint64_t kTaken = ~0ull - 1;
-std::uint64_t g_stolen = 0;                                                                   // jobs the window thread built itself (build_waiting)
-std::atomic<std::uint64_t> g_busy_ns{0}, g_jobs{0};                                         // the helper's
+std::uint64_t g_stolen = 0;
+std::atomic<std::uint64_t> g_busy_ns{0}, g_jobs{0};
 
-std::atomic<std::size_t> g_peak_backlog{0};  // the most jobs started and not yet placed (window thread)
-std::atomic<std::size_t> g_sets{0};           // job buffer sets made (window thread)
-std::atomic<std::uint64_t> g_held{0}, g_peak_held{0};  // words the jobs' buffers held when they were last released, now and at most (window thread)
-void memory_note(const char *when);  // PS2_TILE_LOG: what the helper's buffers and the process hold (defined below)
+std::atomic<std::size_t> g_peak_backlog{0};
+std::atomic<std::size_t> g_sets{0};
+std::atomic<std::uint64_t> g_held{0}, g_peak_held{0};
+void memory_note(const char *when);
 
 [[maybe_unused]] std::uint64_t now_ns() { return static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count()); }
 
@@ -469,8 +441,6 @@ void print_log() {
                      static_cast<double>(g_wait_ns) / 1e6);
     memory_note("at the end");
 }
-
-// ---- the helper thread ----------------------------------------------------------------------------------------------------------------------
 
 #ifndef __EMSCRIPTEN__
 
@@ -485,27 +455,26 @@ void futex_wait(std::atomic<std::uint32_t> &word, std::uint32_t seen) { word.wai
 void futex_wake(std::atomic<std::uint32_t> &word) { word.notify_all(); }
 #endif
 
-constexpr std::size_t kRing = 1024;      // jobs the helper's queue holds (a power of two)
+constexpr std::size_t kRing = 1024;
 
 struct Shared {
-    std::vector<std::unique_ptr<Job>> jobs;  // every job ever made (never freed)
-    std::vector<Job *> idle;                  // jobs free for use, the last one released first (its buffers are the warmest)
-    std::deque<Job *> pending;                // started and not yet released, oldest first (the window thread's)
-    Builder builder;                          // the helper's scratch
+    std::vector<std::unique_ptr<Job>> jobs;
+    std::vector<Job *> idle;
+    std::deque<Job *> pending;
+    Builder builder;
     Job *ring[kRing] = {};
-    alignas(64) std::atomic<std::uint64_t> head{0};  // jobs queued (window thread writes)
-    alignas(64) std::atomic<std::uint64_t> tail{0};  // jobs taken (helper writes)
+    alignas(64) std::atomic<std::uint64_t> head{0};
+    alignas(64) std::atomic<std::uint64_t> tail{0};
     alignas(64) std::atomic<std::uint32_t> sleeping{0}, bell{0};
-    std::thread *thread = nullptr;  // never joined or destroyed: a running thread's destructor at exit would end the program
-    std::thread::id owner;          // the thread that starts and places the jobs (the window thread)
-    int stream_spin_us = 0;  // PS2_TILE_STREAM_SPIN: microseconds the helper looks for an open batch's next shapes before it sleeps (wait_for_shapes). On the God of War ship 0 drew as fast as 50 or 200 (6.05 against 6.0 ms) and spent 2.6 instead of 4.5 ms of the helper's processor a frame
-    int spin_us = 0;  // PS2_TILE_SPIN: microseconds the idle helper spins before it sleeps. 0, 50 and 300 drew at the same speed on the Ryzen PC (2026-11-11); 300 cost 1.3 ms of processor a frame
+    std::thread *thread = nullptr;
+    std::thread::id owner;
+    int stream_spin_us = 0;
+    int spin_us = 0;
     bool cores = false;
 };
-std::atomic<Shared *> g_shared{nullptr};  // made on the first job and never freed: the helper may still be running while the program exits
+std::atomic<Shared *> g_shared{nullptr};
 
 void memory_note(const char *when) {
-    // Counters only: this runs on the emulation thread at the end of a run, while the window thread may still be making jobs.
     const std::size_t sets = g_sets.load();
     const double held_mb = static_cast<double>(g_held.load()) * 4.0 / 1048576.0, peak_held_mb = static_cast<double>(g_peak_held.load()) * 4.0 / 1048576.0;
     double peak = 0, commit = 0, now = 0;
@@ -522,7 +491,7 @@ void memory_note(const char *when) {
             }
         }
 #elif defined(__linux__)
-    if (std::FILE *f = std::fopen("/proc/self/status", "r")) {  // resident now and its peak (VmRSS, VmHWM), the virtual peak (VmPeak) in place of the commit
+    if (std::FILE *f = std::fopen("/proc/self/status", "r")) {
         char line[256];
         while (std::fgets(line, sizeof line, f)) {
             double *to = !std::strncmp(line, "VmRSS:", 6) ? &now : !std::strncmp(line, "VmHWM:", 6) ? &peak : !std::strncmp(line, "VmPeak:", 7) ? &commit : nullptr;
@@ -542,21 +511,19 @@ void name_thread() {
     if (const HMODULE kernel = GetModuleHandleW(L"kernel32.dll"))
         if (const auto set = reinterpret_cast<SetDescription>(reinterpret_cast<void *>(GetProcAddress(kernel, "SetThreadDescription")))) set(GetCurrentThread(), L"ps2 tiles");
 #elif defined(__linux__)
-    pthread_setname_np(pthread_self(), "ps2 tiles");  // shows in /proc/<pid>/task/<tid>/comm
+    pthread_setname_np(pthread_self(), "ps2 tiles");
 #endif
 }
 
-constexpr std::uint32_t kClosed = 0, kOpen = 1, kCancelled = 2;  // Job::state
+constexpr std::uint32_t kClosed = 0, kOpen = 1, kCancelled = 2;
 
 void ring_bell(Shared &s) {
-    if (s.sleeping.load()) {  // sequentially consistent, after the store that announced the work: see helper_main
+    if (s.sleeping.load()) {
         s.bell.fetch_add(1);
         futex_wake(s.bell);
     }
 }
 
-// The helper with an open job and all its shapes so far done: waits until more come or the job is closed or cancelled (the next shapes are usually
-// about 100 microseconds away: 1024 shapes drawn). It sleeps at once unless PS2_TILE_STREAM_SPIN says to look for them a while first.
 void wait_for_shapes(Shared *s, const Job *job, std::uint32_t at) {
     const auto more = [&] { return job->count.load() != at || job->state.load() != kOpen; };
     const auto until = std::chrono::steady_clock::now() + std::chrono::microseconds(s->stream_spin_us);
@@ -569,18 +536,17 @@ void wait_for_shapes(Shared *s, const Job *job, std::uint32_t at) {
         if (more()) return;
     } while (std::chrono::steady_clock::now() < until);
     const std::uint32_t seen = s->bell.load();
-    s->sleeping.store(1);  // sequentially consistent, like the loads in more() and feed's and close's stores and ring_bell's check
+    s->sleeping.store(1);
     if (!more()) futex_wait(s->bell, seen);
     s->sleeping.store(0);
 }
 
-// The helper builds a job it claimed, its shapes as they come (an open job's, see open/feed/close). False when the job was cancelled.
 bool run_job(Shared *s, Job *job) {
     Builder &b = s->builder;
     b.begin();
     std::uint32_t at = 0;
     for (;;) {
-        const std::uint32_t state = job->state.load(std::memory_order_acquire);  // before the count: once closed, the count read after it is the last
+        const std::uint32_t state = job->state.load(std::memory_order_acquire);
         if (state == kCancelled) {
             b.abandon();
             return false;
@@ -588,7 +554,7 @@ bool run_job(Shared *s, Job *job) {
         const std::uint32_t n = job->count.load(std::memory_order_acquire);
         if (n > at) {
             const std::uint64_t t0 = log_on() ? now_ns() : 0;
-            b.add(job->prims.load(std::memory_order_acquire), at, n);  // read after the count: where the records are now, which holds the first n
+            b.add(job->prims.load(std::memory_order_acquire), at, n);
             if (log_on()) g_busy_ns.fetch_add(now_ns() - t0, std::memory_order_relaxed);
             at = n;
             continue;
@@ -607,13 +573,12 @@ bool run_job(Shared *s, Job *job) {
 
 void helper_main(Shared *s) {
     name_thread();
-    ps2::crash::enter_thread(ps2::crash::Thread::Tiles);  // a crash report names this thread
+    ps2::crash::enter_thread(ps2::crash::Thread::Tiles);
     std::uint32_t cpu_seen[64] = {};
     std::uint64_t last_print = 0, rounds = 0;
     for (;;) {
         const std::uint64_t at = s->tail.load(std::memory_order_relaxed);
         if (s->head.load(std::memory_order_acquire) == at) {
-            // Nothing queued: wait a little for the next batch (they come every 50 microseconds or so while the window thread draws), then sleep.
             const auto until = std::chrono::steady_clock::now() + std::chrono::microseconds(s->spin_us);
             bool found = false;
             do {
@@ -629,14 +594,14 @@ void helper_main(Shared *s) {
             } while (std::chrono::steady_clock::now() < until);
             if (!found) {
                 const std::uint32_t seen = s->bell.load();
-                s->sleeping.store(1);  // sequentially consistent, like the head check after it and the window thread's publish and sleeping check: one of the two sees the other
+                s->sleeping.store(1);
                 if (s->head.load() == at) futex_wait(s->bell, seen);
                 s->sleeping.store(0);
             }
             continue;
         }
         Job *job = s->ring[at & (kRing - 1)];
-        std::uint64_t expect = at;  // fails when the window thread took the job (build_waiting); then it may already be in use again with another ticket
+        std::uint64_t expect = at;
         if (job->claim.compare_exchange_strong(expect, kTaken, std::memory_order_acq_rel)) {
             run_job(s, job);
             s->tail.store(at + 1, std::memory_order_release);
@@ -645,7 +610,7 @@ void helper_main(Shared *s) {
             s->tail.store(at + 1, std::memory_order_release);
         }
 #ifdef _WIN32
-        if (s->cores) {  // PS2_CORES=1: where this thread ran, like the three threads of system.cpp
+        if (s->cores) {
             ++cpu_seen[GetCurrentProcessorNumber() & 63u];
             if ((++rounds & 63u) == 0) {
                 const std::uint64_t t = now_ns() / 1000000u;
@@ -679,16 +644,16 @@ Shared &shared() {
         s->cores = !os::env("PS2_CORES").empty();
         if (const std::string spin = os::env("PS2_TILE_STREAM_SPIN"); !spin.empty()) s->stream_spin_us = std::clamp(std::atoi(spin.c_str()), 0, 100000);
         s->thread = new std::thread(helper_main, s);
-        g_shared.store(s, std::memory_order_release);  // owner() reads it from other threads
+        g_shared.store(s, std::memory_order_release);
     }
     return *g_shared.load();
 }
 
 #else
 void memory_note(const char *) {}
-#endif  // !__EMSCRIPTEN__
+#endif
 
-}  // namespace
+}
 
 void configure(int scale, int tile, bool strips, double strip_ratio) {
     g_geo.scale = scale;
@@ -753,8 +718,6 @@ void release(Job *) {}
 #else
 
 bool threaded() {
-    // PS2_TILE_THREAD: 0 off, 1 on (when there is a render ring), 2 on even without a render ring (a single-thread run builds its lists on the helper: how the lists are
-    // compared with the old code's in a run that ends cleanly); not set: on on Linux (measured faster on big batches, no loss elsewhere), off elsewhere.
     static const int mode = [] {
         const std::string text = os::env("PS2_TILE_THREAD");
         if (!text.empty()) return std::atoi(text.c_str());
@@ -762,7 +725,7 @@ bool threaded() {
         std::fprintf(stderr, "[tiles] helper thread on by default on Linux; PS2_TILE_THREAD=0 turns it off\n");
         return 1;
 #else
-        return 0;  // off by default: the helper costs memory (hundreds of MB) and is not measured on this platform
+        return 0;
 #endif
     }();
     return mode != 0 && g_configured && (mode == 2 || queue::active());
@@ -786,15 +749,15 @@ Job *queue_job(const std::uint32_t *prims, std::uint32_t count, std::uint32_t st
     job->done.store(0, std::memory_order_relaxed);
     const std::uint64_t h = s.head.load(std::memory_order_relaxed);
     job->ticket = h;
-    job->claim.store(h, std::memory_order_release);  // after prims, count and done: whoever claims it sees them
+    job->claim.store(h, std::memory_order_release);
     s.pending.push_back(job);
     if (s.pending.size() > g_peak_backlog.load(std::memory_order_relaxed)) g_peak_backlog.store(s.pending.size(), std::memory_order_relaxed);
     s.ring[h & (kRing - 1)] = job;
-    s.head.store(h + 1);  // sequentially consistent, see helper_main
+    s.head.store(h + 1);
     ring_bell(s);
     return job;
 }
-}  // namespace
+}
 
 Job *start(const std::uint32_t *prims, std::uint32_t count) { return queue_job(prims, count, kClosed); }
 
@@ -802,14 +765,14 @@ Job *open(const std::uint32_t *prims, std::uint32_t count) { return queue_job(pr
 
 void feed(Job *job, const std::uint32_t *prims, std::uint32_t count) {
     job->prims.store(prims, std::memory_order_release);
-    job->count.store(count);  // sequentially consistent: the helper's sleep check sees it or ring_bell sees the helper asleep
+    job->count.store(count);
     ring_bell(*g_shared.load());
 }
 
 void close(Job *job, const std::uint32_t *prims, std::uint32_t count) {
     job->prims.store(prims, std::memory_order_release);
     job->count.store(count, std::memory_order_release);
-    job->state.store(kClosed);  // after the count (run_job reads the state first)
+    job->state.store(kClosed);
     ring_bell(*g_shared.load());
 }
 
@@ -818,12 +781,12 @@ void cancel(Job *job) {
     job->state.store(kCancelled);
     std::uint64_t expect = job->ticket;
     if (job->claim.compare_exchange_strong(expect, kTaken, std::memory_order_acq_rel)) {
-        job->done.store(1, std::memory_order_release);  // the helper had not reached it
+        job->done.store(1, std::memory_order_release);
     } else {
         ring_bell(s);
-        while (!job->done.load(std::memory_order_acquire)) std::this_thread::yield();  // the helper gives it up at its next look (at most kStreamStep shapes)
+        while (!job->done.load(std::memory_order_acquire)) std::this_thread::yield();
     }
-    if (s.pending.empty() || s.pending.back() != job) {  // cannot happen: an open job is the newest
+    if (s.pending.empty() || s.pending.back() != job) {
         std::fprintf(stderr, "[tiles] BAD cancel: the job is not the newest\n");
         std::abort();
     }
@@ -841,10 +804,10 @@ void build_waiting() {
     if (!s) return;
     for (auto it = s->pending.rbegin(); it != s->pending.rend(); ++it) {
         Job *job = *it;
-        if (job->done.load(std::memory_order_acquire)) break;  // the helper got this far
+        if (job->done.load(std::memory_order_acquire)) break;
         std::uint64_t expect = job->ticket;
-        if (!job->claim.compare_exchange_strong(expect, kTaken, std::memory_order_acq_rel)) break;  // the helper is on it, and done with or on every older one
-        job->result = g_own.build(job->prims.load(std::memory_order_relaxed), job->count.load(std::memory_order_relaxed), job_room, job);  // closed: this thread wrote them
+        if (!job->claim.compare_exchange_strong(expect, kTaken, std::memory_order_acq_rel)) break;
+        job->result = g_own.build(job->prims.load(std::memory_order_relaxed), job->count.load(std::memory_order_relaxed), job_room, job);
         job->done.store(1, std::memory_order_release);
         ++g_stolen;
     }
@@ -865,7 +828,7 @@ Job *next_finished(bool wait) {
                 __builtin_ia32_pause();
 #endif
             } else {
-                if (s.sleeping.load()) {  // the helper is asleep with this job waiting: a wake-up that was lost would be a hang
+                if (s.sleeping.load()) {
                     s.bell.fetch_add(1);
                     futex_wake(s.bell);
                 }
@@ -883,7 +846,7 @@ Job *next_finished(bool wait) {
 
 void release(Job *job) {
     job->prims.store(nullptr, std::memory_order_relaxed);
-    if (job->lists.capacity > kKeepWords) job->lists.free_memory();  // a rare big batch does not keep its buffer for good
+    if (job->lists.capacity > kKeepWords) job->lists.free_memory();
     const std::uint64_t held = job->lists.capacity;
     const std::uint64_t total = g_held.load(std::memory_order_relaxed) + held - job->held;
     job->held = held;

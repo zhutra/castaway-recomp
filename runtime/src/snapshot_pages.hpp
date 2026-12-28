@@ -7,11 +7,6 @@
 
 namespace ps2::snapshot {
 
-// One process-wide undo checkpoint. Register whole, exclusively owned RW pages
-// before the first begin(). Keep the mappings stable and fence all writers at
-// begin, rollback and discard. Rollback leaves tracking on for the next frame,
-// so discard when finished. Between those calls any thread can fault, e.g. on
-// a generated store or a DMA memcpy. Kernel writes need a staging buffer.
 class Pages {
 public:
     static constexpr std::size_t page_size = 4096;
@@ -25,8 +20,6 @@ public:
     bool begin();
     void rollback();
     void discard();
-    // Number of pages logged, including recent writes saved eagerly. Remains
-    // available after rollback/discard until the next begin.
     std::size_t dirty_pages() const { return recording_ ? writable_.load(std::memory_order_relaxed) : logged_; }
 
 private:
@@ -54,4 +47,4 @@ private:
     std::size_t logged_ = 0;
 };
 
-} // namespace ps2::snapshot
+}

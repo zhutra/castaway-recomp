@@ -17,7 +17,7 @@ namespace {
 
 struct Panel
 {
-	std::vector<std::uint32_t> pixels; // kept, so that a lost graphics device gets the panel back and the same picture is not uploaded twice
+	std::vector<std::uint32_t> pixels;
 	std::uint32_t width = 0, height = 0, x = 0, y = 0;
 	GSTexture* texture = nullptr;
 	bool on = false;
@@ -41,9 +41,8 @@ void upload()
 		drop_texture();
 }
 
-} // namespace
+}
 
-// Between two presents, on the drawing thread. The picture goes to the graphics card only when it is another one.
 void set_panel(const std::uint32_t* rgba, std::uint32_t width, std::uint32_t height, std::uint32_t x, std::uint32_t y)
 {
 	g_panel.on = rgba && width && height && g_gs_device && !dead() && width <= g_gs_device->GetMaxTextureSize() && height <= g_gs_device->GetMaxTextureSize();
@@ -60,18 +59,16 @@ void set_panel(const std::uint32_t* rgba, std::uint32_t width, std::uint32_t hei
 	upload();
 }
 
-} // namespace ps2::gs::pcsx2
+}
 
 using namespace ps2::gs::pcsx2;
 
-// Before the device goes: its textures go with it.
 void ImGuiManager::Shutdown(bool)
 {
 	drop_texture();
 	device_closing();
 }
 
-// In a new device, after the old one was lost while the panel was up.
 bool ImGuiManager::Initialize()
 {
 	if (g_panel.on)

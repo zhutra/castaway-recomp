@@ -29,7 +29,7 @@ namespace {
 struct AssetSlice {
     std::uint64_t bundle_offset = 0;
     std::uint64_t byte_length = 0;
-    bool packed = false;  // bundle_offset is in the packed stream (PS2PACK2)
+    bool packed = false;
 };
 
 struct BundleSpan {
@@ -39,7 +39,6 @@ struct BundleSpan {
     bool packed = false;
 };
 
-// PS2_PACK_STATS=1: what reading a compressed pack cost, printed every 20 blocks loaded.
 bool pack_stats_on() {
     static const bool on = !os::env("PS2_PACK_STATS").empty();
     return on;
@@ -51,17 +50,12 @@ struct LoadedBundle {
     std::vector<std::string> asset_order;
     std::vector<BundleSpan> spans;
     std::uint64_t toc_hash = 0;
-    // 0 when the payload sits in the program file itself. A game too big for one Windows program file keeps its payload in a data
-    // file beside the program (the bundler's split layout): that file holds the bytes from bundle_start on, so every offset of
-    // the TOC (written as if the payload followed the program) is read at offset - base.
     std::uint64_t base = 0;
 
-    // PS2PACK2: the packed stream (the disc's files, in blocks), its index and a small cache of decoded blocks. The disc is read
-    // by one thread at a time (io_mutex), so the cache needs no lock of its own.
     std::uint64_t stream_size = 0;
     std::uint32_t block_size = 0;
     std::vector<Ps2BundleBlock> blocks;
-    static constexpr int kCacheSlots = 16;  // 16 blocks of 128 KiB: 2 MiB
+    static constexpr int kCacheSlots = 16;
     struct Slot {
         std::uint64_t block = ~0ull;
         std::uint64_t used = 0;
@@ -69,8 +63,8 @@ struct LoadedBundle {
     };
     Slot cache[kCacheSlots];
     std::uint64_t tick = 0;
-    std::vector<std::uint8_t> scratch;    // a block's stored bytes before they are inflated
-    std::vector<std::uint64_t> reported;  // damaged blocks already said in the log
+    std::vector<std::uint8_t> scratch;
+    std::vector<std::uint64_t> reported;
     struct Stats {
         std::uint64_t hits = 0, stored = 0, inflated = 0, read_ns = 0, inflate_ns = 0, in_bytes = 0;
     } stats;
@@ -85,7 +79,6 @@ struct LoadedBundle {
         }
     }
 
-    // A read at a byte offset of the file (in the TOC's offsets); io_mutex is held.
     bool file_read_locked(std::uint64_t offset, void *out, std::size_t bytes) {
         if (bytes == 0) return true;
         if (!fp) {
@@ -108,8 +101,6 @@ struct LoadedBundle {
         return file_read_locked(offset, out, bytes);
     }
 
-    // Block i of the packed stream, decoded: from the cache, or read and inflated into the least recently used slot. nullptr for a
-    // block that cannot be read or is damaged (said once in the log; the caller reads zeros there). io_mutex is held.
     const std::uint8_t *block_locked(std::uint64_t i) {
         Slot *victim = &cache[0];
         for (Slot &s : cache) {
@@ -173,7 +164,6 @@ struct LoadedBundle {
         return victim->data.data();
     }
 
-    // A read in the packed stream: the blocks the range touches, each from the cache or decoded. Bytes of a damaged block stay zero.
     bool stream_read(std::uint64_t pos, void *out, std::size_t bytes) {
         if (bytes == 0) return true;
         if (pos > stream_size || bytes > stream_size - pos) return false;
@@ -231,7 +221,7 @@ struct LoadedBundle {
 
 std::mutex g_bundle_mutex;
 std::shared_ptr<LoadedBundle> g_active_bundle;
-std::string g_bundle_problem;  // why a split pack could not be opened, in plain words (bundle_problem())
+std::string g_bundle_problem;
 bool g_probed_self = false;
 
 std::uint64_t fnv1a_bytes(const void *data, std::size_t len, std::uint64_t h = 0xCBF29CE484222325ull) {
@@ -288,14 +278,12 @@ std::shared_ptr<LoadedBundle> parse_bundle_file(const std::string &exe_path) {
         std::fclose(fp);
         return nullptr;
     }
-    // The bundler writes the TOC right before the footer, so the end of the TOC tells where this file starts in the bundle's
-    // offsets: 0 for a program with the payload appended, bundle_start for a split pack's data file (it holds only the payload).
     std::uint64_t base = 0;
     if (footer.toc_offset >= footer.bundle_start && footer.bundle_start > 0 &&
         footer.toc_offset - footer.bundle_start + footer.toc_size + sizeof(Ps2BundleFooter) == real_size) {
         base = footer.bundle_start;
     }
-    const std::uint64_t file_size = real_size + base;  // the file's end in the bundle's offsets
+    const std::uint64_t file_size = real_size + base;
     if (footer.toc_offset >= file_size || footer.toc_offset < base ||
         footer.toc_size > file_size - sizeof(Ps2BundleFooter) - footer.toc_offset ||
         footer.toc_size > (64u << 20)) {
@@ -346,12 +334,10 @@ std::shared_ptr<LoadedBundle> parse_bundle_file(const std::string &exe_path) {
         pos += hdr.path_len;
     }
 
-    // PS2PACK2: the block index first, since the packed entries are checked against the stream's length. Anything that does not
-    // add up refuses the pack (a damaged file), before a single block is read.
     if (version == 2) {
         const auto damaged = [&](const char *why) -> std::shared_ptr<LoadedBundle> {
             std::fprintf(stderr, "[disc-bundle] damaged PS2PACK2 block index in %s (%s)\n", exe_path.c_str(), why);
-            return nullptr;  // the bundle (and with it fp) is released by the caller's shared_ptr going away
+            return nullptr;
         };
         const Ps2BundleTocEntryHeader *index = nullptr;
         for (const auto &e : entries) {
@@ -414,7 +400,6 @@ std::shared_ptr<LoadedBundle> parse_bundle_file(const std::string &exe_path) {
     }
     bundle->spans = std::move(unique_spans);
 
-    // Read boot_name.txt if present
     auto it_boot = bundle->assets.find("boot_name.txt");
     if (it_boot != bundle->assets.end() && it_boot->second.byte_length > 0 && it_boot->second.byte_length < 256) {
         std::string boot_name(static_cast<std::size_t>(it_boot->second.byte_length), '\0');
@@ -436,9 +421,6 @@ std::shared_ptr<LoadedBundle> parse_bundle_file(const std::string &exe_path) {
     return bundle;
 }
 
-// A program whose game was too big for one Windows program file (4 GiB and more are refused by Windows) ends with
-// <data file name, UTF-8> <u32 name length> "PS2PACKS" instead of the payload; the data file lies in the same folder.
-// Returns the data file's path, or "" when the program has no such tail.
 std::string split_data_path(const std::string &program) {
     std::FILE *fp = os::open(program, "rb");
     if (!fp) return {};
@@ -465,7 +447,6 @@ std::string split_data_path(const std::string &program) {
     return result;
 }
 
-// The bundle of a program: appended to the program itself, or in the data file a split pack names.
 std::shared_ptr<LoadedBundle> load_program_bundle(const std::string &program) {
     if (program.empty()) return nullptr;
     if (auto self = parse_bundle_file(program)) return self;
@@ -484,7 +465,7 @@ std::shared_ptr<LoadedBundle> load_program_bundle(const std::string &program) {
     return bundle;
 }
 
-}  // namespace
+}
 
 std::string bundle_problem() {
     std::lock_guard<std::mutex> lock(g_bundle_mutex);
@@ -598,7 +579,6 @@ std::string bundle_writable_data_dir() {
         }
     }
 
-    // Fallback to OS user data directory if executable directory is read-only
     std::filesystem::path fallback;
 #ifdef _WIN32
     const std::string appdata = os::env("APPDATA");
@@ -676,4 +656,4 @@ std::string ensure_bundle_live_cache(const std::string &subdir) {
     return {};
 }
 
-}  // namespace ps2::disc
+}

@@ -26,7 +26,6 @@
 #include <vector>
 
 namespace ps2::iop {
-// libs.cpp: a guest size that reaches past the end of memory is said there (rate-limited).
 void bad_span(const char *what, std::uint32_t address, std::uint64_t size, const char *outcome);
 }
 
@@ -34,8 +33,6 @@ namespace ps2::sif {
 
 namespace {
 
-// A copy between the two memories with a size the game chose, cut so it neither reads nor writes past either one (EE 32 MiB at
-// `ee`, IOP 2 MiB at `iop_address`). Real games never reach the end, so for them the size comes back unchanged.
 std::uint32_t fit_copy(const char *what, std::uint32_t ee, std::uint32_t iop_address, std::uint64_t size) {
     const std::uint64_t room = std::min<std::uint64_t>(kRamSize - (ee & (kRamSize - 1)),
                                                        iop::kRamSize - (iop::phys(iop_address) & (iop::kRamSize - 1)));
@@ -44,7 +41,6 @@ std::uint32_t fit_copy(const char *what, std::uint32_t ee, std::uint32_t iop_add
     return static_cast<std::uint32_t>(room);
 }
 
-// The same for a copy into EE memory only (a file read the EE asked for): cut at the end of the 32 MiB.
 std::uint32_t fit_ee(const char *what, std::uint32_t ee, std::uint32_t size) {
     const std::uint32_t room = kRamSize - (ee & (kRamSize - 1));
     if (size <= room) return size;
@@ -52,8 +48,6 @@ std::uint32_t fit_ee(const char *what, std::uint32_t ee, std::uint32_t size) {
     return room;
 }
 
-// Text and bytes the EE hands over in its memory, read round the 32 MiB: a name without its 0 at the end of memory (or a size
-// past it) cannot read past g_ram. `limit` is far above any real name, so real games read exactly what they did before.
 std::string ee_text(std::uint32_t a, std::size_t limit = 4096) {
     std::string s;
     for (std::size_t i = 0; i < limit; ++i) {
@@ -77,9 +71,6 @@ constexpr std::uint32_t kCmdRend = 0x80000008u;
 constexpr std::uint32_t kCmdSetSreg = 0x80000001u;
 constexpr std::uint32_t kIopRpcPacketSize = 64u;
 constexpr std::uint32_t kIopRpcPacketCount = 32u;
-// An HLE server answers after about the time a call takes on a real IOP. Games
-// depend on it: the calling thread blocks meanwhile and lower priority threads
-// run, as Downhill Domination's loader needs its worker to reach SleepThread.
 constexpr std::uint64_t kHleReplyUsec = 50;
 
 struct Header {
@@ -100,8 +91,6 @@ struct Rend {
 struct Server {
     bool hle = false;
     HleServer invoke;
-    // An HLE server's RPC thread (register_hle_server): servers with the same value are served by one thread, one call after the other;
-    // kHleNoQueue: its held calls never keep another call waiting. Not in save states: set again from the registration when one loads.
     std::uint32_t thread = 0;
     std::uint32_t sd = 0, sid = 0, func = 0, buf = 0, cfunc = 0, cbuf = 0, queue = 0;
 };
@@ -117,30 +106,20 @@ struct PendingBind {
     std::uint64_t deadline;
 };
 
-// An IOP module's bind to an EE server the EE has not registered yet. The EE's libsifrpc answers such a bind with server 0 at
-// once, and the usual IOP client loops until it gets a server; a client that binds once would keep server 0 for good. Atlus's
-// SDFSDMAN (Digital Devil Saga) sends the EE its ready flag (sreg 31) and binds to the EE's sound RPC server in the next
-// instruction, and the EE registers that server only after it has seen the flag: on the hardware the EE wins that race, here the
-// bind reached the EE first and every later call (voices, movie audio) went to server 0. So a bind the EE answers with server
-// 0 is sent again a little later, until the EE answers with a server or the deadline passes, as an EE bind to an IOP server
-// that is not registered yet (g_binds) is held until the server appears. Not part of the save state: a bind is microseconds long.
 struct IopBind {
-    std::uint32_t server;  // the SID bound to
+    std::uint32_t server;
     std::uint64_t deadline;
     bool reported;
 };
-std::map<std::uint32_t, IopBind> g_iop_binds;  // by client
+std::map<std::uint32_t, IopBind> g_iop_binds;
 constexpr std::uint64_t kIopBindRetryUsec = 1000;
 constexpr std::uint64_t kIopBindTimeoutUsec = 4000000;
-constexpr std::uint32_t kIopBindRetryJob = 1;  // Job::a of a kJobSifReply job that sends an IOP bind again (b client, c server)
+constexpr std::uint32_t kIopBindRetryJob = 1;
 
 struct CmdHandler {
     std::uint32_t handler, data;
 };
 
-// SMFLAG bits the IOP raises when it is up: SIFINIT (sifman), CMDINIT (sifcmd) and BOOTEND (the end of the boot, what SifIopSync
-// looks at); a booted console has all three. A reset takes them down for the time the IOP needs to boot (kIopBootUsec, IOP clock),
-// then they come back. g_boot_end is the IOP clock when that is over, 0 when no boot is running.
 constexpr std::uint32_t kSmflagUp = 0x70000u;
 constexpr std::uint64_t kIopBootUsec = 2000;
 std::uint32_t g_mainaddr = 0, g_msflag = 0, g_smflag = kSmflagUp;
@@ -148,62 +127,31 @@ std::uint64_t g_boot_end = 0;
 std::uint32_t g_ee_recv = 0;
 std::uint32_t g_data_addr = 0;
 bool g_processed = true;
-// What the IOP sends the EE over SIF0, in order: command packets, and empty entries for an IOP sceSifSetDma with SIF_DMA_INT_O (see
-// pump). g_processed is false while the EE's SIF0 channel is stopped after an interrupt, until its handler calls isceSifSetDChain.
 std::deque<std::vector<std::uint8_t>> g_outgoing;
-// SifDmaTransfer_t.attr (ps2sdk sifman.h, AFL-2.0). INT_I (0x2) sets the IRQ bit of the IOP's own DMA tag (the IOP's SIF0 interrupt,
-// which here runs the sceSifSetDmaIntr callbacks anyway); INT_O sets the IRQ bit of the EE's tag (ps2sdk sifman.c sif_dma_setup_tag:
-// 0x80000000 in the tag's count word): the EE's channel 5 stops after that transfer and raises its interrupt (CIS5), the same as for
-// every command packet, which sceSifSendCmd sends with INT_O. ERT, SPR, BSN and TAG only mean something on the EE side.
 constexpr std::uint32_t kSifDmaIntO = 0x4u;
-// g_servers is the endpoint selected by SID for binding. Guest RPC calls carry
-// the server-data pointer returned by that bind, so retain every registered
-// guest endpoint independently instead of redirecting calls by SID.
 std::map<std::uint32_t, Server> g_servers;
 std::map<std::uint32_t, Server> g_guest_servers;
 std::map<std::uint32_t, std::vector<std::uint32_t>> g_server_order;
 std::map<std::uint32_t, PendingBind> g_binds;
-// Server ids an EE bind already waited the full kBindWait for in vain, with the number of later binds answered after kBindRetryWait.
-// A retail IOP answers a bind to a server that is not registered at once with a null server (ps2sdk iop/system/sifcmd sifrpc.c,
-// _request_bind, AFL-2.0), and the EE library's caller loops. The first wait (bind()) only helps a server that registers a moment
-// later (TSNDDRV's in Gundam: Federation vs. Zeon); but a game that asks for a server that never comes paid it on every try:
-// Mercenaries (PAL) binds 0x00534E03 about 150 times, 4 s each, so it sat 10 minutes on its rating screen. So once an id timed out,
-// later binds to it are answered "no server" after one frame, until a server with that id registers (bind() then answers as before
-// and forgets the id). Not in save states (the layout stays as it is): after a load the first bind waits the full time again.
 std::map<std::uint32_t, std::uint64_t> g_absent_servers;
 constexpr std::uint64_t kBindWait = kEeClock * 4;
 constexpr std::uint64_t kBindRetryWait = kEeClock / 60;
-// The call an HLE or guest server is working on and has not answered yet (by HLE server id, or a guest server's endpoint): at most one
-// per server, as a server's thread runs one call at a time.
 std::map<std::uint32_t, Call> g_held_calls;
-// HLE calls that came while their server's thread was still working on a held call, by thread (Server::thread), in the order they came,
-// with the EE address of their data. On the console the IOP's sifcmd puts a call that comes while the server's thread is busy on the
-// thread's queue, and sceSifRpcLoop takes the next one only when the function before has returned and its answer has gone out (ps2sdk
-// iop/system/sifcmd sifrpc.c, AFL-2.0). cdvdfsv's N-command server is such a thread: a read (N 1) returns only once the sectors are in
-// EE memory (ps2sdk iop/cdvd/cdvdfsv cdvdfsv.c, cbrpc_rpc5_cdvdncmds), so a poll (N 0xE, sceCdNCmdDiskReady) that comes meanwhile is
-// answered after the read. Until this list existed the second call took the first one's place in g_held_calls and the first answer was
-// never sent (issue #283, NHL Hitz 20-03). In save states since version 13.
 struct WaitingCall {
     Call call;
-    std::uint32_t data;  // where the EE's data for the call lies (g_data_addr when it came)
+    std::uint32_t data;
 };
 std::map<std::uint32_t, std::deque<WaitingCall>> g_hle_waiting;
-// How many HLE calls had to wait this run, for the summary in dump() (only for the log: not in save states, not cleared by an IOP reset).
 std::uint64_t g_hle_waited = 0;
-bool g_in_hle_call = false;  // an HLE server's function runs: a call it ends at once (complete_call) does not start the next one itself
+bool g_in_hle_call = false;
 std::deque<Call> g_hle_replies;
 std::map<std::uint32_t, std::deque<Request>> g_requests;
 std::map<std::uint32_t, int> g_queue_threads;
 std::map<std::uint32_t, CmdHandler> g_cmd_handlers;
-// What the EE sent the IOP during the run, for the summary in dump(): SIF commands by id, those no IOP handler took, and binds by
-// server id. Only for the log: not in save states, and an IOP reset does not clear them (the summary covers the whole run).
 std::map<std::uint32_t, std::uint64_t> g_ee_commands;
 std::map<std::uint32_t, std::uint64_t> g_unhandled_commands;
 std::map<std::uint32_t, std::uint64_t> g_ee_binds;
-std::map<std::uint32_t, std::uint64_t> g_ee_calls;  // RPC calls by server id (the server of an endpoint the EE called)
-// The calls the EE has sent and the IOP has not answered yet, by call packet address, for the F9 report's thread list:
-// which server, which function, which EE semaphore the caller waits on (-1: none), and when it was sent. Only read for the report; not in
-// save states (a state loaded in the middle of a call starts with none), cleared with the rest of the SIF state.
+std::map<std::uint32_t, std::uint64_t> g_ee_calls;
 struct OpenCall {
     std::uint32_t server, function;
     std::int32_t sema;
@@ -248,19 +196,12 @@ void release_iop_rpc_packet(std::uint32_t destination) {
             g_iop_rpc_packet_reply[slot] != destination) continue;
         g_iop_rpc_packet_busy[slot] = 0;
         g_iop_rpc_packet_reply[slot] = 0;
-        // An rmode=0 call with a result writes only to recvbuf; its packet
-        // header must report completion to sceSifCheckStatRpc as well.
         iop::write32(g_iop_rpc_packets + slot * kIopRpcPacketSize + 16u, 0);
         iop::write32(g_iop_rpc_packets + slot * kIopRpcPacketSize + 24u, 0);
         return;
     }
 }
 
-// The RPC end command (cid 0x80000008) frees the call's packet through the client's own packet pointer (hdr.pkt_addr, client + 0), not through
-// the end packet's pkt_addr. This is the rule of PS2SDK's IOP sifcmd library (AFL-2.0, iop/system/sifcmd/src/sifrpc.c: its end handler
-// frees rpkt->cd->hdr.pkt_addr and clears it). The EE's sceSifExecRequest never fills the end packet's pkt_addr for a call (it only sets
-// client and cid, clears rpc_id and rec_id), and Silent Hill 2's EE sends exactly that: pkt_addr 0. Only a bind reply carries the packet
-// address. A pointer that is not a busy ring packet of this very call (the same rpc_id) is left alone.
 void release_client_iop_rpc_packet(std::uint32_t client) {
     if (!g_iop_rpc_packets) return;
     const std::uint32_t packet = iop::phys(iop::read32(client));
@@ -276,7 +217,7 @@ std::uint32_t begin_iop_rpc_packet(std::uint32_t client, std::uint32_t reply, st
     const std::uint32_t address = acquire_iop_rpc_packet(reply);
     if (!address) return 0;
     const std::uint32_t slot = (address - g_iop_rpc_packets) / kIopRpcPacketSize;
-    record_id = (slot << 16u) | 5u; // allocated packet with a ring index
+    record_id = (slot << 16u) | 5u;
     const std::uint32_t rpc_id = g_iop_rpc_id++;
     iop::write32(address + 16u, record_id);
     iop::write32(address + 24u, rpc_id);
@@ -286,8 +227,6 @@ std::uint32_t begin_iop_rpc_packet(std::uint32_t client, std::uint32_t reply, st
 }
 void send(const void *packet, std::uint32_t size);
 
-// The end of an IOP client's bind without a reply from the EE (a bind sent again found no request packet): the client's fields
-// as an EE reply would set them, and its thread woken, as the RPC end command does.
 void finish_iop_bind(std::uint32_t client, std::uint32_t server_data, std::uint32_t buff, std::uint32_t cbuff) {
     iop::write32(client + 36, server_data);
     iop::write32(client + 20, buff);
@@ -301,7 +240,6 @@ void finish_iop_bind(std::uint32_t client, std::uint32_t server_data, std::uint3
     }
 }
 
-// The bind request of an IOP client, as sceSifBindRpc sends it (and sends again, see IopBind).
 bool send_iop_bind(std::uint32_t client, std::uint32_t server) {
     std::uint32_t record_id = 0;
     const std::uint32_t packet_addr = begin_iop_rpc_packet(client, 0, record_id);
@@ -314,22 +252,14 @@ bool send_iop_bind(std::uint32_t client, std::uint32_t server) {
 }
 
 std::uint32_t g_loop_stub = 0, g_finish_stub = 0, g_exec_stub = 0;
-// Where this boot made the loop stub, and whether the three stubs (and the two ioman stubs) sit in the other arrangement now. A loaded
-// state does not boot again, so the stubs stay where the last state put them until the next load moves them.
 std::uint32_t g_boot_loop_stub = 0;
 bool g_stubs_shifted = false;
-// A server thread that runs its own loop (sceSifGetNextRequest, then sceSifExecRequest, then SleepThread) instead of sceSifRpcLoop: the
-// requests it has taken but not run yet (by handle), and where each thread goes on after the request it runs.
 std::map<std::uint32_t, Request> g_taken;
 std::map<int, std::uint32_t> g_exec_return;
 std::uint32_t g_next_handle = 0;
 std::uint32_t g_iop_dma_id = 1, g_ee_dma_id = 1;
 std::uint64_t g_ee_dma_done = 0;
 
-// Where the EE address `a` lives on the host: the scratchpad (0x70000000..0x70003FFF) or main RAM, whatever segment the address
-// names. A game may keep the transfer list of a sceSifSetDma, or the packet it sends, in the scratchpad (NASCAR 06, Need for Speed:
-// Most Wanted, issues 96 and 101); masking such an address into main RAM read zeros, took the call for the IOP reset transfer
-// (destination 0) and dropped the command.
 std::uint8_t *ee_ptr(std::uint32_t a) {
     if ((a >> 14) == (kScratchpadBase >> 14)) return g_spr + (a & (kScratchpadSize - 1));
     return g_ram + (a & (kRamSize - 1));
@@ -342,37 +272,20 @@ T ee_read(std::uint32_t a) {
     return v;
 }
 
-// Two calls on one EE client before the first one ended (issue 106, Seek and Destroy). The EE library keeps the state of a
-// call in the client struct, not in the packet: sceSifCallRpc writes the packet address (+0), the packet id (+4), the semaphore it
-// waits on (+8, -1 for a call that does not wait), the end function (+28) and its argument (+32) into the client, and the end
-// command's handler reads them back from the client (ps2sdk ee/kernel/src/sifrpc.c, AFL-2.0: sceSifCallRpc and _request_end; Sony's
-// sceSifClientData has the same layout). Nothing stops a second thread from calling on a client that is still busy. If it does so
-// before the first call's end command arrives, that end runs the second call's end function and signals the second call's
-// semaphore, and the first caller waits forever. On a console the IOP's answer comes back first in the cases games rely on; here
-// the IOP runs in slices behind the EE and its answers reach the EE only at the end of an EE slice, so a second caller can get in
-// between. The guard: what a waiting call wrote into its client is kept by packet address when the call goes out, and when the EE's
-// end handler takes the end command of that call (its isceSifSetDChain, which comes after it copied the packet and before it runs the
-// command: ps2sdk sifcmd.c _SifCmdIntHandler) while the client names another packet, the call's own fields are written back first.
-// A call whose end finds its own packet in the client is left alone, so a game that never overlaps calls on a client sees no change.
-// The fields of the later call need no restoring: its own end command finds the client changed too (the earlier end cleared +0) and
-// gets its fields back the same way. Not in the save state: after a load the calls in flight have no guard, as before this.
 struct CallFields {
     std::uint32_t client, packet_id, sema, end_function, end_param;
 };
-std::map<std::uint32_t, CallFields> g_call_fields;  // by the call packet's address as the EE sent it
-std::uint32_t g_end_packet = 0, g_end_client = 0;   // the call end command the EE received last (0: none, or another command)
+std::map<std::uint32_t, CallFields> g_call_fields;
+std::uint32_t g_end_packet = 0, g_end_client = 0;
 std::uint32_t g_overlap_count = 0;
 
 void ee_write32(std::uint32_t a, std::uint32_t v) { std::memcpy(ee_ptr(a), &v, sizeof v); }
 
-// The EE sends a call (command 0x8000000A): `packet` is the call packet as it arrived.
 void keep_call_fields(const std::uint8_t *packet) {
     std::uint32_t packet_address, client;
     std::memcpy(&packet_address, packet + 20, 4);
     std::memcpy(&client, packet + 28, 4);
     if (!packet_address || !client) return;
-    // Only a client that names this very packet (the library's own client struct) and a call that waits on a semaphore: a call
-    // without one (NOWAIT, -1) loses no wake-up when it overlaps.
     if (ee_read<std::uint32_t>(client) != packet_address || ee_read<std::int32_t>(client + 8) < 0) {
         g_call_fields.erase(packet_address);
         return;
@@ -381,7 +294,6 @@ void keep_call_fields(const std::uint8_t *packet) {
                                                ee_read<std::uint32_t>(client + 28), ee_read<std::uint32_t>(client + 32)};
 }
 
-// The EE's end handler has taken the end command of a call and is about to run it.
 void restore_call_fields() {
     const std::uint32_t packet_address = g_end_packet, client = g_end_client;
     g_end_packet = g_end_client = 0;
@@ -439,8 +351,6 @@ void deliver_request(std::uint32_t queue) {
         iop::kernel::wake(*th, 0);
         iop::kernel::reschedule();
     } else if (th->rpc_queue != queue) {
-        // The thread does not run sceSifRpcLoop: the library wakes it the way WakeupThread would (a thread that is not asleep yet
-        // finds the wake-up when it goes to sleep), and it fetches the request with sceSifGetNextRequest.
         if (th->status == iop::kernel::kWait && th->wait == iop::kernel::kWaitSleep) {
             iop::kernel::wake(*th, 0);
             iop::kernel::reschedule();
@@ -462,8 +372,6 @@ const Server *first_guest_server(std::uint32_t sid) {
     return server != g_servers.end() && !server->second.hle ? &server->second : nullptr;
 }
 
-// The server id behind a call's endpoint: a module's own server has the address of its struct as endpoint, a built-in one sid ^ kServerXor
-// (0x2CACACAF is 0x80000003, the IOP heap). 0 when no server of ours has it. A log that shows the endpoint only has to be decoded by hand.
 std::uint32_t server_id_of_endpoint(std::uint32_t endpoint) {
     if (const auto guest = g_guest_servers.find(endpoint); guest != g_guest_servers.end()) return guest->second.sid;
     if (const auto hle = g_servers.find(endpoint ^ kServerXor); hle != g_servers.end()) return hle->second.sid;
@@ -519,7 +427,6 @@ void bind(const std::uint8_t *packet) {
     g_binds[server] = PendingBind{r, now() + kBindWait};
 }
 
-// Whether an HLE server thread is working on a held call (a call to one of its servers is in g_held_calls).
 bool hle_thread_busy(std::uint32_t thread) {
     for (const auto &[id, held] : g_held_calls) {
         const auto server = g_servers.find(id);
@@ -528,8 +435,6 @@ bool hle_thread_busy(std::uint32_t thread) {
     return false;
 }
 
-// An HLE server's function takes the call: answered at once (the answer goes out after kHleReplyUsec), or held in g_held_calls until
-// the job it started ends (complete_call).
 void run_hle_call(const Server &server, const Call &c, std::uint32_t data) {
     g_held_calls[server.sid] = c;
     g_in_hle_call = true;
@@ -542,7 +447,6 @@ void run_hle_call(const Server &server, const Call &c, std::uint32_t data) {
     }
 }
 
-// The thread is free again: it takes the calls that waited for it, in order, until one is held.
 void run_waiting_calls(std::uint32_t thread) {
     const auto list = g_hle_waiting.find(thread);
     if (list == g_hle_waiting.end()) return;
@@ -560,7 +464,6 @@ void run_waiting_calls(std::uint32_t thread) {
     if (list->second.empty()) g_hle_waiting.erase(list);
 }
 
-// Remember a call for the report's list; reply_call forgets it.
 void note_open_call(const std::uint8_t *packet) {
     Call c;
     std::memcpy(&c, packet, sizeof c);
@@ -573,8 +476,6 @@ void call(const std::uint8_t *packet) {
     Call c;
     std::memcpy(&c, packet, sizeof c);
     const auto guest = g_guest_servers.find(c.server_data);
-    // A client that bound before this build (a state of version 4 to 6) holds sid ^ kServerXor as its endpoint, also for a server of an
-    // IOP module, and its data went to kRpcRecvAddr (g_data_addr). Such a call is still answered the old way instead of being dropped.
     const Server *legacy = nullptr;
     if (guest == g_guest_servers.end()) {
         const auto old = g_servers.find(c.server_data ^ kServerXor);
@@ -589,8 +490,6 @@ void call(const std::uint8_t *packet) {
             return;
         }
         ++g_ee_calls[sid];
-        // The IOP runs behind the EE by up to a slice; catch it up so the reply
-        // latency counts from the moment of the call.
         sync_iop();
         const std::uint32_t thread = it->second.thread;
         if (thread != kHleNoQueue && (hle_thread_busy(thread) || g_hle_waiting.count(thread))) {
@@ -711,10 +610,6 @@ void command(std::uint32_t src, std::uint32_t size) {
                         pending->second.reported = true;
                         std::fprintf(stderr, "[sif] IOP bind to EE server 0x%08X (client 0x%08X) waits for the server\n", server, client);
                     }
-                    // The client keeps its packet pointer (the released packet still reports the call as running to
-                    // sceSifCheckStatRpc) and its thread stays blocked; the next request takes a packet again.
-                    // A job, not a lambda: an IOP event that is a lambda cannot be saved, so a save state taken while the bind
-                    // waits would fail (kernel.cpp).
                     iop::kernel::schedule(iop::kernel::now() + iop::kernel::usec_to_cycles(kIopBindRetryUsec),
                                           iop::kernel::Job{iop::kernel::kJobSifReply, kIopBindRetryJob, client, server});
                     break;
@@ -750,11 +645,6 @@ void command(std::uint32_t src, std::uint32_t size) {
     default: {
         auto it = g_cmd_handlers.find(h->cid);
         if (it == g_cmd_handlers.end()) {
-            // The console's IOP drops a packet whose slot holds no handler (ps2sdk iop/system/sifcmd, _sceSifCmdIntrHdlr; the only
-            // system slots Sony's SIFCMD and SIFRPC fill are 0, 1, 2, 8, 9, 10 and 12). Data sent with it (sceSifSendCmd's extra
-            // transfer, size and IOP address in the header) came in the same DMA list before the packet and is already in IOP memory,
-            // so a command that only carries data needs nothing more. DreamWorks Madagascar: Escape 2 Africa (public issue 70) sends
-            // 0x80000004 before every module it loads and then 30 times a second: said once per command id here, counted in dump().
             if (g_unhandled_commands[h->cid]++ == 0) {
                 std::uint32_t words[8] = {};
                 std::memcpy(words, packet, sizeof words);
@@ -788,11 +678,9 @@ void read_reboot_image(const std::string &image_path) {
         std::fprintf(stderr, "[sif] the IOP image %s could not be read (%u bytes)\n", image_path.c_str(), entry->size);
         return;
     }
-    // What the image holds and which modules its boot list starts, for the log only: none of its modules runs here.
     std::fputs(iop::romdir::describe(iop::romdir::parse(image.data(), entry->size), image_path).c_str(), stderr);
     for (std::size_t at = 0; at + 16 <= image.size() && image[at]; at += 16)
         if (std::memcmp(&image[at], "FILEIO\0", 7) == 0) g_fileio_async = true;
-    // A FILEIO module older than 2.0 speaks the synchronous protocol, whatever else was found above (follows upstream 8ebb09b)
     static const char kFileio[] = "PsIIfileio  ";
     const auto fileio = std::search(image.begin(), image.end(), kFileio, kFileio + sizeof kFileio - 1);
     if (image.end() - fileio >= static_cast<std::ptrdiff_t>(sizeof kFileio + 3)) {
@@ -808,14 +696,8 @@ void read_reboot_image(const std::string &image_path) {
     std::fprintf(stderr, "[sif] LOADFILE from %s reports %.4s\n", image_path.c_str(), g_loadfile_version);
 }
 
-// The IOP starts booting: SMFLAG shows no SIFINIT, CMDINIT or BOOTEND until the boot time is over (get_reg). On the console the EE
-// clears these bits itself just before and after the reset command (ps2sdk's SifIopReset: SifSetReg(SMFLAG, ...)) and the IOP sets
-// them again as its modules start. A library may wait for the bit to be down first (a vendor SifIopSync that returns 1 while
-// BOOTEND is up, polled in a loop that ends when it returns 0); with the bits always up that loop never ended (docs/ichinen-boot.md).
 void begin_boot() { g_boot_end = iop::kernel::now() + iop::kernel::usec_to_cycles(kIopBootUsec); }
 
-// SMFLAG as the EE and the IOP's modules see it. g_smflag keeps what the IOP has raised, so a state saved while the IOP boots
-// (not stored) still has the bits when it is loaded.
 std::uint32_t smflag() {
     if (!g_boot_end) return g_smflag;
     if (iop::kernel::now() < g_boot_end) return g_smflag & ~kSmflagUp;
@@ -824,12 +706,6 @@ std::uint32_t smflag() {
     return g_smflag;
 }
 
-// What the EE sends with ps2sdk's SifIopReset(arg, mode) and the vendor library's sceSifRebootIop(image): SIF command 0x80000003,
-// the text length at +16, the mode at +20 and the text at +24 (iopcontrol.c, AFL-2.0). The text is "rom0:UDNL <image>" to start the
-// IOP again from an image that replaces the ROM's modules (IOPRP*.IMG), or empty (SifIopReset("", 0)) to start it from the ROM's
-// own modules. The console forgets everything the game loaded in both cases; `reboot` wipes the IOP for both so that a second reboot
-// (for example after LoadExecPS2 starts another ELF) does not leave old SIO2MAN/PADMAN modules, threads and SIF RPC servers colliding
-// with the new ones.
 void reboot(std::uint32_t src) {
     constexpr std::uint32_t kCmdReset = 0x80000003u;
     const std::uint8_t *packet = ee_ptr(src);
@@ -843,17 +719,13 @@ void reboot(std::uint32_t src) {
         std::fprintf(stderr, "[sif] that transfer to IOP address 0 carries command 0x%08X, not a reset\n", cid);
         return;
     }
-    // The new IOP has none of the game's modules, threads, servers or queued answers: a packet or thread of the old one that survived
-    // would write into EE memory the game has reused or collide with reloaded drivers, and an answer still queued for the EE would meet
-    // the new handshake. The EE's view (its receive address, the two flag registers) stays; the boot-end, command and SIF bits of SMFLAG
-    // go down and come back when the IOP's boot time is over (begin_boot).
     const std::size_t modules = iop::kernel::modules().size(), threads = iop::kernel::thread_ids().size();
     const std::uint32_t mainaddr = g_mainaddr, msflag = g_msflag, ee_recv = g_ee_recv, ee_dma_id = g_ee_dma_id;
     iop::soft_reset();
     g_mainaddr = mainaddr;
     g_msflag = msflag;
     g_ee_recv = ee_recv;
-    g_ee_dma_id = ee_dma_id;  // the EE kernel keeps its DMA id counter over an IOP reboot
+    g_ee_dma_id = ee_dma_id;
     if (path.find("IOPRP") != std::string::npos) g_fileio_async = true;
     if (const auto space = path.find(' '); space != std::string::npos) read_reboot_image(path.substr(space + 1));
     begin_boot();
@@ -869,12 +741,10 @@ void def(const char *library, std::uint32_t index, const char *name, std::functi
     });
 }
 
-// Hands a request to its server: the data into the server's buffer, then the server's function is called with `ret` as its return address.
 void start_request(iop::Cpu &c, iop::kernel::Thread &t, const Request &request, std::uint32_t ret) {
     const std::uint32_t server = request.call.server_data;
     const Server *found = nullptr;
     if (const auto endpoint = g_guest_servers.find(server); endpoint != g_guest_servers.end()) found = &endpoint->second;
-    // A call queued in a state of version 4 to 6 has sid ^ kServerXor as its endpoint (see call()).
     else if (const auto old = g_servers.find(server ^ kServerXor); old != g_servers.end() && !old->second.hle) found = &old->second;
     if (!found) {
         std::fprintf(stderr, "[sif] queued call %u lost endpoint 0x%08X\n", request.call.rpc_number, server);
@@ -896,7 +766,6 @@ void start_request(iop::Cpu &c, iop::kernel::Thread &t, const Request &request, 
     c.npc = c.pc + 4;
 }
 
-// The server's function returned (v0 points at its answer): the answer goes to the EE, and the call is finished.
 void finish_request(iop::Cpu &c, iop::kernel::Thread &t) {
     auto it = g_held_calls.find(t.rpc_server);
     if (it == g_held_calls.end()) return;
@@ -904,14 +773,11 @@ void finish_request(iop::Cpu &c, iop::kernel::Thread &t) {
     g_held_calls.erase(it);
     const std::uint32_t result = c.r[2];
     if (iop::kernel::g_trace_modules && result && call.recv_size >= 4) {
-        // --trace-iop: the first words the server answers with (the memory card's results are what a save is judged by)
         std::fprintf(stderr, "[sif] reply server 0x%08X fn %u:", server_id_of_endpoint(call.server_data), call.rpc_number);
         for (std::uint32_t i = 0; i < std::min<std::uint32_t>(4, call.recv_size / 4); ++i)
             std::fprintf(stderr, " %08X", iop::read32(result + 4 * i));
         std::fprintf(stderr, "\n");
     } else if (iop::kernel::g_trace_modules && !result && call.recv_size) {
-        // A function that returns 0 gives the EE nothing back (the receive buffer keeps what the EE had in it): shown, because the other
-        // way round, a long list of replies with no line for one call, reads like a call that was never answered.
         std::fprintf(stderr, "[sif] reply server 0x%08X fn %u: the function returned 0, no data goes back (recv %u bytes)\n",
                      server_id_of_endpoint(call.server_data), call.rpc_number, call.recv_size);
     }
@@ -946,7 +812,6 @@ void rpc_finish(iop::Cpu &c) {
     c.npc = c.pc + 4;
 }
 
-// sceSifExecRequest: the server's function runs on the calling thread, and its return goes back to the caller of sceSifExecRequest.
 void exec_finish(iop::Cpu &c) {
     iop::kernel::Thread *t = iop::kernel::current();
     if (!t) return;
@@ -961,7 +826,6 @@ void install_iop_side() {
     iop::kernel::register_job(iop::kernel::kJobSifReply, [](const iop::kernel::Job &j) {
         if (j.a == kIopBindRetryJob) {
             const std::uint32_t client = j.b, server = j.c;
-            // A state saved while the bind waited does not hold g_iop_binds (the map is not in the state): wait again from here.
             if (!g_iop_binds.count(client))
                 g_iop_binds[client] = IopBind{server, iop::kernel::now() + iop::kernel::usec_to_cycles(kIopBindTimeoutUsec), true};
             if (!send_iop_bind(client, server)) {
@@ -981,8 +845,6 @@ void install_iop_side() {
     g_exec_stub = iop::kernel::hle_stub(exec_finish);
     g_boot_loop_stub = g_loop_stub;
     g_stubs_shifted = false;
-    // The EE sends completion DMA to the request packet's pkt_addr. It must
-    // never alias the caller's SifRpcClientData_t, whose buf field lives at +20.
     g_iop_rpc_packets = iop::kernel::kernel_alloc(kIopRpcPacketCount * kIopRpcPacketSize);
     g_iop_rpc_next_packet = 0;
     g_iop_rpc_packet_busy.fill(0);
@@ -1008,8 +870,6 @@ void install_iop_side() {
             std::memcpy(g_ram + (dst & (kRamSize - 1)), iop::ram_ptr(src), n);
             watch_span(dst, n, "sif:iop_dma");
             if (attr & kSifDmaIntO) {
-                // The data is in EE memory now (as before); the EE's channel 5 interrupt follows in order behind the command packets
-                // already on their way, when the EE's channel runs (pump).
                 static bool said = false;
                 if (!said && !snapshot::speculating()) {
                     said = true;
@@ -1044,7 +904,6 @@ void install_iop_side() {
     auto send_cmd = [](iop::Cpu &c) {
         const std::uint32_t cid = arg(c, 0), packet = arg(c, 1);
         const std::uint32_t src = arg(c, 3), dst = arg(c, 4), extra = arg(c, 5);
-        // A packet starts with its 16-byte header (written below) and lies in the IOP's memory; anything else is refused or cut.
         if (arg(c, 2) < 16) { iop::bad_span("sceSifSendCmd packet", packet, arg(c, 2), "refused (shorter than its header)"); c.r[2] = 0; return; }
         const std::uint32_t size = fit_copy("sceSifSendCmd packet", 0, packet, arg(c, 2));
         if (extra) {
@@ -1080,17 +939,11 @@ void install_iop_side() {
         iop::write32(client + 28, end_function);
         iop::write32(client + 32, arg(c, 8));
         const bool nowait = (mode & 1u) != 0;
-        if (nowait) iop::write32(client + 8, 0xFFFFFFFFu); // PS2SDK stores sema_id=-1 for NOWAIT.
+        if (nowait) iop::write32(client + 8, 0xFFFFFFFFu);
         const std::uint32_t rmode = nowait ? static_cast<std::uint32_t>(end_function != 0) : 1u;
         const std::uint32_t destination = iop::read32(client + 20);
         const std::uint32_t ee_destination = destination & (kRamSize - 1u);
         if (send_size) {
-            // A bound client whose EE server was registered without a receive buffer (sceSifRegisterRpc with buff 0, which the bind
-            // reply hands back as 0) still gets its call through on the console: sceSifCallRpc sends the data to the client's buff
-            // whatever it holds (ps2sdk sifrpc.c, AFL-2.0: sceSifSendCmd(..., sendbuf, cd->buff, ssize)), so it lands at EE address 0,
-            // and the server's function runs with a null buffer. Refusing the call left the caller without an answer for good:
-            // Rayman Revolution's sound driver UBISOUND makes such a call once at start and its sound never came on (public issue
-            // 256: no sound at all, both master volumes still 0). A client that was never bound (no server either) is still refused.
             const bool bound = iop::read32(client + 36) != 0;
             if ((!destination && !bound) || send_size > kRamSize - ee_destination) {
                 std::fprintf(stderr,
@@ -1100,7 +953,7 @@ void install_iop_side() {
                 return;
             }
             if (!destination) {
-                static std::set<std::uint32_t> told;  // once per client: the log says it happened without repeating it
+                static std::set<std::uint32_t> told;
                 if (!snapshot::speculating() && told.insert(client).second)
                     std::fprintf(stderr, "[sif:iop-rpc] fn %u client 0x%08X: its EE server 0x%08X has no receive buffer; the %u bytes go to EE address 0, "
                                          "as on the console\n", fn, client, iop::read32(client + 36), send_size);
@@ -1120,8 +973,6 @@ void install_iop_side() {
         std::uint32_t record_id = 0;
         const std::uint32_t packet_addr = begin_iop_rpc_packet(client, !rmode && recv_size ? recv : 0, record_id);
         if (!packet_addr) { c.r[2] = static_cast<std::uint32_t>(-1); return; }
-        // sceSifSendCmd carries send_size in the upper header bits and the EE
-        // destination in header.dest, in addition to the payload transfer.
         const std::uint32_t packet[14] = {(0x38u & 0xFFu) | (send_size << 8), destination, 0x8000000Au,
                                           0, record_id, packet_addr, iop::read32(client + 4), client, fn, send_size, recv, recv_size, rmode,
                                           iop::read32(client + 36)};
@@ -1153,8 +1004,6 @@ void install_iop_side() {
         s.cfunc = arg(c, 4);
         s.cbuf = arg(c, 5);
         s.queue = arg(c, 6);
-        // PS2SDK's SifRpcServerData_t is 68 bytes. Its trailing fields are
-        // rid (+52), link (+56), next (+60), and base (+64).
         iop::write32(sd + 56, 0);
         iop::write32(sd + 60, 0);
         iop::write32(sd + 0, id);
@@ -1197,9 +1046,6 @@ void install_iop_side() {
         g_queue_threads[qd] = static_cast<int>(thread_id);
         c.r[2] = 0;
     });
-    // A server thread that runs its own loop: sceSifGetNextRequest takes the next request of the queue (0 when there is none), a handle
-    // that only sceSifExecRequest looks at, and sceSifExecRequest runs the server's function for it. Tekken 5's file server does this,
-    // sleeping in between; deliver_request wakes it.
     def("sifcmd", 20, "sceSifGetNextRequest", [](iop::Cpu &c) {
         auto &queue = g_requests[arg(c, 0)];
         if (queue.empty()) { c.r[2] = 0; return; }
@@ -1223,10 +1069,6 @@ void install_iop_side() {
         rpc_loop(c);
     });
     def("sifcmd", 23, "sceSifGetOtherData", [](iop::Cpu &c) {
-        // On PS2 hardware, sceSifGetOtherData asks the EE to run SIF1 DMA (D6_MADR, 16-byte aligned)
-        // into IOP SIF1 DMA (4-byte aligned). Capcom Fighting Jam's CSELIB00 passes 4-byte-offset EE
-        // addresses (e.g. 0xC87EE4 for an ADPCM bank at 0xC87EE0), relying on EE SIF1 DMA dropping
-        // the low 4 bits of src; without masking, every ADPCM block lands shifted by 12 bytes.
         const std::uint32_t src = arg(c, 1) & ~15u, dst = arg(c, 2) & ~3u, size = arg(c, 3);
         iop::watch_copy("sceSifGetOtherData", dst, src, size, c.r[31]);
         std::memcpy(iop::ram_ptr(dst), g_ram + (src & (kRamSize - 1)), fit_copy("sceSifGetOtherData", src, dst, size));
@@ -1257,9 +1099,6 @@ void install_iop_side() {
     auto send_cmd_intr = [send_cmd](iop::Cpu &c) {
         const std::uint32_t callback = arg(c, 6), data = arg(c, 7);
         send_cmd(c);
-        // PADMAN waits on a semaphore signalled by this DMA completion before
-        // it starts another poll. Use the same deferred interrupt-context job
-        // as sceSifSetDmaIntr; the packet and its extra data are already copied.
         if (c.r[2] && callback)
             iop::kernel::schedule(iop::kernel::now() + 32, iop::kernel::Job{iop::kernel::kJobSifDmaCallback, callback, data});
     };
@@ -1267,7 +1106,6 @@ void install_iop_side() {
     def("sifcmd", 29, "isceSifSendCmdIntr", send_cmd_intr);
 }
 
-// printf in ps2sdk ends in fioWrite(1, ...): echo stdout and stderr to the log.
 void fileio_echo(std::uint32_t fd, std::uint32_t ptr, std::uint32_t size) {
     if (snapshot::speculating()) return;
     if (fd != 1 && fd != 2) return;
@@ -1307,7 +1145,6 @@ bool fileio_async(std::uint32_t method, std::uint32_t args, std::uint32_t, std::
         fileio_reply(args, 1, {static_cast<std::uint32_t>(iop::io::close(static_cast<int>(word(12)))), 0, 0, 0});
         return true;
     case 2: {
-        // Cut to what fits in EE memory from the destination, so a bad size does not ask the host for up to 4 GiB.
         const std::uint32_t size = fit_ee("fileio read", word(16), word(20));
         std::vector<std::uint8_t> buffer(size);
         const int n = iop::io::read(static_cast<int>(word(12)), buffer.data(), size);
@@ -1353,19 +1190,6 @@ bool fileio_async(std::uint32_t method, std::uint32_t args, std::uint32_t, std::
     }
 }
 
-// The FILEIO calls come in two packet layouts. The old one is what ps2sdk's EE library sends (fileio.c, AFL-2.0: struct _fio_open_arg
-// is the mode at +0 and the name at +4, _fio_close_arg the fd, _fio_read_arg and _fio_write_arg the fd, the address and the size, _fio_lseek_arg
-// the fd, the offset and the whence, _fio_getstat_arg the address of the result at +0 and the name at +4; the answer is the call's own
-// reply). The newer one, which the runtime has used since it saw FILEIO 2.05, has a header of three words in front: fd, address, size at
-// +12, +16, +20, the open's flags at +12, its mode at +16 and its name at +20, the stat's result address at +12 and name at +16; it answers
-// into the buffer the EE gave with call 255 and announces it with command 0x80000011. A game library can speak the old layout to a FILEIO
-// 2.05 (Quake III Revolution: "rom0:ROMVER" with "VER" read as the mode), so every packet is told apart by what it holds.
-// The vendor's own older EE library (the sceOpen of Dark Cloud, a game that reboots the IOP with IOPRP211.IMG) speaks the old layout
-// too, with one difference: its open is the newer one's fields without the header, the flags at +0, the mode at +4 and the name at +8
-// (the packet is the name's length plus 9 bytes, the answer is the call's own reply as in ps2sdk's layout; close, read and lseek are the
-// same as ps2sdk's). Read as the newer layout its name was cut to ".HD2;1" and its flags were "m0:\", the open failed and the game
-// stopped. Both old opens are recognised by the device name, at +4 or at +8 (fileio_open_name).
-// A device name: letters or digits, at least two, then ':' (rom0:, cdrom0:, mc0:, host:).
 bool ee_device_path(std::uint32_t at) {
     std::size_t length = 0;
     for (; length < 16; ++length) {
@@ -1376,14 +1200,8 @@ bool ee_device_path(std::uint32_t at) {
     return false;
 }
 
-// Where an open in the old layout keeps its name: at +4 after the mode (ps2sdk), or at +8 after the flags and the mode (the vendor's
-// older library). Only a device name at +8 without one at +4 is the second form; anything else is read as ps2sdk's, as before.
 std::uint32_t fileio_open_name(std::uint32_t args) { return !ee_device_path(args + 4) && ee_device_path(args + 8) ? 8u : 4u; }
 
-// Open and stat carry a name: the old layout has a device name at +4 (the open of the vendor's older library at +8) and no device name
-// where the newer one keeps its name. The calls with only numbers (close, read, write, lseek) are old when the packet is too short for
-// the newer layout (or, for write, no longer than the old one's 28 bytes), the word at +0 can be a descriptor (the newer layout has the
-// buffer's address there) and it is not that buffer.
 bool fileio_old_layout(std::uint32_t method, std::uint32_t args, std::uint32_t size) {
     const std::uint32_t first = ee_read<std::uint32_t>(args);
     const bool descriptor = first < 256 && !(g_fileio_result && first == g_fileio_result);
@@ -1398,17 +1216,10 @@ bool fileio_old_layout(std::uint32_t method, std::uint32_t args, std::uint32_t s
     }
 }
 
-// LOADFILE call 1, sceSifLoadElf / sceSifLoadElfPart: the IOP reads an EE program from the disc and copies it into the EE's memory
-// (public issue 98, Xenosaga Episode I: New Game loads its game program this way and calls into it, which stopped at empty memory
-// while this call was not answered). The packet and the answer follow ps2sdk (AFL-2.0, common/include/loadfile-common.h and
-// iop/system/loadfile/src/eeelfloader.c): the entry point at +0, the gp at +4, the path at +8 (252 bytes), the section name at +260.
-// "all" copies the file contents of every loadable segment (a segment below 0x80000 refuses the file, memory past a segment's file
-// contents is left as it is); another name copies that one section's contents to its address. The answer is the entry point and a
-// gp of 0, or an entry point of 0 and the error in the fourth word, which the EE library turns into "load failed".
 bool load_ee_elf(std::uint32_t args, std::uint32_t ret, std::uint32_t ret_size) {
     const std::string path = ee_text(args + 8, 252);
     const std::string section = ee_text(args + 8 + 252, 252);
-    constexpr std::int32_t kFileError = -203, kIllegalObject = -201;   // KE_FILEERR, KE_ILLEGAL_OBJECT
+    constexpr std::int32_t kFileError = -203, kIllegalObject = -201;
     std::uint32_t answer[4] = {0, 0, 0, 0};
     const auto finish = [&](std::int32_t error, const char *why) {
         if (error) {
@@ -1433,7 +1244,6 @@ bool load_ee_elf(std::uint32_t args, std::uint32_t ret, std::uint32_t ret_size) 
         }
     if (file.empty()) return finish(kFileError, "cannot read the file");
 
-    // Every read of the file's own headers is checked against its length, in 64 bits.
     bool bad = false;
     const auto u16 = [&](std::uint64_t o) -> std::uint32_t {
         if (o + 2 > file.size()) { bad = true; return 0; }
@@ -1448,7 +1258,7 @@ bool load_ee_elf(std::uint32_t args, std::uint32_t ret, std::uint32_t ret_size) 
     struct Copy { std::uint32_t to, from, size; };
     std::vector<Copy> copies;
     const auto add = [&](std::uint32_t to, std::uint32_t from, std::uint32_t size) {
-        const std::uint32_t at = to & 0x1FFFFFFFu;   // kseg0/kseg1 addresses are the same memory
+        const std::uint32_t at = to & 0x1FFFFFFFu;
         if (static_cast<std::uint64_t>(from) + size > file.size() || static_cast<std::uint64_t>(at) + size > kRamSize) return false;
         copies.push_back({at, from, size});
         return true;
@@ -1514,9 +1324,6 @@ void install_servers() {
             const std::uint32_t arg_len = ee_read<std::uint32_t>(args + 4);
             const std::string margs = ee_bytes(args + 8 + 252, std::min<std::uint32_t>(arg_len, 252));
             const std::uint8_t *elf = iop::ram_ptr(ptr);
-            // The module's length is worked out from its own headers (the end of the section headers, of each program segment and of
-            // each section that has file contents). They come from the game's memory, so every read is checked against the end of
-            // the IOP's memory, in 64 bits: a header that lies past it gives 0 and the module is refused, as the disc loader does.
             const std::uint64_t room = iop::kRamSize - ptr;
             bool bad = false;
             const auto u16 = [elf, room, &bad](std::uint64_t o) -> std::uint64_t {
@@ -1557,7 +1364,6 @@ void install_servers() {
             }
             return false;
         }
-        // SearchModuleByName: the id of a module that is loaded (the name sits after two words), else "unknown module".
         if (method == 0x09) {
             const std::string name = ee_text(args + 8, 252);
             std::int32_t found = -202;
@@ -1601,7 +1407,6 @@ void install_servers() {
         }
         case 1: result = iop::io::close(static_cast<int>(word(0))); break;
         case 2: {
-            // Cut to what fits in EE memory from the destination, so a bad size does not ask the host for up to 4 GiB.
             const std::uint32_t size = fit_ee("fileio read", word(1), word(2));
             std::vector<std::uint8_t> buffer(size);
             result = iop::io::read(static_cast<int>(word(0)), buffer.data(), size);
@@ -1638,8 +1443,6 @@ void install_servers() {
         switch (method) {
         case 1: store<std::uint32_t>(g_ram + ret, iop::kernel::alloc(ee_read<std::uint32_t>(args))); break;
         case 2: iop::kernel::free(ee_read<std::uint32_t>(args)); store<std::uint32_t>(g_ram + ret, 0); break;
-        // sceSifLoadIopHeap: the IOP address, then the path of a file to read whole into it.
-        // Sound drivers get their bank and sequence data this way.
         case 3: {
             std::uint32_t address = ee_read<std::uint32_t>(args);
             const std::string path(reinterpret_cast<const char *>(g_ram + args + 4));
@@ -1655,8 +1458,6 @@ void install_servers() {
             store<std::int32_t>(g_ram + ret, result);
             break;
         }
-        // sceSifAllocSysMemory: size first, then the allocation type and address, which a
-        // first-fit heap can ignore. Answering 0 here sends the game to wipe IOP memory from 0.
         case 4: store<std::uint32_t>(g_ram + ret, iop::kernel::alloc(ee_read<std::uint32_t>(args))); break;
         case 5: store<std::uint32_t>(g_ram + ret, iop::kRamSize); break;
         case 6: store<std::uint32_t>(g_ram + ret, iop::kernel::free_max()); break;
@@ -1745,13 +1546,10 @@ std::uint32_t set_dma(std::uint32_t transfers, std::uint32_t count) {
         else {
             iop::watch_copy("EE DMA (sceSifSetDma)", dst, src, size, 0);
             std::uint32_t moved = fit_copy("EE sceSifSetDma", src, dst, size);
-            // SIF DMA moves whole quadwords, so a size that is not a multiple of 16 still carries the rest of its last quadword
-            // (a sound driver keeps its ready flag there; follows upstream 857356a). Still cut at the end of either memory.
             if (moved == size) {
                 const std::uint64_t room = std::min<std::uint64_t>(kRamSize - src, iop::kRamSize - (iop::phys(dst) & (iop::kRamSize - 1)));
                 moved = static_cast<std::uint32_t>(std::min<std::uint64_t>((std::uint64_t{size} + 15u) & ~std::uint64_t{15}, room));
             }
-            // A source in the scratchpad ends with its 16 KiB, not with main RAM
             if (src_in_spr) moved = std::min<std::uint32_t>(moved, kScratchpadSize - (src_address & (kScratchpadSize - 1)));
             std::memcpy(iop::ram_ptr(dst), ee_ptr(src_address), moved);
             release_iop_rpc_packet(dst);
@@ -1787,9 +1585,6 @@ void pump() {
     if (g_options.trace_iop_hle && !g_outgoing.empty() && !g_processed) std::fprintf(stderr, "[sif] %zu packets wait for the EE\n", g_outgoing.size());
     if (!g_processed || g_outgoing.empty() || !g_ee_recv) return;
     if (g_outgoing.front().empty()) {
-        // An IOP sceSifSetDma with SIF_DMA_INT_O, its data already copied: only the interrupt. The EE's channel stops after it as after
-        // a packet; the game's own channel 5 handler starts it again with isceSifSetDChain (Sony's sifcmd handler does not when no packet
-        // came: it skips that call when the packet size is 0, seen in God of War II's EE code and in ps2sdk's _SifCmdIntHandler).
         g_outgoing.pop_front();
         g_end_packet = g_end_client = 0;
         if (g_options.trace_iop_modules) std::fprintf(stderr, "[sif] to EE: SIF0 interrupt of an IOP sceSifSetDma\n");
@@ -1797,8 +1592,6 @@ void pump() {
         hw::dmac_raise(5);
         return;
     }
-    // A polling server can return tens of thousands of ordinary RPC_END
-    // packets during an intro. Trace requests and unusual commands instead.
     std::uint32_t outgoing_cid = 0;
     if (g_outgoing.front().size() >= 12u)
         std::memcpy(&outgoing_cid, g_outgoing.front().data() + 8, sizeof outgoing_cid);
@@ -1815,7 +1608,6 @@ void pump() {
     }
     const std::vector<std::uint8_t> packet = std::move(g_outgoing.front());
     g_outgoing.pop_front();
-    // The end command of a call (cid 0x80000008 with the call's command 0x8000000A at +32), remembered for restore_call_fields().
     g_end_packet = g_end_client = 0;
     if (packet.size() >= sizeof(Rend)) {
         Rend r;
@@ -1858,9 +1650,6 @@ void dump() {
         std::fprintf(stderr, "[sif] no server 0x%08X: a bind to it timed out, %llu later binds were answered after one frame\n", id,
                      static_cast<unsigned long long>(n));
     std::fprintf(stderr, "[sif] %zu packets wait for the EE (processed %d)\n", g_outgoing.size(), g_processed ? 1 : 0);
-    // Who talked to whom during the run, a few lines: which commands and binds the EE sent, which ones no IOP handler took, and what
-    // the IOP's modules registered (command handlers, RPC servers). Enough to tell from a player's log how a game's EE side reaches
-    // its sound or other IOP module.
     const auto counts = [](const char *title, const std::map<std::uint32_t, std::uint64_t> &m) {
         if (m.empty()) return;
         std::string line;
@@ -1892,7 +1681,6 @@ void dump() {
     if (!line.empty()) std::fprintf(stderr, "[sif] RPC servers of IOP modules:%s\n", line.c_str());
 }
 
-// The thread list of the F9 report asks these three; they only read.
 static std::string call_text(const OpenCall &o) {
     char b[160];
     const std::uint64_t now = ps2::frames_run();
@@ -1953,7 +1741,6 @@ void complete_call(std::uint32_t id) {
     const Call c = it->second;
     g_held_calls.erase(it);
     reply_call(c);
-    // The server's thread goes on with the calls that came meanwhile (from inside a server's function, run_waiting_calls' own loop does).
     const auto server = g_servers.find(id);
     if (!g_in_hle_call && server != g_servers.end() && server->second.hle && server->second.thread != kHleNoQueue)
         run_waiting_calls(server->second.thread);
@@ -2008,8 +1795,6 @@ static void disk_servers(ps2::state::Stream &s) {
         if (s.loading()) g_guest_servers = std::move(guest_servers);
         s.map(g_server_order, [&s](std::vector<std::uint32_t> &order) { s.vec(order); });
     } else if (s.loading()) {
-        // Older states stored only the most recently registered server for each
-        // SID. Recover that single endpoint as the binding selected in that state.
         g_guest_servers.clear();
         g_server_order.clear();
         for (auto &[sid, server] : g_servers) {
@@ -2030,8 +1815,6 @@ void state(ps2::state::Stream &s) {
     s.pod(g_data_addr);
     s.pod(g_processed);
     if (s.transient()) {
-        // The disk loader reconstructs callbacks and discards short-lived
-        // binds, replies and DMA deadlines. Rollback must preserve all of them.
         iop::checkpoint_object<g_outgoing>(s);
         iop::checkpoint_object<g_servers>(s);
         iop::checkpoint_object<g_guest_servers>(s);
@@ -2066,8 +1849,6 @@ void state(ps2::state::Stream &s) {
     }
     s.map(g_binds);
     s.map(g_held_calls);
-    // Version 13: the HLE calls that wait for their server's thread. An older state has none: its runner kept one held call per server and
-    // a second call took the first one's place, so what such a state holds is exactly g_held_calls above.
     if (s.version() >= 13) {
         s.map(g_hle_waiting, [&s](std::deque<WaitingCall> &list) {
             s.deque(list, [&s](WaitingCall &w) {
@@ -2080,7 +1861,6 @@ void state(ps2::state::Stream &s) {
     }
     if (s.loading() && !s.transient()) {
         g_in_hle_call = false;
-        // Said once per load: a state saved in the middle of a disc read goes on with that read.
         for (const auto &[id, c] : g_held_calls)
             std::fprintf(stderr, "[sif] the state holds call fn %u to 0x%08X, answered when its work ends\n", c.rpc_number, id);
         for (const auto &[thread, list] : g_hle_waiting)
@@ -2109,20 +1889,12 @@ void state(ps2::state::Stream &s) {
         g_iop_rpc_packet_busy.fill(0);
         g_iop_rpc_packet_reply.fill(0);
     }
-    // The IOP's stubs sit where the boot that made the state put them, and the state's memory and threads point at those places. The
-    // boot hands out the kernel area one stub after the other. Builds from the AddDrv change (public v0.0.3 to v0.0.5) made the two
-    // ioman return stubs first, so the three stubs here lay 32 bytes further on: a state with the loop stub exactly 32 bytes past this
-    // boot's (and the finish stub right after it, the exec stub after that) is one of those. Any other state has them where this boot
-    // does. The state is judged against this boot's place, not the current one: after a load of the first kind the stubs stay in the
-    // shifted places, and a state of the other kind moves them back. Nothing moves when the arrangement is the one the state needs.
     const std::uint32_t booted = g_boot_loop_stub;
     s.pod(g_loop_stub);
     s.pod(g_finish_stub);
     if (s.loading() && !s.transient() && booted) {
         const bool shifted = g_loop_stub == booted + 32 && g_finish_stub == g_loop_stub + 16;
         if (shifted != g_stubs_shifted) {
-            // Boot: loop, finish, exec at booted + 0, 16, 32 and the ioman stubs behind them; shifted: the ioman stubs first, then the
-            // three at booted + 32, 48, 64. All the old places get the state's words back before the new ones get their stubs.
             std::vector<std::pair<std::uint32_t, std::uint32_t>> moves;
             const std::uint32_t from = shifted ? 0 : 32, to = shifted ? 32 : 0;
             for (std::uint32_t i = 0; i < 3; ++i) moves.emplace_back(booted + from + 16 * i, booted + to + 16 * i);
@@ -2130,17 +1902,13 @@ void state(ps2::state::Stream &s) {
             iop::kernel::move_hle_stubs(moves);
             g_stubs_shifted = shifted;
         }
-        g_exec_stub = g_finish_stub + 16;  // not in the state; right behind the finish stub in both arrangements
+        g_exec_stub = g_finish_stub + 16;
     }
     s.pod(g_iop_dma_id);
     s.pod(g_ee_dma_id);
     s.pod(g_fileio_async);
     s.pod(g_fileio_result);
-    // Not part of a state: when the last DMA to the EE is over, in IOP time. A load sets the clock back, so a value from the program
-    // that has run on would say "busy" for as long as the clock needs to catch up. A program started to load the state has 0.
     if (s.loading() && !s.transient()) g_ee_dma_done = 0;
-    // HLE RPC replies that wait out an IOP call's latency: in the state since version 5 (upstream's 4). An older state had none
-    // waiting, and a load into a running program must not keep the replies of the time before the load.
     if (s.version() >= 5) s.deque(g_hle_replies, [&s](Call &c) { s.pod(c); });
     else if (s.loading()) g_hle_replies.clear();
 }

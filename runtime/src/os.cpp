@@ -1,5 +1,3 @@
-// The parts of ps2/os.hpp that need the system's own headers, kept out of the header so that every file that includes it does
-// not get windows.h too.
 #include "ps2/os.hpp"
 #include "ps2/hide_home.hpp"
 
@@ -36,7 +34,6 @@ std::string system_message(DWORD code) {
 
 bool move_replacing(const std::string &from, const std::string &to, std::string *why) {
 #ifdef _WIN32
-    // MOVEFILE_WRITE_THROUGH: the call returns once the move is on the disk, not just in the system's cache
     if (MoveFileExW(path(from).c_str(), path(to).c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) return true;
     if (why) *why = system_message(GetLastError());
     return false;
@@ -48,7 +45,6 @@ bool move_replacing(const std::string &from, const std::string &to, std::string 
         return false;
     }
 #ifndef __EMSCRIPTEN__
-    // the new name is part of the folder, so the folder is synced too (a file's own fsync does not cover its name)
     std::filesystem::path folder = path(to).parent_path();
     if (folder.empty()) folder = ".";
     const int fd = ::open(folder.c_str(), O_RDONLY);
@@ -78,7 +74,7 @@ bool FileLock::take(const std::string &file, bool &busy, std::string &why) {
 #elif defined(__EMSCRIPTEN__)
     (void)file;
     (void)why;
-    handle_ = 0;  // one page, one run: nothing to lock against
+    handle_ = 0;
     return true;
 #else
     const int fd = ::open(file.c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0644);
@@ -112,17 +108,15 @@ void FileLock::release() {
 const HomeNames &home_names() {
     static const HomeNames names = [] {
         HomeNames h;
-        if (env("PS2_LOG_FULL_PATHS") == "1") return h;  // for local debugging: the logs keep the real paths
+        if (env("PS2_LOG_FULL_PATHS") == "1") return h;
 #ifdef _WIN32
         h.windows = true;
         const std::string home = env("USERPROFILE");
         if (!add_home(h, home, true)) return h;
-        // the same folder in its 8.3 short form (C:\Users\JOHNSM~1), which some tools print
         wchar_t short_name[520];
         const std::wstring wide = path(home).wstring();
         const DWORD got = GetShortPathNameW(wide.c_str(), short_name, 520);
         if (got > 0 && got < 520) add_home(h, utf8(std::filesystem::path(short_name)), true);
-        // and as Git Bash writes it (/c/Users/<name>), for what port.sh and the shell scripts print
         if (home.size() > 2 && home[1] == ':') {
             std::string bash = "/";
             bash += static_cast<char>(home[0] >= 'A' && home[0] <= 'Z' ? home[0] - 'A' + 'a' : home[0]);

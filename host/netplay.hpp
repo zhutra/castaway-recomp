@@ -9,11 +9,8 @@
 
 namespace ps2::host {
 
-// Two-player rollback transport over librats. The host is player 1; the joining
-// player identifies the host by its stable, authenticated librats PeerId.
 class NetplaySession {
 public:
-    // PS2 RTC stores two BCD digits for years 2000 through 2099 (UTC+9).
     static constexpr bool valid_epoch(std::uint64_t seconds) {
         return seconds >= 946684800ull - 32400 && seconds < 4102444800ull - 32400;
     }
@@ -24,9 +21,6 @@ public:
     NetplaySession(const NetplaySession &) = delete;
     NetplaySession &operator=(const NetplaySession &) = delete;
 
-    // Host listens on `port`; client resolves a 64-character PeerId through
-    // librats DHT/mDNS (or accepts a direct host:port for manual diagnostics).
-    // The host can publish a lobby room on the lobby channel while waiting.
     bool open(Role role, const std::string &address, std::uint16_t port, bool pal, std::uint32_t rollback_frames,
               std::uint64_t preferred_epoch, std::string &error, bool wait_for_lobby_peer = false,
               const std::function<bool()> &cancel_wait = {}, const std::function<void()> &pump_events = {},
@@ -40,7 +34,6 @@ public:
     int local_player() const;
     std::string local_peer_id() const;
 
-    // Called once at each vblank. `replay` reads the already-recorded local input and the latest authoritative remote input.
     bool frame(std::uint64_t frame, bool replay, NetplayPad &local, NetplayPad &remote,
                std::uint64_t &rollback_from, std::string &error);
 
@@ -53,4 +46,4 @@ private:
     std::unique_ptr<Impl> impl_;
 };
 
-}  // namespace ps2::host
+}

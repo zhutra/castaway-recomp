@@ -1,13 +1,3 @@
-// An OHCI host controller with a virtual SingStar USB converter, for the IOP's USB driver (USBD.IRX).
-//
-// Provenance: written from the OpenHCI 1.0a specification (register map, HCCA, endpoint and transfer descriptors, root hub), the USB 1.1
-// specification (standard requests) and the USB Audio Class 1.0 specification (feature unit and sampling frequency requests). The device
-// descriptors are the bytes a real converter reports (1415:0000), read from the owner's unit with lsusb and sysfs. No code was taken from
-// PCSX2, QEMU or any other emulator, and none was read while writing this file.
-//
-// The converter is plugged in only when a switch asks for it (PS2_USB_SINGSTAR=1, or PS2_MIC1 / PS2_MIC2 / PS2_USB_MIC_TEST, which imply it).
-// Without a switch the controller is the register stub this file replaced: it answers, it has no device, it never raises an interrupt, so
-// no other game sees a change. A switch set to 0 is off.
 #include "usb.hpp"
 
 #include "hw.hpp"
@@ -31,12 +21,8 @@ namespace ps2::iop::usb {
 namespace {
 
 constexpr unsigned kIrq = 22;
-constexpr std::uint64_t kFrameCycles = 36864;  // 1 ms of IOP time (36.864 MHz)
+constexpr std::uint64_t kFrameCycles = 36864;
 
-// ---- the device: a SingStar USB converter. Descriptors are those of a real unit (1415:0000, "USBMIC"). ----
-// Configuration 1: interface 0 = audio control (input terminal with 2 channels, feature unit); interface 1 = audio streaming with alt 0
-// (off), alt 1 (1 channel, endpoint 0x81 isochronous, 100 bytes) and alt 2 (2 channels, 200 bytes); 16 bit PCM at 8, 11.025, 22.05, 44.1
-// and 48 kHz.
 const std::uint8_t kDeviceDesc[18] = {0x12, 0x01, 0x10, 0x01, 0x00, 0x00, 0x00, 0x08, 0x15, 0x14, 0x00, 0x00, 0x01, 0x00, 0x01, 0x02, 0x00, 0x01};
 const std::uint8_t kConfigDesc[177] = {
     0x09, 0x02, 0xB1, 0x00, 0x02, 0x01, 0x00, 0x80, 0x2D, 0x09, 0x04, 0x00, 0x00, 0x00, 0x01, 0x01, 0x00, 0x00, 0x09, 0x24, 0x01, 0x00, 0x01,
@@ -49,7 +35,6 @@ const std::uint8_t kConfigDesc[177] = {
     0x09, 0x05, 0x81, 0x05, 0xC8, 0x00, 0x01, 0x00, 0x00, 0x07, 0x25, 0x01, 0x01, 0x00, 0x00, 0x00};
 const char *const kStrings[3] = {nullptr, "Nam Tai E&E Products Ltd.", "USBMIC Serial# 041564797 "};
 
-// ---- the controller ----
 struct Hc {
     std::uint32_t control, cmd_status, int_status, int_enable, hcca, period_cur, ctl_head, ctl_cur, bulk_head, bulk_cur, done_head;
     std::uint32_t fm_interval, periodic_start, ls_threshold, rh_status;
@@ -66,15 +51,14 @@ struct Dev {
 };
 Hc g_hc;
 Dev g_dev;
-std::uint32_t g_stub[0x18];  // the unplugged controller: plain registers, as before the converter existed
+std::uint32_t g_stub[0x18];
 
-// a switch is on when it is set to something other than 0
 bool is_set(const char *name) {
     const std::string v = os::env(name);
     return !v.empty() && v != "0";
 }
 
-int g_plugged = -1;  // not asked yet; the host program has read its switch file by the first reset()
+int g_plugged = -1;
 bool switch_on() {
     if (g_plugged < 0) g_plugged = is_set("PS2_USB_SINGSTAR") || is_set("PS2_MIC1") || is_set("PS2_MIC2") || is_set("PS2_USB_MIC_TEST");
     return g_plugged != 0;
@@ -82,7 +66,7 @@ bool switch_on() {
 
 CaptureFn g_capture = nullptr;
 bool g_trace = false;
-bool g_tone = false;  // built-in test source: 440 Hz left, 660 Hz right
+bool g_tone = false;
 double g_phase = 0;
 
 constexpr std::uint32_t kPortCcs = 1, kPortPes = 2, kPortPss = 4, kPortPrs = 0x10, kPortPps = 0x100, kPortCsc = 0x10000, kPortPssc = 0x40000,
@@ -98,9 +82,6 @@ std::uint16_t rd16(std::uint32_t a) {
 }
 void wr16(std::uint32_t a, std::uint16_t v) { std::memcpy(ram_ptr(a), &v, 2); }
 
-// A transfer buffer lies in one page or in two that need not be neighbours: its bytes from offset 0x1000 on are in the page of the buffer's
-// end (OpenHCI 4.3.1.3.1 and 4.3.2.3). `off` counts from the start of the first page. Every byte's address is wrapped into IOP RAM, so a buffer
-// at the end of the memory, or one the game made up, never reaches past it.
 std::uint32_t page_addr(std::uint32_t start, std::uint32_t end, std::uint32_t off) { return ((off & 0x1000u) ? (end & ~0xFFFu) : (start & ~0xFFFu)) | (off & 0xFFFu); }
 void dma_write(std::uint32_t start, std::uint32_t end, std::uint32_t off, const std::uint8_t *src, std::uint32_t n) {
     for (std::uint32_t i = 0; i < n; ++i) *ram_ptr(page_addr(start, end, off + i)) = src[i];
@@ -108,7 +89,6 @@ void dma_write(std::uint32_t start, std::uint32_t end, std::uint32_t off, const 
 void dma_read(std::uint32_t start, std::uint32_t end, std::uint32_t off, std::uint8_t *dst, std::uint32_t n) {
     for (std::uint32_t i = 0; i < n; ++i) dst[i] = *ram_ptr(page_addr(start, end, off + i));
 }
-// the offset behind the buffer's last byte, on the same scale (at most 0x2000)
 std::uint32_t buffer_end(std::uint32_t start, std::uint32_t end) { return (end & 0xFFFu) + ((start ^ end) & ~0xFFFu ? 0x1000u : 0u) + 1u; }
 
 void update_irq() {
@@ -123,7 +103,7 @@ void device_reset() {
 }
 
 void hc_reset_regs() {
-    g_hc.control = 0xC0;  // USBSUSPEND
+    g_hc.control = 0xC0;
     g_hc.cmd_status = 0;
     g_hc.int_status = 0;
     g_hc.int_enable = 0;
@@ -136,9 +116,7 @@ void hc_reset_regs() {
     g_hc.ticking = 0;
 }
 
-// ---- the audio the device sends ----
 int pull_audio(std::int16_t *dst, int frames) {
-    // Run-ahead plays a frame or two that it takes back again: the microphone's sound must wait for the real ones.
     if (snapshot::speculating()) return 0;
     if (g_capture) return g_capture(dst, frames);
     if (g_tone) {
@@ -152,7 +130,6 @@ int pull_audio(std::int16_t *dst, int frames) {
     return 0;
 }
 
-// One millisecond of samples in the format the host chose (alt 1: one channel, alt 2: two; rate by the endpoint's sampling frequency).
 unsigned audio_packet(std::uint8_t *out, unsigned max) {
     if (g_dev.alt == 0 || g_dev.config == 0) return 0;
     const unsigned ch = g_dev.alt == 1 ? 1u : 2u;
@@ -175,7 +152,6 @@ unsigned audio_packet(std::uint8_t *out, unsigned max) {
     return n * ch * 2;
 }
 
-// ---- control requests on endpoint 0 ----
 void set_resp(const std::uint8_t *p, unsigned n, unsigned wlength) {
     if (n > wlength) n = wlength;
     if (n > sizeof g_dev.resp) n = sizeof g_dev.resp;
@@ -195,23 +171,23 @@ void handle_setup(const std::uint8_t *s) {
     g_dev.want_rate = 0;
     if (g_trace) std::fprintf(stderr, "[usb] setup bm %02X req %02X value %04X index %04X length %u (dev addr %u)\n", bm, req, wvalue, windex, wlength, g_dev.addr);
     const unsigned type = (bm >> 5) & 3;
-    if (type == 0) {  // standard
+    if (type == 0) {
         switch (req) {
-        case 0:  // GET_STATUS
+        case 0:
         {
             const std::uint8_t z[2] = {0, 0};
             set_resp(z, 2, wlength);
             break;
         }
-        case 1:  // CLEAR_FEATURE
-        case 3:  // SET_FEATURE
+        case 1:
+        case 3:
         case 7:
             break;
-        case 5:  // SET_ADDRESS: takes effect after the status stage
+        case 5:
             g_dev.pending_addr = static_cast<std::uint8_t>(wvalue & 0x7F);
             g_dev.has_pending = 1;
             break;
-        case 6:  // GET_DESCRIPTOR
+        case 6:
         {
             const unsigned t = wvalue >> 8, idx = wvalue & 0xFF;
             if (t == 1) set_resp(kDeviceDesc, sizeof kDeviceDesc, wlength);
@@ -235,17 +211,17 @@ void handle_setup(const std::uint8_t *s) {
             } else g_dev.stall = 1;
             break;
         }
-        case 8:  // GET_CONFIGURATION
+        case 8:
             set_resp(&g_dev.config, 1, wlength);
             break;
-        case 9:  // SET_CONFIGURATION
+        case 9:
             g_dev.config = static_cast<std::uint8_t>(wvalue & 0xFF);
             if (!g_dev.config) g_dev.alt = 0;
             break;
-        case 10:  // GET_INTERFACE
+        case 10:
             set_resp(&g_dev.alt, 1, wlength);
             break;
-        case 11:  // SET_INTERFACE
+        case 11:
             if (windex == 1) {
                 if (wvalue > 2) g_dev.stall = 1;
                 else g_dev.alt = static_cast<std::uint8_t>(wvalue);
@@ -256,25 +232,24 @@ void handle_setup(const std::uint8_t *s) {
         }
         return;
     }
-    if (type == 1) {  // class (audio): feature unit controls and the endpoint's sampling frequency
+    if (type == 1) {
         const bool in = (bm & 0x80) != 0;
         const unsigned recipient = bm & 0x1F;
-        if (!in) {  // SET_CUR (1): data stage follows
+        if (!in) {
             if (recipient == 2 && (wvalue >> 8) == 1) g_dev.want_rate = 1;
             return;
         }
         std::uint8_t v[3] = {0, 0, 0};
         unsigned n = 0;
-        if (recipient == 2) {  // endpoint: sampling frequency
+        if (recipient == 2) {
             v[0] = static_cast<std::uint8_t>(g_dev.rate & 0xFF);
             v[1] = static_cast<std::uint8_t>((g_dev.rate >> 8) & 0xFF);
             v[2] = static_cast<std::uint8_t>((g_dev.rate >> 16) & 0xFF);
             n = 3;
-        } else {  // interface: feature unit 3, mute (1 byte) or volume (2 bytes)
+        } else {
             const unsigned cs = wvalue >> 8;
             n = cs == 1 ? 1u : 2u;
             if (cs == 2) {
-                // GET_CUR 0x81 = 0, GET_MIN 0x82 = -32 dB, GET_MAX 0x83 = 0 dB, GET_RES 0x84 = 1/256 dB steps
                 if (req == 0x82) { v[0] = 0x00; v[1] = 0xE0; }
                 else if (req == 0x84) { v[0] = 0x00; v[1] = 0x01; }
             }
@@ -285,7 +260,6 @@ void handle_setup(const std::uint8_t *s) {
     g_dev.stall = 1;
 }
 
-// ---- transfer descriptors ----
 enum Result { kPending, kDone };
 
 bool device_answers(unsigned fa) { return fa == g_dev.addr || (g_dev.has_pending && fa == g_dev.pending_addr); }
@@ -300,18 +274,18 @@ Result do_general_td(std::uint32_t td, unsigned fa, unsigned en, unsigned ed_dir
     (void)ed_dir;
     const bool rounding = (d0 & (1u << 18)) != 0;
     const std::uint32_t off = cbp & 0xFFFu, end = buffer_end(cbp, be);
-    const std::uint32_t len = cbp && end > off ? end - off : 0;  // at most two pages
+    const std::uint32_t len = cbp && end > off ? end - off : 0;
     if (!device_answers(fa)) {
-        finish_td(td, d0, 5);  // DeviceNotResponding
+        finish_td(td, d0, 5);
         halt = true;
         return kDone;
     }
-    if (en != 0) {  // the only other endpoint is isochronous
+    if (en != 0) {
         finish_td(td, d0, 4);
         halt = true;
         return kDone;
     }
-    if (dp == 0) {  // SETUP
+    if (dp == 0) {
         std::uint8_t s[8];
         dma_read(cbp, be, off, s, 8);
         handle_setup(s);
@@ -320,18 +294,18 @@ Result do_general_td(std::uint32_t td, unsigned fa, unsigned en, unsigned ed_dir
         return kDone;
     }
     if (g_dev.stall) {
-        finish_td(td, d0, 4);  // STALL
+        finish_td(td, d0, 4);
         halt = true;
         return kDone;
     }
-    if (dp == 2) {  // IN: data from the device (or the zero-length status stage)
+    if (dp == 2) {
         std::uint32_t n = g_dev.resp_len - g_dev.resp_pos;
         if (n > len) n = len;
         dma_write(cbp, be, off, g_dev.resp + g_dev.resp_pos, n);
         g_dev.resp_pos = static_cast<std::uint16_t>(g_dev.resp_pos + n);
         if (n < len && !rounding && len) {
             wr32(td + 4, page_addr(cbp, be, off + n));
-            finish_td(td, d0, 9);  // DataUnderrun
+            finish_td(td, d0, 9);
             halt = true;
             return kDone;
         }
@@ -339,7 +313,6 @@ Result do_general_td(std::uint32_t td, unsigned fa, unsigned en, unsigned ed_dir
         finish_td(td, d0, 0);
         return kDone;
     }
-    // OUT: data to the device (SET_CUR of the sampling frequency) or the status stage
     if (g_dev.want_rate && len >= 3 && len <= 4) {
         std::uint8_t hz[3];
         dma_read(cbp, be, off, hz, 3);
@@ -357,16 +330,15 @@ Result do_iso_td(std::uint32_t td, unsigned fa, unsigned en, unsigned ed_dir, bo
     const std::uint32_t d0 = rd32(td), bp0 = rd32(td + 4), be = rd32(td + 12);
     const unsigned sf = d0 & 0xFFFFu, fc = (d0 >> 24) & 7u;
     const unsigned delta = (g_hc.frame - sf) & 0xFFFFu;
-    if (delta > 0x7FFFu) return kPending;  // starts in a later frame
-    if (delta > fc) {                      // every frame of this TD has passed
+    if (delta > 0x7FFFu) return kPending;
+    if (delta > fc) {
         for (unsigned i = 0; i <= fc; ++i) {
             const std::uint16_t w = rd16(td + 16 + 2 * i);
-            if ((w >> 12) >= 0xE) wr16(td + 16 + 2 * i, static_cast<std::uint16_t>(0x9000));  // never reached: DataOverrun
+            if ((w >> 12) >= 0xE) wr16(td + 16 + 2 * i, static_cast<std::uint16_t>(0x9000));
         }
         finish_td(td, d0, 0);
         return kDone;
     }
-    // Bit 12 of an offset chooses the page. With both parts in one page it means nothing (a driver may leave it set with the "not accessed" code).
     const std::uint32_t mask = (bp0 ^ be) & ~0xFFFu ? 0x1FFFu : 0xFFFu;
     const std::uint32_t off = rd16(td + 16 + 2 * delta) & mask;
     const std::uint32_t end = delta < fc ? rd16(td + 16 + 2 * (delta + 1)) & mask : buffer_end(bp0, be);
@@ -376,12 +348,12 @@ Result do_iso_td(std::uint32_t td, unsigned fa, unsigned en, unsigned ed_dir, bo
         std::uint8_t pkt[256];
         const unsigned n = audio_packet(pkt, room > 200 ? 200 : room);
         dma_write(bp0, be, off, pkt, n);
-        psw = static_cast<std::uint16_t>(n);  // condition code 0 (no error) in bits 12 to 15
+        psw = static_cast<std::uint16_t>(n);
     } else {
-        psw = static_cast<std::uint16_t>(0x5000);  // DeviceNotResponding
+        psw = static_cast<std::uint16_t>(0x5000);
     }
     wr16(td + 16 + 2 * delta, psw);
-    if (delta < fc) return kPending;  // the next packet is for the next frame
+    if (delta < fc) return kPending;
     finish_td(td, d0, 0);
     return kDone;
 }
@@ -397,12 +369,12 @@ void retire(std::uint32_t ed, std::uint32_t td, std::uint32_t head_flags, bool h
 
 void process_ed(std::uint32_t ed) {
     const std::uint32_t d0 = rd32(ed);
-    if (d0 & (1u << 14)) return;  // skip
+    if (d0 & (1u << 14)) return;
     const unsigned fa = d0 & 0x7Fu, en = (d0 >> 7) & 0xFu, dir = (d0 >> 11) & 3u;
     const bool iso = (d0 & (1u << 15)) != 0;
     for (int n = 0; n < 16; ++n) {
         const std::uint32_t headp = rd32(ed + 8);
-        if (headp & 1u) return;  // halted
+        if (headp & 1u) return;
         const std::uint32_t td = headp & ~0xFu, tail = rd32(ed + 4) & ~0xFu;
         if (td == tail || td == 0) return;
         bool halt = false;
@@ -447,7 +419,6 @@ void frame_tick() {
     }
     process_frame();
     g_hc.next_at += kFrameCycles;
-    // Late frames (the game held interrupts off) are made up for one by one, but never more than 100 ms of them.
     if (const std::uint64_t now = kernel::now(); g_hc.next_at + 100 * kFrameCycles < now) g_hc.next_at = now;
     kernel::schedule(g_hc.next_at, kernel::Job{kernel::kJobUsbFrame, g_hc.gen});
 }
@@ -506,7 +477,6 @@ void step_frame() {
 
 void reset() {
     std::memset(g_stub, 0, sizeof g_stub);
-    // Without the converter too: a save state made with it may still hold one of these events.
     kernel::register_job(kernel::kJobUsbFrame, [](const kernel::Job &j) {
         if (switch_on() && j.a == g_hc.gen && g_hc.ticking) frame_tick();
     });
@@ -521,7 +491,6 @@ void reset() {
     hc_reset_regs();
     device_reset();
     g_hc.rh_status = 0;
-    // The converter is plugged into the first port before the console starts: connected, powered, "connect status changed" pending.
     g_hc.port[0] = kPortCcs | kPortPps | kPortCsc;
     g_hc.port[1] = kPortPps;
 }
@@ -567,7 +536,7 @@ std::uint32_t read(std::uint32_t a) {
     case 0x0F: v = g_hc.frame; break;
     case 0x10: v = g_hc.periodic_start; break;
     case 0x11: v = g_hc.ls_threshold; break;
-    case 0x12: v = 0x00000202u; break;  // two ports, no power switching
+    case 0x12: v = 0x00000202u; break;
     case 0x13: v = 0; break;
     case 0x14: v = g_hc.rh_status; break;
     case 0x15:
@@ -595,7 +564,7 @@ void write(std::uint32_t a, std::uint32_t v) {
         g_hc.control = v;
         const unsigned now = (v >> 6) & 3u;
         if (now == 2 && old != 2) {
-            if (g_hc.port[0] & kPortCsc) g_hc.int_status |= kIntRhsc;  // the plug-in the driver has not seen yet
+            if (g_hc.port[0] & kPortCsc) g_hc.int_status |= kIntRhsc;
             start_ticking();
             update_irq();
         }
@@ -646,14 +615,10 @@ void write(std::uint32_t a, std::uint32_t v) {
     }
 }
 
-// Save states. The registers of the unplugged controller are 0x18 words, and that is all a state holds without the converter, now as before it
-// existed. With the converter the same 0x18 words are the registers as the unplugged controller would hold them, but for two that no program can
-// read back (the first and the last), which say that the controller and the device follow. So each kind of state loads with and without the switch.
 namespace {
-constexpr std::uint32_t kStateMark = 0x4D425355u;  // "USBM"
+constexpr std::uint32_t kStateMark = 0x4D425355u;
 constexpr std::uint32_t kStateLayout = (1u << 16) | (sizeof(Hc) + sizeof(Dev));
 
-// A state may come from anybody: nothing in it may lead outside the device's own buffers.
 void check_loaded() {
     g_hc.frame &= 0xFFFFu;
     g_hc.hcca &= ~0xFFu;
@@ -664,8 +629,6 @@ void check_loaded() {
     g_dev.rate &= 0xFFFFFFu;
 }
 
-// A state made without the converter: the game's driver has set the controller up and found no device. It goes on with the driver's settings, and
-// the converter is plugged in now, as a player would do with the game running.
 void plug_into(const std::uint32_t (&regs)[0x18]) {
     const std::uint32_t gen = g_hc.gen;
     reset();
@@ -683,7 +646,7 @@ void plug_into(const std::uint32_t (&regs)[0x18]) {
 }
 
 void state(ps2::state::Stream &s) {
-    if (s.transient()) {  // run-ahead: the same process and the same switch
+    if (s.transient()) {
         s.pod(g_stub);
         s.pod(g_hc);
         s.pod(g_dev);
@@ -722,7 +685,7 @@ void state(ps2::state::Stream &s) {
         s.pod(dev);
         regs[0x00] = regs[0x17] = 0;
     }
-    if (!on) std::memcpy(g_stub, regs, sizeof g_stub);  // the converter of such a state is unplugged: the game hears nothing more from it
+    if (!on) std::memcpy(g_stub, regs, sizeof g_stub);
     else if (with_device) {
         g_hc = hc;
         g_dev = dev;

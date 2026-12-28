@@ -23,7 +23,6 @@ namespace fs = std::filesystem;
 
 int main(int argc, char **argv) {
 #ifdef _WIN32
-    // argv is in the ANSI code page and loses every character outside it: take the UTF-16 command line and use it as UTF-8
     std::vector<std::string> utf8_args;
     std::vector<char *> utf8_argv;
     int wide_argc = 0;
@@ -56,9 +55,6 @@ int main(int argc, char **argv) {
     }
     if (vu1_arg == "-" && vu0_arg.empty() && elf_arg.empty()) return usage();
     std::vector<ps2::vurecomp::Input> inputs;
-    // VU1: the key does not hold the address of the code, so a folder of recordings holds one program many times over (Killzone: a piece of
-    // code at hundreds of addresses, each its own file; 282,078 files of 16 KiB in one report). One copy of each program is kept while the
-    // folder is read, the earliest recorded, so that the memory is not the size of the folder.
     std::unordered_map<std::uint64_t, std::size_t> copy_of;
     const auto add_vu1 = [&](ps2::vurecomp::Input &&in) {
         if (const std::uint64_t k = ps2::vurecomp::input_key(in)) {
@@ -97,8 +93,6 @@ int main(int argc, char **argv) {
                 continue;
             }
             ps2::vurecomp::Input in{key, entry, std::vector<std::uint8_t>(bytes), unit};
-            // the recording order (Input::order). The file clock's count is signed and its epoch differs between libraries (libstdc++'s is in
-            // 2174, so every real time is negative there): moving the sign bit keeps the order for any count; 0 stays "unknown".
             std::error_code time_error;
             const auto written = fs::last_write_time(e.path(), time_error);
             if (!time_error) in.order = std::max<std::uint64_t>(static_cast<std::uint64_t>(written.time_since_epoch().count()) ^ (1ull << 63), 1);

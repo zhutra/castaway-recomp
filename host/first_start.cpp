@@ -1,10 +1,4 @@
-// First start of The Sims 2: Castaway: the player selects their disc image, and this window shows how castaway/first_start.sh builds the
-// game from it. "The Sims 2 Castaway.sh" opens it when there is no built game yet. From s2pets-recomp (tools/s2pets_setup.cpp, GPL-3.0,
-// github.com/zhutra/s2pets-recomp), here with SDL2 and the look of this game's settings panel (host/settings_panel.cpp).
-//   first_start <first_start.sh> <log file>
-// Exit code: 0 the game is ready, 2 closed by the player, 1 the window could not be opened.
-// On Windows this program is "The Sims 2 Castaway.exe" itself: it does what the two .sh files do, with castaway/first_start_windows.py for
-// the building, and starts the game.
+// From s2pets-recomp (tools/s2pets_setup.cpp, GPL-3.0, github.com/zhutra/s2pets-recomp).
 #include "file_browser.hpp"
 #include "pad_kind.hpp"
 #include "settings_panel.hpp"
@@ -39,7 +33,6 @@ using namespace settings_panel;
 constexpr const char *kTitle = "The Sims 2: Castaway";
 
 #ifdef _WIN32
-// One argument as CommandLineToArgvW and the C runtime read it.
 std::wstring quoted(const std::wstring &a) {
     std::wstring out = L"\"";
     std::size_t slashes = 0;
@@ -61,7 +54,6 @@ std::wstring command_line(const std::vector<std::string> &command) {
     return line;
 }
 
-// The build script. Its output is read line by line without waiting. It and all it starts end with this program (a job object).
 class Child {
 public:
     ~Child() { stop(); }
@@ -96,7 +88,6 @@ public:
         process_ = pi.hProcess;
         return true;
     }
-    // Calls line(text) for everything new; gives the exit code once the script has ended.
     template <class F> std::optional<int> poll(F &&line) {
         if (!process_) return std::nullopt;
         const bool ended = WaitForSingleObject(process_, 0) == WAIT_OBJECT_0;
@@ -137,7 +128,6 @@ private:
 };
 std::string start_error() { return "Windows error " + std::to_string(GetLastError()); }
 #else
-// The build script. Its output is read line by line without waiting.
 class Child {
 public:
     ~Child() { stop(); }
@@ -160,7 +150,6 @@ public:
         fcntl(from_, F_SETFL, O_NONBLOCK);
         return true;
     }
-    // Calls line(text) for everything new; gives the exit code once the script has ended.
     template <class F> std::optional<int> poll(F &&line) {
         if (pid_ <= 0) return std::nullopt;
         int status = 0;
@@ -179,7 +168,6 @@ public:
         pid_ = -1;
         return WIFEXITED(status) ? WEXITSTATUS(status) : 1;
     }
-    // The script passes this on to the tool it is running.
     void stop() {
         if (pid_ <= 0) return;
         kill(pid_, SIGTERM);
@@ -197,14 +185,11 @@ std::string start_error() { return std::strerror(errno); }
 #endif
 
 struct Step {
-    int from, to;  // percent of the whole
+    int from, to;
     const char *heading;
 };
-// Shares of the time measured on an ASUS ROG Ally.
 constexpr Step kSteps[] = {{0, 0, "Checking your disc image"}, {0, 2, "Copying the game's files from your disc image"}, {2, 3, "Translating the game for this computer"}, {3, 100, "Building the game"}};
 
-// For the tests only (PS2_FIRST_START_TEST, a file): "wait <ms>", "until <words in the heading>", "pad <SDL button name>", "stick <value>",
-// "key <SDL key name>", "click <x> <y>", "shot <file.bmp>", "quit". The controller is one of SDL's own virtual ones.
 class Script {
 public:
     void load(const char *file) {
@@ -256,17 +241,14 @@ private:
     SDL_Joystick *pad_ = nullptr;
 };
 
-// builder: the command that builds the game; a disc image is added as its last argument.
 int first_start(const std::vector<std::string> &builder, const std::string &log_path) {
     const auto env = ps2::os::env;
-    // like the game's window (host/window.cpp)
     if (!env("DISPLAY").empty() && env("SDL_VIDEODRIVER").empty() && env("SDL_VIDEO_DRIVER").empty()) SDL_SetHint(SDL_HINT_VIDEODRIVER, "x11,wayland");
     SDL_setenv("SDL_GAMECONTROLLER_ALLOW_STEAM_VIRTUAL_GAMEPAD", "1", 0);
     SDL_SetHint(SDL_HINT_VIDEO_ALLOW_SCREENSAVER, "1");
     const std::string test = env("PS2_FIRST_START_TEST");
     if (!test.empty()) SDL_SetHint(SDL_HINT_JOYSTICK_ALLOW_BACKGROUND_EVENTS, "1");
     if (SDL_Init(SDL_INIT_VIDEO | SDL_INIT_GAMECONTROLLER) != 0) return std::fprintf(stderr, "%s\n", SDL_GetError()), 1;
-    // Gaming Mode (gamescope sets this) shows everything full screen. On a desktop this is a normal window, as building the game takes a while.
     const bool gaming_mode = !env("GAMESCOPE_WAYLAND_DISPLAY").empty();
     SDL_Window *const window = SDL_CreateWindow(kTitle, SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED, 1280, 720,
                                                 static_cast<Uint32>(SDL_WINDOW_RESIZABLE | SDL_WINDOW_ALLOW_HIGHDPI | (gaming_mode ? SDL_WINDOW_FULLSCREEN_DESKTOP : 0)));
@@ -303,7 +285,6 @@ int first_start(const std::vector<std::string> &builder, const std::string &log_
         building = child.start(command);
         if (!building) error = "The build could not be started: " + start_error() + ".";
     };
-    // 0 is all there but the build, so no disc image is needed (the script says so with this argument)
     const auto is_copied = [&] {
         Child ask;
         std::vector<std::string> command = builder;
@@ -323,8 +304,8 @@ int first_start(const std::vector<std::string> &builder, const std::string &log_
     if (is_copied()) build("");
     else ask("Select your disc image");
 
-    SDL_JoystickID pad_used = -1;  // the controller used last; -1: keyboard and mouse
-    int held = 0, stick = 0;       // the direction held on the controller
+    SDL_JoystickID pad_used = -1;
+    int held = 0, stick = 0;
     Uint32 repeat_at = 0;
     const auto hold = [&](int to) {
         held = to;
@@ -337,7 +318,7 @@ int first_start(const std::vector<std::string> &builder, const std::string &log_
     };
     const auto back = [&] {
         if (browser.is_open()) browser.back();
-        else if (!building) quit = true;  // (not while it builds, so that no slip of the finger stops it)
+        else if (!building) quit = true;
     };
 
     SDL_Texture *texture = nullptr;
@@ -347,7 +328,6 @@ int first_start(const std::vector<std::string> &builder, const std::string &log_
     FileHits file_hits;
     Picture picture;
     std::string drawn;
-    // a controller that is there already is what most will use here
     bool pads_seen = false;
     while (!quit && !ready) {
         const auto ended = child.poll([&](const std::string &line) {
@@ -370,7 +350,6 @@ int first_start(const std::vector<std::string> &builder, const std::string &log_
         }
         if (!building && !ready && !error.empty()) {
             const bool copied = is_copied();
-            // about the disc image: say again which one it has to be; about the build: where the details are
             if (step <= 1 && !copied) ask(std::exchange(error, {}));
             else ask(std::exchange(error, {}), "Details: " + log_path, "");
             if (copied) page.button = "Try again";
@@ -393,7 +372,6 @@ int first_start(const std::vector<std::string> &builder, const std::string &log_
         if (browser.is_open()) hints = {{keyboard ? std::vector<std::string>{"key-up", "key-down"} : std::vector<std::string>{"dpad"}, "Choose"}, {yes, "Open"}, {no, "Back"}};
         else if (!page.button.empty()) hints = {{yes, page.button}, {no, "Close"}};
 
-        // drawn again only when something is another
         std::ostringstream now;
         now << w << ' ' << h << ' ' << mouse_x << ' ' << mouse_y << ' ' << keyboard << playstation << page.heading << page.text << page.percent << page.button << browser.is_open();
         const Files files = browser.is_open() ? browser.view() : Files{};
@@ -413,7 +391,7 @@ int first_start(const std::vector<std::string> &builder, const std::string &log_
         SDL_RenderPresent(renderer);
         tester.step(window, browser.is_open() ? "Files" : page.heading, picture);
 
-        if (held != 0 && browser.is_open() && SDL_TICKS_PASSED(SDL_GetTicks(), repeat_at)) {  // a direction that is held goes on by itself
+        if (held != 0 && browser.is_open() && SDL_TICKS_PASSED(SDL_GetTicks(), repeat_at)) {
             browser.move(held);
             repeat_at = SDL_GetTicks() + 70;
         }
@@ -454,7 +432,6 @@ int first_start(const std::vector<std::string> &builder, const std::string &log_
                 break;
             }
             case SDL_CONTROLLERBUTTONDOWN: {
-                // Steam can show one controller twice, as itself and as its own virtual one
                 static SDL_ControllerButtonEvent last{};
                 const bool twice = last.button == e.cbutton.button && last.which != e.cbutton.which && e.cbutton.timestamp - last.timestamp < 50;
                 last = e.cbutton;
@@ -486,13 +463,12 @@ int first_start(const std::vector<std::string> &builder, const std::string &log_
     SDL_Quit();
     return ready ? 0 : 2;
 }
-}  // namespace
+}
 
 #ifdef _WIN32
 namespace {
 void say(const std::string &text) { MessageBoxW(nullptr, ps2::os::path(text).c_str(), L"The Sims 2: Castaway", MB_OK | MB_ICONINFORMATION); }
 
-// Runs a program without a window and waits for it.
 int run(const std::vector<std::string> &command) {
     Child child;
     if (!child.start(command)) return -1;
@@ -506,7 +482,7 @@ std::string first_line(const std::filesystem::path &file) {
     std::getline(in, line);
     return line;
 }
-}  // namespace
+}
 
 int WINAPI WinMain(HINSTANCE, HINSTANCE, LPSTR, int) {
     std::vector<std::string> options;
@@ -515,7 +491,6 @@ int WINAPI WinMain(HINSTANCE, HINSTANCE, LPSTR, int) {
         for (int i = 1; i < count; ++i) options.push_back(ps2::os::utf8(std::filesystem::path(wide[i])));
         LocalFree(wide);
     }
-    // Steam on Linux sets this for its own programs; under Proton no window would open with it.
     SetEnvironmentVariableW(L"SDL_VIDEODRIVER", nullptr);
     SDL_SetHintWithPriority(SDL_HINT_VIDEODRIVER, "windows", SDL_HINT_OVERRIDE);
     std::wstring self(32768, L'\0');
@@ -556,7 +531,6 @@ int WINAPI WinMain(HINSTANCE, HINSTANCE, LPSTR, int) {
     SetEnvironmentVariableW(L"PS2_WINDOW_TITLE", L"The Sims 2: Castaway");
     SetEnvironmentVariableW(L"PS2_KEYS", (play / "keys.ini").c_str());
     SetEnvironmentVariableW(L"PS2_FIRST_KEYS", (root / "castaway" / "first_keys.ini").c_str());
-    // for graphics programs it meets for the first time
     SetEnvironmentVariableW(L"PS2_VU_CXX", (root / "tools" / "castaway" / "compiler" / "bin" / "clang++.exe").c_str());
     SetEnvironmentVariableW(L"PS2_TEX_PACK", (game / "buttons").c_str());
     if (!given.empty()) {
@@ -564,7 +538,6 @@ int WINAPI WinMain(HINSTANCE, HINSTANCE, LPSTR, int) {
         SetEnvironmentVariableW(L"PS2_VU_LIVE", (data / "cache" / "vu1-live").c_str());
         SetEnvironmentVariableW(L"PS2_IOP_LIVE", (data / "cache" / "iop-live").c_str());
     }
-    // shaderc_shared.dll, for Vulkan
     SetEnvironmentVariableW(L"PATH", ((root / "tools" / "castaway" / "lib").wstring() + L";" + variable(L"PATH")).c_str());
     std::vector<std::string> command{text(runner), text(game / "patched" / "SLUS_216.64"), "--disc", text(game / "disc.iso")};
     if (std::find(options.begin(), options.end(), "--window") == options.end()) command.insert(command.end(), {"--window", "--fullscreen"});
@@ -576,7 +549,6 @@ int WINAPI WinMain(HINSTANCE, HINSTANCE, LPSTR, int) {
     PROCESS_INFORMATION pi{};
     std::wstring line = command_line(command);
     if (!CreateProcessW(runner.c_str(), line.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, root.c_str(), &si, &pi)) return say("The game could not be started: " + start_error() + "."), 1;
-    // Steam and the taskbar see the game as long as this program runs
     WaitForSingleObject(pi.hProcess, INFINITE);
     DWORD code = 0;
     GetExitCodeProcess(pi.hProcess, &code);

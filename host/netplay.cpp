@@ -30,7 +30,7 @@ constexpr std::array<std::uint8_t, 8> kMagic{'P', 'S', '2', 'R', 'N', 'P', '0', 
 constexpr std::uint8_t kVersion = 3;
 constexpr std::uint8_t kHello = 1, kWelcome = 2, kReady = 3, kStart = 4, kReject = 5, kInput = 6, kAck = 7, kDigest = 8;
 constexpr std::size_t kControlSize = 36, kInputHeaderSize = 16, kInputEntrySize = 17, kRedundancy = 8;
-constexpr std::size_t kMaxPacket = kInputHeaderSize + kRedundancy * kInputEntrySize;  // the longest message of this protocol
+constexpr std::size_t kMaxPacket = kInputHeaderSize + kRedundancy * kInputEntrySize;
 constexpr auto kHandshakeRetry = std::chrono::milliseconds(300);
 constexpr auto kHandshakeTimeout = std::chrono::seconds(45);
 constexpr std::array<std::uint8_t, 8> kLobbyMagic{'P', 'S', '2', 'L', 'B', 'R', '0', '2'};
@@ -112,8 +112,6 @@ bool valid_lobby_query(const std::uint8_t *data, std::size_t size, const std::st
         if ((data[10] != 0) != pal || game_size == 0 || game_size > 120) return false;
         return std::string(reinterpret_cast<const char *>(data + 16), game_size) == game_id;
     }
-    // Version 2 is a global query. Game id and region are intentionally wildcarded;
-    // the browser filters the complete session advertisements locally.
     return query_version == kGlobalLobbyVersion && data[10] == 0xFF && game_size == 0;
 }
 std::vector<std::uint8_t> make_lobby_advert(const std::string &game_id, const std::string &title,
@@ -146,7 +144,7 @@ std::vector<std::uint8_t> make_lobby_advert(const std::string &game_id, const st
     return packet;
 }
 
-}  // namespace
+}
 
 struct NetplaySession::Impl {
     struct Inbound {
@@ -159,7 +157,7 @@ struct NetplaySession::Impl {
     std::optional<librats::PeerId> requested_peer;
     mutable std::mutex inbox_mutex;
     std::deque<Inbound> inbox;
-    std::optional<librats::PeerId> only;  // the other player, once there is one (guarded by inbox_mutex)
+    std::optional<librats::PeerId> only;
     std::atomic<bool> overflow{false};
     std::map<std::uint64_t, std::uint64_t> digests;
     std::function<void()> pump;
@@ -177,8 +175,6 @@ struct NetplaySession::Impl {
     std::string game_id;
     std::map<std::uint64_t, NetplayPad> local_inputs, remote_inputs, used_remote;
 
-    // Everybody who is connected can send here, strangers from the session list too: nothing long is stored, and nothing from
-    // anybody else once the other player is known, so that a third party can neither fill the memory nor end the game.
     void queue(const librats::PeerId &source, librats::ByteView bytes) {
         if (bytes.size() > kMaxPacket) return;
         std::lock_guard<std::mutex> lock(inbox_mutex);
@@ -338,7 +334,6 @@ struct NetplaySession::Impl {
             put_u64(entry, samples[i].first);
             encode_pad(entry + 8, samples[i].second);
         }
-        // Default delivery is reliable. Live packets expire during ordinary stalls.
         return send_to(*peer, packet.data(), packet.size());
     }
 };
@@ -385,8 +380,6 @@ bool NetplaySession::open(Role role, const std::string &address, std::uint16_t p
     p.advertise_lobby.store(advertise, std::memory_order_release);
 
     p.node = std::make_unique<librats::Node>(config);
-    // A direct host:port connection must not get confused with unrelated peers
-    // discovered in the public DHT. PeerId joins and hosts use DHT + mDNS.
     if (use_discovery) {
         librats::DhtDiscovery::Config dht;
         dht.data_dir = config.data_dir;
@@ -405,8 +398,6 @@ bool NetplaySession::open(Role role, const std::string &address, std::uint16_t p
         std::vector<std::uint8_t> response;
         {
             std::lock_guard<std::mutex> lock(p.lobby_advert_mutex);
-            // Legacy clients only understand waiting rooms. New clients also receive
-            // full sessions, which remain visible in the global session browser.
             if (query_version == kLegacyLobbyVersion) {
                 if (p.lobby_session_in_progress.load(std::memory_order_acquire)) return;
                 response = p.lobby_advert_legacy;
@@ -469,7 +460,7 @@ bool NetplaySession::open(Role role, const std::string &address, std::uint16_t p
                 }
                 const auto id = message.peer.to_hex();
                 if (id == rejected || !approve_peer || !approve_peer(id)) {
-                    rejected = id;  // suppress duplicate Hello retries
+                    rejected = id;
                     p.send_control_to(message.peer, kReject, 0, 3);
                     continue;
                 }
@@ -500,7 +491,6 @@ bool NetplaySession::open(Role role, const std::string &address, std::uint16_t p
             }
             if (p.peer && std::chrono::steady_clock::now() >= next_retry) {
                 if (!p.send_control(kHello, game_id_hash(game_id))) {
-                    // A not-yet-established connection or transient queue state is retried below.
                 }
                 next_retry = std::chrono::steady_clock::now() + kHandshakeRetry;
             }
@@ -574,7 +564,6 @@ bool NetplaySession::verify_initial_state(std::uint64_t state_hash, std::string 
         for (const auto &message : p.take_inbox()) {
             if (message.peer != *p.peer) continue;
             const auto &packet = message.bytes;
-            // The first sample can share the same receive batch as the start ACK.
             if (packet.size() >= kInputHeaderSize && valid_packet(packet.data(), packet.size()) && packet[8] == kInput) {
                 p.queue(message.peer, librats::ByteView(packet));
                 continue;
@@ -702,4 +691,4 @@ bool NetplaySession::check(std::uint64_t frame, std::uint64_t digest, std::strin
 
 void NetplaySession::close() { if (impl_) impl_->reset(); }
 
-}  // namespace ps2::host
+}

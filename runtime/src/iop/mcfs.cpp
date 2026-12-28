@@ -19,10 +19,10 @@ namespace ps2::iop::mcfs {
 
 namespace {
 
-constexpr char kMagic[] = "Sony PS2 Memory Card Format ";   // 28 bytes, the start of the superblock in page 0 [mymc]
+constexpr char kMagic[] = "Sony PS2 Memory Card Format ";
 constexpr std::uint32_t kEntryBytes = 512;
 constexpr std::uint32_t kInUse = 0x80000000u, kChainEnd = 0xFFFFFFFFu;
-constexpr std::uint32_t kIndirectSlots = 32;                 // the superblock's indirect FAT list [mymc] pack_superblock
+constexpr std::uint32_t kIndirectSlots = 32;
 
 std::uint16_t u16(const std::uint8_t *p) { return static_cast<std::uint16_t>(p[0] | p[1] << 8); }
 std::uint32_t u32(const std::uint8_t *p) { return static_cast<std::uint32_t>(p[0] | p[1] << 8 | p[2] << 16 | static_cast<std::uint32_t>(p[3]) << 24); }
@@ -30,7 +30,6 @@ std::string num(std::uint64_t n) { return std::to_string(n); }
 
 std::string join(const std::string &folder, const std::string &name) { return folder == "/" ? "/" + name : folder + "/" + name; }
 
-// the names of a path, '/' between them; empty names (a leading, doubled or trailing '/') are dropped [mymc] pathname_split
 std::vector<std::string> split(const std::string &path) {
     std::vector<std::string> out;
     std::string name;
@@ -49,10 +48,6 @@ Card::Card(const std::uint8_t *data, std::size_t size) : data_(data) {
         problem_ = "too short for a memory card (" + num(size) + " bytes; its first page alone has 512)";
         return;
     }
-    // The superblock is in page 0's data bytes, the same place in both layouts. Its fields, in [mymc] pack_superblock's order
-    // ("<28s12sHHHHLLLLLL8x128s128sbbxx"): magic, version, page size, pages per cluster, pages per erase block, a word, clusters on
-    // the card, the first allocatable cluster, the number of allocatable clusters, the top folder's cluster, the two backup blocks,
-    // 8 unused bytes, the indirect FAT list (32 words), the bad block list (32 words), card type and flags.
     if (std::memcmp(data, kMagic, sizeof kMagic - 1) != 0) {
         problem_ = "not a formatted card: its first page does not start with \"Sony PS2 Memory Card Format\"";
         return;
@@ -73,7 +68,6 @@ Card::Card(const std::uint8_t *data, std::size_t size) : data_(data) {
         return;
     }
     cluster_ = page_ * pages_per_cluster_;
-    // The image holds every page of the card, with its spare bytes or without them.
     const std::uint64_t pages = std::uint64_t{clusters_} * pages_per_cluster_, spare = page_ / 32;
     if (clusters_ && size == pages * (page_ + spare)) stride_ = page_ + static_cast<std::uint32_t>(spare);
     else if (clusters_ && size == pages * page_) stride_ = page_;
@@ -97,7 +91,6 @@ Card::Card(const std::uint8_t *data, std::size_t size) : data_(data) {
         problem_ = "its " + num(alloc_end_) + " allocatable clusters need more FAT than the superblock's indirect list can reach";
         return;
     }
-    // The top folder must be readable: its "." entry gives its entry count [nr].
     std::vector<Entry> top;
     std::string why;
     if (!entries(Folder{root_, word(alloc_offset_ + root_, 1), "/"}, top, why)) problem_ = why;
@@ -113,8 +106,6 @@ void Card::copy_cluster(std::uint32_t cluster, std::uint8_t *out) const {
         std::memcpy(out + std::size_t{p} * page_, data_ + (std::uint64_t{cluster} * pages_per_cluster_ + p) * stride_, page_);
 }
 
-// The FAT entry of allocatable cluster n. The FAT's clusters are listed by the indirect FAT, whose clusters the superblock lists;
-// both kinds are absolute cluster numbers in the table area before the first allocatable cluster [mymc] read_fat_cluster, read_fat; [nr].
 bool Card::fat(std::uint32_t n, std::uint32_t &entry, std::string &why) const {
     const std::uint32_t per = cluster_ / 4, fat_index = n / per, slot = fat_index / per;
     const std::uint32_t indirect = indirect_[slot];
@@ -133,8 +124,6 @@ bool Card::fat(std::uint32_t n, std::uint32_t &entry, std::string &why) const {
     return true;
 }
 
-// `bytes` from the chain that starts at allocatable cluster `first`: as many clusters as the bytes need, each one in use in the FAT,
-// none twice; what the last needed cluster's entry says next is not looked at [mymc] fat_chain; [nr].
 bool Card::chain(std::uint32_t first, std::uint64_t bytes, const std::string &what, std::vector<std::uint8_t> &out, std::string &why) const {
     out.clear();
     const std::uint64_t need = (bytes + cluster_ - 1) / cluster_;
@@ -177,8 +166,6 @@ bool Card::chain(std::uint32_t first, std::uint64_t bytes, const std::string &wh
     return true;
 }
 
-// Every entry of a folder, deleted ones too. An entry, [mymc] ps2mc_dir.py _dirent_fmt ("<HHL8sLL8sL28x448s"): mode, a half word,
-// length, created, first cluster, its index in the parent, modified, attributes, 28 unused bytes, the name (up to its first 0).
 bool Card::entries(const Folder &folder, std::vector<Entry> &out, std::string &why) const {
     out.clear();
     if (folder.count < 2) {
@@ -210,9 +197,6 @@ bool Card::entries(const Folder &folder, std::vector<Entry> &out, std::string &w
     return true;
 }
 
-// Follows `path` from the top folder [mymc] path_search: "." stays, ".." goes up (the top folder's parent is itself), every other name
-// must be an existing entry of the folder reached so far, and only the last one may be a file. `folder` is the folder the path names
-// (or, for a file, the folder that holds it); `entry` the entry of the last name; `top` says the path names the top folder.
 bool Card::walk(const std::string &path, Folder &folder, Entry &entry, bool &top, std::string &why) const {
     struct Step {
         Folder folder;
@@ -265,7 +249,7 @@ bool Card::read(const std::string &path, std::vector<std::uint8_t> &out, std::st
     bool top = false;
     if (!walk(path, folder, entry, top, why)) return false;
     if (top || entry.folder()) {
-        why = folder.path + " is a folder, not a file";   // for a folder, walk gives the folder itself
+        why = folder.path + " is a folder, not a file";
         return false;
     }
     return chain(entry.cluster, entry.length, "file " + join(folder.path, entry.name), out, why);

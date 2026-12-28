@@ -35,7 +35,6 @@
 #include <cstdlib>
 #include <cstring>
 
-// The depth round trip's copy of a depth target, the size of the target's texture, so that it is read at the same samples.
 struct TripCopy
 {
 	GSTexture* texture = nullptr;
@@ -43,17 +42,15 @@ struct TripCopy
 	float scale = 1.0f;
 	GSVector2i size = {};
 	GSVector4i rect = {};
-	u32 bp = 0, bw = 0, psm = 0; // the download's
+	u32 bp = 0, bw = 0, psm = 0;
 	u32 target_psm = 0;
-	u32 mask = 0;          // the bits of a 32-bit pixel the target holds; the others come from local memory
-	std::vector<u8> under; // the download's pixels in local memory, when mask leaves some out
+	u32 mask = 0;
+	std::vector<u8> under;
 };
 
-// A friend of PCSX2's GSState, GSClut and GSTextureCache (pcsx2-gs/CHANGES.txt): what its own states leave out, and the depth
-// round trip.
 struct PS2GSStateAccess
 {
-	struct Strips; // strips.hpp
+	struct Strips;
 	struct Extent;
 	struct Sum;
 
@@ -61,8 +58,6 @@ struct PS2GSStateAccess
 
 	static u32 psm_of(const Target& t) { return t.m_32_bits_fmt && t.m_TEX0.PSM > PSMZ24 ? static_cast<u32>(PSMZ32) : t.m_TEX0.PSM; }
 
-	// The one depth target that holds this rectangle, at the same address, width and format. Null when there is none, or when more than
-	// one thing on the card lies on that memory: then the normal way sorts it out. `write`: pictures count too.
 	static Target* depth_target(u32 bp, u32 bw, u32 psm, const GSVector4i& r, bool write)
 	{
 		Target* found = nullptr;
@@ -115,8 +110,6 @@ struct PS2GSStateAccess
 		g_gs_device->StretchRectAuto(from, px / GSVector4(from->GetSize()).xyxy(), to, px, Nearest);
 	}
 
-	// Instead of InitReadFIFO and ReadFIFO. Only when those would take every pixel from the target (it has been drawn all over since the
-	// last download): what PCSX2 takes from local memory stays its own business.
 	static bool trip_save(GSState& g, TripCopy& c, GIFRegBITBLTBUF buf, GIFRegTRXPOS pos, GIFRegTRXREG reg, u32 bytes)
 	{
 		c.ready = false;
@@ -129,7 +122,7 @@ struct PS2GSStateAccess
 			return false;
 		const GSVector4i r(pos.SSAX, pos.SSAY, pos.SSAX + reg.RRW, pos.SSAY + reg.RRH);
 		const u32 bp = buf.SBP, bw = buf.SBW, psm = buf.SPSM;
-		g.CheckWriteOverlap(false, true); // draws what is still waiting, as a download does
+		g.CheckWriteOverlap(false, true);
 		Target* t = depth_target(bp, bw, psm, r, false);
 		if (!t || GSLocalMemory::m_psm[psm].info.bn(r.z - 1, r.w - 1, bp, bw) > t->m_end_block || !r.rintersect(t->m_drawn_since_read).eq(r))
 			return false;
@@ -160,7 +153,6 @@ struct PS2GSStateAccess
 		return true;
 	}
 
-	// As GSTextureCache::Read, from the copy into the download's bytes instead of local memory.
 	static bool trip_read(const TripCopy& c, u8* out, u32 bytes)
 	{
 		const int w = c.rect.width(), h = c.rect.height();
@@ -196,7 +188,6 @@ struct PS2GSStateAccess
 		return true;
 	}
 
-	// Instead of GSState::Write with the whole image. Local memory keeps its old depth, as after a draw: the target counts as drawn.
 	static bool trip_restore(GSState& g, const TripCopy& c, GIFPath& path, u32 qwc)
 	{
 		auto& tr = g.m_tr;
@@ -213,7 +204,6 @@ struct PS2GSStateAccess
 		const u32 bytes = qwc * 16;
 		if (c.mask != ~0u)
 		{
-			// the bits the target does not hold: only while local memory still has those of the download
 			if (c.target_psm != PSMZ24 || c.mask != 0x00FFFFFFu || !t->m_valid_rgb)
 				return false;
 			const std::vector<u8> now = in_memory(g, c.bp, c.bw, c.psm, r, bytes);
@@ -227,7 +217,6 @@ struct PS2GSStateAccess
 			tr.total = 0;
 			return false;
 		}
-		// what InvalidateVideoMem does for a write, but for the target, which gets the depth itself
 		g_texture_cache->InvalidateVideoMem(g.m_mem.GetOffset(c.bp, c.bw, c.psm), r, false);
 		if (g_texture_cache->GetTemporaryZ() && g_texture_cache->GetTemporaryZInfo().ZBP == c.bp)
 			g_texture_cache->InvalidateTemporaryZ();
@@ -246,7 +235,6 @@ struct PS2GSStateAccess
 		return true;
 	}
 
-	// The shape and the image pieces that still wait would go to the graphics card.
 	static void forget_waiting(GSState& g)
 	{
 		g.m_index->tail = 0;
@@ -261,8 +249,6 @@ struct PS2GSStateAccess
 		c.ready = false;
 	}
 
-	// The buffers pictures are read back through. PCSX2 keeps them when it opens a new device after a loss, but they belong to the old one: a single one
-	// kept a lost Direct3D 11 device alive with all its memory while the classic renderer started.
 	static void downloads_free(GSTextureCache& tc)
 	{
 		tc.m_color_download_texture.reset();
@@ -275,13 +261,11 @@ struct PS2GSStateAccess
 
 	static bool indexed(u64 tex0) { return ((tex0 >> 20) & 7) == 3 || ((tex0 >> 20) & 7) == 4; }
 
-	// The colour table. PCSX2 keeps 512 halves: a 32-bit colour's low half at its number, the high half 256 further on; a 16-bit one at
-	// CSA * 16 + its number. Ours (State::clut) has a word for each colour, where the painter's textures look for it.
 	template <typename Copy>
 	static void each_colour16(const State& s, Copy copy)
 	{
 		const int now = (s.prim >> 9) & 1;
-		for (const int i : {1 - now, now}) // the one in use last, so that it wins
+		for (const int i : {1 - now, now})
 		{
 			const u64 tex0 = s.ctx[i].tex0;
 			const u32 format = (tex0 >> 51) & 0xF, csa = (tex0 >> 56) & 0x1F;
@@ -313,7 +297,7 @@ struct PS2GSStateAccess
 
 	static void clut_out(const GSClut& c, State& s, Extras& e)
 	{
-		e.clut = !c.m_current_gpu_clut; // a table drawn on the graphics card is read from memory again
+		e.clut = !c.m_current_gpu_clut;
 		for (u32 i = 0; i < 256; i++)
 			s.clut[i] = c.m_clut[i] | static_cast<u32>(c.m_clut[i + 256]) << 16;
 		std::fill(s.clut + 256, s.clut + 512, 0u);
@@ -322,7 +306,6 @@ struct PS2GSStateAccess
 			e.clut_cbp[i] = c.m_CBP[i];
 	}
 
-	// The vertices that wait for the rest of their shape, as GSState::FlushPrim tells them.
 	static void vertices_out(const GSState& g, State& s)
 	{
 		const auto& v = *g.m_vertex;
@@ -354,7 +337,6 @@ struct PS2GSStateAccess
 		}
 	}
 
-	// In as a packet of its own: too few for a shape, so nothing is drawn. TEX0 first (loading no colours): it works out MIPTBP1 (TEX1.MTBA).
 	static void vertices_in(GSState& g, const State& s)
 	{
 		alignas(16) u64 p[32][2];
@@ -422,7 +404,7 @@ struct PS2GSStateAccess
 		if (t.write)
 		{
 			int len = 16;
-			t.Update(t.w, t.h, bits, len); // sets the size
+			t.Update(t.w, t.h, bits, len);
 			t.start = std::min(whole, t.total);
 			t.end = std::min<int>(whole + static_cast<int>(e.part_bytes), t.total);
 			std::copy_n(e.part, t.end - t.start, t.buff + t.start);
@@ -431,7 +413,7 @@ struct PS2GSStateAccess
 			return;
 		}
 		alignas(16) u8 none[16];
-		g.InitReadFIFO(none, 16); // the whole rectangle is read at once, then handed out in pieces
+		g.InitReadFIFO(none, 16);
 		t.end = std::clamp(whole - static_cast<int>(e.part_bytes), 0, t.total);
 	}
 };
@@ -442,12 +424,11 @@ namespace ps2::gs::pcsx2 {
 
 namespace {
 
-// The renderer's view of the privileged registers: what the last vertical blank in the queue brought, not what the game has written since.
 alignas(64) u8 g_registers[0x2000];
 u64 g_reads = 0;
 double g_chip_ms = 0.0, g_chip_told = 0.0;
 bool g_windowed = false;
-Pcsx2Config::GSOptions g_plain; // the settings without the fixes for this game: some count only above 1x, so a new scale starts from here
+Pcsx2Config::GSOptions g_plain;
 FixSettings g_fixes;
 
 void set_fixes(Pcsx2Config::GSOptions& gs)
@@ -461,7 +442,6 @@ void set_fixes(Pcsx2Config::GSOptions& gs)
 	}
 }
 
-// The graphics device is lost: the runner changes to its own renderer, at the place where the F1 menu's switch would.
 void (*g_tell_lost)(const char* why, void (*stays)(const char* why)) = nullptr;
 
 void on_loss(const char* why)
@@ -472,10 +452,8 @@ void on_loss(const char* why)
 	g_tell_lost(why, refuse_loss);
 }
 
-// The depth copies and the read-back buffers belong to the device that goes; kept, they would be used on the next one.
 void on_closing();
 
-// The folder of the texture pack, or nothing: not set, "0", or not there.
 std::string pack_folder()
 {
 	std::string pack;
@@ -497,7 +475,6 @@ std::string pack_folder()
 	return pack;
 }
 
-// The set of the pack's pictures that is shown (ps2/video.hpp), or the pack itself when that set has no folder.
 int g_pack_set = 0;
 std::string pack_set_folder(const std::string& pack, int set)
 {
@@ -505,7 +482,6 @@ std::string pack_set_folder(const std::string& pack, int set)
 	return FileSystem::DirectoryExists(folder.c_str()) ? folder : pack;
 }
 
-// The pack on or off while the game runs. The rest stays as it is, the resolution chosen in the menu included.
 void switch_pack(bool on)
 {
 	g_plain.LoadTextureReplacements = on;
@@ -519,7 +495,6 @@ void switch_pack(bool on)
 	GSUpdateConfig(next);
 }
 
-// What the window asked for since the last picture: another set, on or off.
 void follow_pack()
 {
 	if (!ps2::tex_pack_loaded())
@@ -530,14 +505,13 @@ void follow_pack()
 	{
 		g_pack_set = set;
 		if (g_plain.LoadTextureReplacements)
-			switch_pack(false); // the folder is only read when the pack goes on
+			switch_pack(false);
 		GSTextureReplacements::SetExplicitDirectory(pack_set_folder(pack_folder(), set));
 	}
 	if (on != g_plain.LoadTextureReplacements)
 		switch_pack(on);
 }
 
-// PS2_GS_STRIPS=0: every register through PCSX2's own handlers, as before (strips.hpp).
 bool g_own_strips = [] {
 	const char* e = std::getenv("PS2_GS_STRIPS");
 	return !e || std::strcmp(e, "0") != 0;
@@ -554,20 +528,15 @@ bool open(const BackendOptions& options)
 	set_loss_calls(options.lost ? on_loss : nullptr, on_closing);
 	EmuConfig.GS.UpscaleMultiplier = options.scale;
 	EmuConfig.GS.AspectRatio = options.widescreen ? AspectRatioType::R16_9 : AspectRatioType::R4_3;
-	EmuConfig.CurrentAspectRatio = EmuConfig.GS.AspectRatio; // the one the present reads
+	EmuConfig.CurrentAspectRatio = EmuConfig.GS.AspectRatio;
 	EmuConfig.GS.FXAA = false;
-	// PS2_NO_DEINTERLACE (as for the other renderers): each field as it is, without the half-height field's offset of one line on
-	// alternate fields. A game patched to draw every field at the same place (a progressive or 60 fps patch) would otherwise jump by a
-	// line from one picture to the next. PS2_GS_FIXES "deinterlace=n" still sets another mode.
 	if (std::getenv("PS2_NO_DEINTERLACE"))
 		EmuConfig.GS.InterlaceMode = GSInterlaceMode::Off;
-	// The texture pack (PS2_TEX_PACK): PCSX2's loader reads the chosen folder itself. It is opened switched on, so that what it finds is known.
 	const std::string pack = pack_folder();
 	g_pack_set = ps2::tex_pack_set();
 	GSTextureReplacements::SetExplicitDirectory(pack.empty() ? pack : pack_set_folder(pack, g_pack_set));
 	EmuConfig.GS.LoadTextureReplacements = !pack.empty();
 	ps2::set_tex_pack_loaded(false);
-	// the fixes for this game: PCSX2's list (PS2_GS_LIST=0 leaves it out), then what the player sets
 	const char* list = std::getenv("PS2_GS_LIST");
 	g_fixes = {VMManager::GetDiscSerial(), !list || std::strcmp(list, "0") != 0, options.blending, options.fixes};
 	g_plain = EmuConfig.GS;
@@ -580,16 +549,16 @@ bool open(const BackendOptions& options)
 	if (!pack.empty())
 	{
 		const u32 files = GSTextureReplacements::GetReplacementFileCount();
-		const std::string shown(Path::GetFileName(pack)); // the last folder only: a path can hold the player's name, and this log goes into reports
+		const std::string shown(Path::GetFileName(pack));
 		if (files)
 			std::fprintf(stderr, "[gs] texture pack: %u replacements in %s\n", files, shown.c_str());
 		else
 			std::fprintf(stderr, "[gs] texture pack: no .dds or .png replacements in %s\n", shown.c_str());
 		ps2::set_tex_pack_loaded(files != 0);
-		if (!files || !ps2::tex_pack_on()) // nothing to draw, or switched off in the menu before this renderer took over
+		if (!files || !ps2::tex_pack_on())
 			switch_pack(false);
 	}
-	if ((options.stats || g_windowed) && !g_gs_device->SetGPUTimingEnabled(true)) // the window's title shows it
+	if ((options.stats || g_windowed) && !g_gs_device->SetGPUTimingEnabled(true))
 		std::fprintf(stderr, "[gs] this renderer cannot measure the graphics chip's time\n");
 #ifdef _WIN32
 	open_chip_clock();
@@ -602,13 +571,8 @@ struct alignas(16) Quad
 	u64 half[2];
 };
 
-// Path 1 goes to the fourth reader, the one without PCSX2's special rules for VU1 memory (it stops at the first EOP and drops a packet
-// that a message does not end): our messages hold exactly what was kicked, and a packet that wraps round VU1's memory comes in two.
 constexpr int kReader[4] = {3, 3, 1, 2};
 
-// PS2_GS_GUARD=1, for tests: every message is read from the end of a buffer with a page behind it that nobody may
-// read, so a read past the message's end stops the program at once, and not only where no memory happens to follow. At the end it says how
-// many messages ended inside a loop of a PACKED tag, and how many of those in the tag's last loop.
 struct Guard
 {
 	static constexpr std::size_t kPage = 0x10000;
@@ -623,7 +587,7 @@ struct Guard
 
 	const u8* at_the_end(const u8* data, std::size_t bytes)
 	{
-		if (bytes > room) // a smaller buffer from before stays as it is
+		if (bytes > room)
 		{
 			room = std::max<std::size_t>(std::bit_ceil(bytes), 1 << 22);
 			memory = static_cast<u8*>(_aligned_malloc(room + kPage, kPage));
@@ -663,7 +627,6 @@ void transfer(int path, const std::uint8_t* data, std::uint32_t qwc)
 		return;
 	if (Guard::on()) [[unlikely]]
 		data = g_guard.at_the_end(data, static_cast<std::size_t>(qwc) * 16);
-	// PCSX2 reads quadwords with aligned loads; VIF1's DIRECT data can start in the middle of one
 	if (reinterpret_cast<std::uintptr_t>(data) & 15)
 	{
 		static std::vector<Quad> aligned;
@@ -695,7 +658,6 @@ void end_packet(int path)
 		g_gs_renderer->m_path[kReader[path & 3]].nloop = 0;
 }
 
-// The GIF forgets its packets; the GS and an image transfer it has under way are not touched (GSgifSoftReset would end the transfer too).
 void gif_reset()
 {
 	if (dead())
@@ -717,16 +679,14 @@ void vsync(const PrivRegs& regs)
 {
 	if (dead())
 		return;
-	// 15 registers, 16 bytes apart from 0x12000000, in the struct's order
 	const std::uint64_t* from = &regs.pmode;
 	for (int i = 0; i < 15; i++)
 		std::memcpy(g_registers + i * 16, from + i, 8);
-	// CSR as PCSX2's core has it at this call: FIELD still the old one, the other of the field handed over (its MTGS.cpp)
 	const std::uint64_t csr = regs.field ? 0 : 0x2000;
 	std::memcpy(g_registers + 0x1000, &csr, 8);
 	count_vsync();
 	GSvsync(static_cast<u32>(regs.field), true);
-	follow_pack(); // another controller may be in use now
+	follow_pack();
 }
 
 void read_image(std::uint8_t* data, std::uint32_t qwords)
@@ -779,7 +739,7 @@ void transfer_registers(std::uint64_t& buf, std::uint64_t& pos, std::uint64_t& r
 
 bool picture(std::vector<std::uint32_t>& rgba, std::uint32_t& width, std::uint32_t& height)
 {
-	if (dead() || !(g_registers[0] & 3)) // both display circuits are off
+	if (dead() || !(g_registers[0] & 3))
 		return false;
 	std::vector<u32> pixels;
 	u32 w = 0, h = 0;
@@ -795,7 +755,6 @@ bool picture(std::vector<std::uint32_t>& rgba, std::uint32_t& width, std::uint32
 
 bool attach(int kind, void* display, std::uint64_t window, void* surface, std::uint32_t width, std::uint32_t height)
 {
-	// WindowTarget::Kind (ps2/system.hpp): X11, Wayland, Canvas, Win32, Metal
 	g_windowed = kind == 0 || kind == 1 || kind == 3;
 	switch (kind)
 	{
@@ -806,7 +765,7 @@ bool attach(int kind, void* display, std::uint64_t window, void* surface, std::u
 	}
 }
 
-void resize_window(std::uint32_t width, std::uint32_t height) 
+void resize_window(std::uint32_t width, std::uint32_t height)
 {
 	if (!dead())
 		GSResizeDisplayWindow(width, height, 1.0f);
@@ -829,7 +788,6 @@ std::uint32_t set_scale(std::uint32_t scale)
 	Pcsx2Config::GSOptions next = g_plain;
 	next.UpscaleMultiplier = static_cast<float>(scale);
 	set_fixes(next);
-	// what the open settled, and what the renderer turned down by itself: as it is, or the whole device would start anew
 	next.Renderer = GSConfig.Renderer;
 	next.DisableShaderCache = GSConfig.DisableShaderCache;
 	next.TexturePreloading = std::min(next.TexturePreloading, GSConfig.TexturePreloading);
@@ -844,10 +802,9 @@ void set_widescreen(bool wide)
 	if (EmuConfig.CurrentAspectRatio == now)
 		return;
 	g_plain.AspectRatio = EmuConfig.GS.AspectRatio = GSConfig.AspectRatio = now;
-	EmuConfig.CurrentAspectRatio = now; // the one the present reads
+	EmuConfig.CurrentAspectRatio = now;
 }
 
-// Reading a small copy of the shown picture waits for all the chip was given before it.
 void wait_idle()
 {
 	if (dead())
@@ -858,11 +815,10 @@ void wait_idle()
 	GSSaveSnapshotToMemory(16, 16, false, true, &w, &h, &pixels);
 }
 
-// GSState::Freeze's layout, version 9, filled from or read into our own state. Two directions, one list.
 struct Blob
 {
 	u8* at;
-	bool saving; // from the blob into our state
+	bool saving;
 	template <typename T>
 	void field(T& value)
 	{
@@ -932,9 +888,8 @@ void walk_state(Blob& b, State& s, u8* memory, Extra& x)
 	s.uv = uv;
 	s.fog = static_cast<u64>(fog) << 56;
 	u64 none = 0;
-	b.field(none); // the last vertex's position
 	b.field(none);
-	// The image transfer: as one that has not moved anything yet; transfer_in then puts it where it was.
+	b.field(none);
 	const bool up = (x.trxdir & 3) == 0;
 	const int shift = up ? 32 : 0;
 	int x0 = static_cast<int>(s.trxpos >> shift) & 0x7FF, y0 = static_cast<int>(s.trxpos >> (shift + 16)) & 0x7FF;
@@ -964,10 +919,8 @@ void load(const State& state, const std::uint8_t* memory, const Extras& extras)
 {
 	State s = state;
 	Extra x;
-	// PRMODE's bits count while PRMODECONT.AC is 0; the renderer keeps the mix of both in one register
 	x.prim = (s.prmodecont & 1) ? s.prim : (s.prim & 7) | (s.prmode & ~7ull);
 	x.trxdir = extras.transfer && (s.trxdir & 3) < 2 ? s.trxdir & 3 : 3;
-	// without a colour table of its own the renderer reads the one of the texture in use from memory again, if its TEX0 asks for one
 	for (Context& c : s.ctx)
 		c.tex0 = (c.tex0 & ~(7ull << 61)) | (extras.clut ? 0 : 1ull << 61);
 	freezeData data = {};
@@ -1001,7 +954,6 @@ bool save(State& state, std::uint8_t* memory, Extras& extras)
 		return false;
 	std::vector<u8> bytes(static_cast<std::size_t>(data.size) + 64);
 	data.data = bytes.data();
-	// what it has drawn lies in the graphics card: into local memory first
 	const bool read_back = GSConfig.UserHacks_ReadTCOnClose;
 	GSConfig.UserHacks_ReadTCOnClose = !dead();
 	if (dead())
@@ -1029,7 +981,7 @@ void load_paths(const PathState (&paths)[4])
 		alignas(16) u64 tag[2] = {paths[i].tag[0], paths[i].tag[1]};
 		to.SetTag(tag);
 		to.reg = 0;
-		if (to.nloop) // SetTag turns some tags of 9 and 12 registers into three or four times as many loops of 3
+		if (to.nloop)
 		{
 			to.nloop -= paths[i].reg / to.nreg;
 			to.reg = paths[i].reg % to.nreg;
@@ -1038,13 +990,8 @@ void load_paths(const PathState (&paths)[4])
 }
 
 #ifdef _WIN32
-// How long Windows says the chip worked for this program, in ms (the number the Task Manager shows), or below 0 when Windows does not say. Direct3D 11
-// only: it hands the chip its commands bit by bit while the program is still working out the picture, so the time from the first to the last command of
-// a picture, which PCSX2 measures, is mostly waiting when the program is the slow part (Metal Gear Solid 3's jungle: 15 ms and 99 % shown, 3 ms of work).
-// On Direct3D 12 PCSX2's number was right in the same scene (2 to 3 ms, slow and fast), so it stays there and on Vulkan, which was not compared.
 struct ChipClock
 {
-	// D3DKMT_QUERYSTATISTICS of d3dkmthk.h (Windows' driver kit, not in our compiler's headers), 64 bit
 	struct Query
 	{
 		u32 type;
@@ -1052,8 +999,8 @@ struct ChipClock
 		HANDLE process;
 		union
 		{
-			u64 running_time; // of one engine for one program, in 100 ns
-			u32 adapter_info[2]; // memory segments, engines
+			u64 running_time;
+			u32 adapter_info[2];
 			u8 room[776];
 		};
 		u32 node, pad;
@@ -1099,7 +1046,7 @@ struct ChipClock
 		q.type = Adapter, q.adapter = adapter = desc.AdapterLuid;
 		if (ask && ask(&q) >= 0 && q.adapter_info[1] <= 64)
 			nodes = q.adapter_info[1];
-		last = g_chip_ms; // goes on from what an earlier start of the renderer counted
+		last = g_chip_ms;
 		base = nodes ? sum() - last : 0.0;
 	}
 
@@ -1137,7 +1084,6 @@ BackendStats stats()
 #ifdef _WIN32
 	if (g_chip_clock.nodes && !dead())
 	{
-		// Asking Windows takes about 0.05 ms, too much for every refresh of a speed measurement: once a second, and until then the mean of the second before.
 		static u64 asked = 0;
 		static u32 refreshes = 0;
 		static double mean = 0.0;
@@ -1164,10 +1110,10 @@ BackendStats stats()
 void close()
 {
 	g_guard.tell();
-	GSclose(); // on_closing first
+	GSclose();
 }
 
-} // namespace
+}
 
 void use_strips(bool own)
 {
@@ -1191,4 +1137,4 @@ const Backend& backend()
 	return b;
 }
 
-} // namespace ps2::gs::pcsx2
+}

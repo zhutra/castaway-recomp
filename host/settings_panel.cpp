@@ -25,7 +25,6 @@ namespace {
 struct Color {
     int r, g, b, a = 255;
 };
-// The colors of the game's own menus, read from pictures of its pause menu, Game Options and Save/Quit window.
 constexpr Color kPanel{172, 204, 206}, kShade{108, 146, 148}, kRim{190, 222, 222, 150}, kField{243, 243, 243}, kPale{224, 248, 248}, kRow{224, 220, 203}, kRowEdge{176, 173, 158},
     kLit{192, 240, 170}, kGreen{144, 215, 92}, kInk{0, 0, 104}, kArrow{82, 95, 171}, kText{64, 64, 64}, kWhite{255, 255, 255};
 
@@ -95,8 +94,6 @@ const char *help(Row row, const Values &v) {
     return "";
 }
 
-// --- drawing: shapes with smooth edges and the Karla font, on straight RGBA ---
-
 struct Point {
     float x, y;
 };
@@ -104,7 +101,6 @@ struct Point {
 class Canvas {
 public:
     explicit Canvas(Picture &p) : p_(p) {}
-    // Only the lines from..to are drawn on.
     void clip(int from, int to) { clip_from_ = std::max(0, from), clip_to_ = to; }
 
     void dot(int x, int y, Color c, float cover) {
@@ -122,7 +118,6 @@ public:
         };
         d = mix(c.r, 0) | mix(c.g, 8) | mix(c.b, 16) | static_cast<std::uint32_t>(std::lround(sum * 255.0f)) << 24;
     }
-    // `inside` gives how far a point is outside the shape's edge (negative: inside)
     template <class Distance> void shape(float x0, float y0, float x1, float y1, Color c, Distance outside) {
         for (int y = std::max(0, static_cast<int>(y0) - 1); y <= std::min(p_.height - 1, static_cast<int>(y1) + 1); ++y)
             for (int x = std::max(0, static_cast<int>(x0) - 1); x <= std::min(p_.width - 1, static_cast<int>(x1) + 1); ++x)
@@ -135,7 +130,6 @@ public:
     void fill(float x0, float y0, float x1, float y1, float r, Color c) {
         fill(x0, y0, x1, y1, r, 1.0f, [c](float) { return c; });
     }
-    // The same with a color that depends on how deep a point is under the edge, as far as `deep`; from there on it is one color.
     template <class At> void fill(float x0, float y0, float x1, float y1, float r, float deep, At color) {
         const float edge = std::max(r, deep) + 1.0f;
         const Color middle = color(deep);
@@ -158,7 +152,7 @@ public:
         const float edge = std::max(r, thick) + 1.0f;
         const int from = static_cast<int>(x0 + thick + 2.0f), to = static_cast<int>(x1 - thick - 2.0f);
         for (int y = std::max(0, static_cast<int>(y0) - 1); y <= std::min(p_.height - 1, static_cast<int>(y1) + 1); ++y) {
-            const bool sides = static_cast<float>(y) > y0 + edge && static_cast<float>(y) < y1 - edge;  // nothing between the two sides
+            const bool sides = static_cast<float>(y) > y0 + edge && static_cast<float>(y) < y1 - edge;
             for (int x = std::max(0, static_cast<int>(x0) - 1); x <= std::min(p_.width - 1, static_cast<int>(x1) + 1); ++x) {
                 if (sides && x >= from && x < to) x = to;
                 dot(x, y, c, 0.5f - std::fabs(box(static_cast<float>(x) + 0.5f, static_cast<float>(y) + 0.5f, x0, y0, x1, y1, r) + thick / 2) + thick / 2);
@@ -187,7 +181,6 @@ public:
         }();
         return info;
     }
-    // The letters of UTF-8 text; what the font does not have, or is no valid text, is a question mark (file names can be anything).
     static std::vector<int> letters(const std::string &text) {
         std::vector<int> out;
         for (std::size_t i = 0; i < text.size();) {
@@ -200,7 +193,7 @@ public:
                 good = (next & 0xC0) == 0x80;
                 letter = letter << 6 | (next & 63);
             }
-            if (good && (letter == 0xC7 || letter == 0xE7) && !stbtt_FindGlyphIndex(&font(), letter)) letter = letter == 0xC7 ? 'C' : 'c';  // (Karla has no c with a cedilla)
+            if (good && (letter == 0xC7 || letter == 0xE7) && !stbtt_FindGlyphIndex(&font(), letter)) letter = letter == 0xC7 ? 'C' : 'c';
             out.push_back(good && (letter < 0x80 || stbtt_FindGlyphIndex(&font(), letter)) ? letter : '?');
             i += good ? more + 1 : 1;
         }
@@ -218,7 +211,6 @@ public:
         }
         return w;
     }
-    // One line; `y` is its top, `align` 0 left, 0.5 middle, 1 right.
     void text(float size, float x, float y, Color c, const std::string &words, float align = 0) {
         const std::vector<int> text = letters(words);
         const float scale = stbtt_ScaleForPixelHeight(&font(), size);
@@ -244,7 +236,6 @@ public:
             x += static_cast<float>(advance) * scale;
         }
     }
-    // Text broken at spaces into lines no wider than `wrap`; gives the height it took.
     float paragraph(float size, float x, float y, float wrap, Color c, const std::string &words) {
         std::string line;
         const float top = y;
@@ -270,7 +261,6 @@ private:
     std::vector<unsigned char> cover_;
 };
 
-// A button of the controller, or a key, `h` high with its left edge at x; gives its width. Own drawings, no pictures of the game.
 float draw_input(Canvas *c, const std::string &what, float x, float middle, float h, bool playstation) {
     const float r = h / 2, line = h * 0.075f;
     constexpr Color black{22, 24, 30}, key{250, 252, 255}, gray{150, 158, 176};
@@ -354,7 +344,6 @@ float draw_inputs(Canvas *c, const std::vector<std::string> &inputs, float x, fl
     return x - from;
 }
 
-// A window like the game's: a pale see-through rim, then the teal box, darker towards its edge.
 void window_box(Canvas &c, float x0, float y0, float x1, float y1, float r, float u) {
     const float rim = 14 * u;
     c.frame(x0 - rim, y0 - rim, x1 + rim, y1 + rim, r + rim, rim + 2 * u, kRim);
@@ -365,7 +354,6 @@ void window_box(Canvas &c, float x0, float y0, float x1, float y1, float r, floa
     });
 }
 
-// A white field sunk into it.
 void field(Canvas &c, float x0, float y0, float x1, float y1, float r, float u, Color color) {
     c.fill(x0, y0, x1, y1, r, {128, 162, 164});
     c.fill(x0 + 2 * u, y0 + 4 * u, x1 - 2 * u, y1 - 1 * u, r - 2 * u, color);
@@ -377,7 +365,6 @@ void row_box(Canvas &c, float x0, float y0, float x1, float y1, float u, bool li
     c.frame(x0, y0, x1, y1, r, (lit ? 4 : 2) * u, lit ? kArrow : kRowEdge);
 }
 
-// The round button at the top right that closes a window; gives where it is.
 Box close_button(Canvas &c, float x1, float y0, float u, float mouse_x, float mouse_y) {
     const Point m{x1 - 66 * u, y0 + 59 * u};
     const Box hit{m.x - 42 * u, m.y - 42 * u, m.x + 42 * u, m.y + 42 * u};
@@ -388,7 +375,6 @@ Box close_button(Canvas &c, float x1, float y0, float u, float mouse_x, float mo
     return hit;
 }
 
-// The line at the bottom: buttons as pictures, each with its word.
 void hint_line(Canvas &c, const std::vector<Control> &list, float center, float middle, float u, bool playstation) {
     const float size = 32 * u, icon = 42 * u, gap = 12 * u, between = 48 * u;
     float total = -between;
@@ -401,12 +387,11 @@ void hint_line(Canvas &c, const std::vector<Control> &list, float center, float 
     }
 }
 
-// A whole window of its own: nothing is behind it.
 void clean(int width, int height, Picture &out) {
     out.x = out.y = 0;
     out.width = std::max(width, 1);
     out.height = std::max(height, 1);
-    out.rgba.assign(static_cast<std::size_t>(out.width) * out.height, 0xFF000000u | 70u << 16 | 58u << 8 | 22u);  // the sea at night
+    out.rgba.assign(static_cast<std::size_t>(out.width) * out.height, 0xFF000000u | 70u << 16 | 58u << 8 | 22u);
 }
 
 std::size_t next_letter(const std::string &s, std::size_t at) {
@@ -415,7 +400,7 @@ std::size_t next_letter(const std::string &s, std::size_t at) {
     return at;
 }
 
-}  // namespace
+}
 
 PageHits draw_page(int width, int height, const Page &page, float mouse_x, float mouse_y, const std::vector<Control> &hints, bool playstation, Picture &out) {
     clean(width, height, out);
@@ -468,7 +453,6 @@ FileHits draw_files(int width, int height, const Files &files, float mouse_x, fl
     c.text(50 * u, x0 + 62 * u, y0 + 32 * u, kInk, files.title);
     FileHits hits;
     hits.close = close_button(c, x1, y0, u, mouse_x, mouse_y);
-    // the end of a long path says more than its start
     std::string where = files.where;
     for (bool cut = false; Canvas::width(34 * u, where) > 1600 * u - 124 * u; cut = true) where = "..." + where.substr(next_letter(where, cut ? 3 : 0));
     c.text(34 * u, x0 + 62 * u, y0 + 108 * u, kInk, where);
@@ -533,7 +517,7 @@ Change Panel::key(Key key, const Values &v) {
     const bool armed = std::exchange(quit_armed_, false);
     if (controls_) {
         if (key == Key::up) scroll_ = std::max(0, scroll_ - 1);
-        if (key == Key::down) ++scroll_;  // (draw knows where the end is)
+        if (key == Key::down) ++scroll_;
         if (key == Key::back || key == Key::accept) controls_ = false;
         return {};
     }
@@ -541,7 +525,7 @@ Change Panel::key(Key key, const Values &v) {
     case Key::up: selected_ = (selected_ + count - 1) % count; return {};
     case Key::down: selected_ = (selected_ + 1) % count; return {};
     case Key::back:
-        if (armed) return {};  // only takes the question back
+        if (armed) return {};
         return {Change::close};
     default: break;
     }
@@ -560,7 +544,7 @@ Change Panel::key(Key key, const Values &v) {
     int at = 0;
     for (int i = 0; i < n; ++i)
         if (r.choices[static_cast<std::size_t>(i)].value == now) at = i;
-        else if (r.row == Row::resolution && r.choices[static_cast<std::size_t>(i)].value < now) at = i;  // one the panel does not offer
+        else if (r.row == Row::resolution && r.choices[static_cast<std::size_t>(i)].value < now) at = i;
     at = (at + (key == Key::left ? n - 1 : 1)) % n;
     return {Change::set, r.row, r.choices[static_cast<std::size_t>(at)].value};
 }
@@ -594,12 +578,11 @@ void Panel::draw(int width, int height, const Values &v, const std::vector<Mappi
     out.x = out.y = 0;
     out.width = std::max(width, 1);
     out.height = std::max(height, 1);
-    out.rgba.assign(static_cast<std::size_t>(out.width) * out.height, 130u << 24);  // the game behind it, darker
+    out.rgba.assign(static_cast<std::size_t>(out.width) * out.height, 130u << 24);
     Canvas c(out);
     const std::vector<RowInfo> all = rows(v);
     selected_ = std::clamp(selected_, 0, static_cast<int>(all.size()) - 1);
     const float sw = static_cast<float>(out.width), sh = static_cast<float>(out.height);
-    // Always 16:9, about nine tenths of the window: one unit is a pixel of a 1600x900 panel.
     const float u = std::min(sh / 990.0f, sw / 1700.0f), x0 = std::round((sw - 1600 * u) / 2), y0 = std::round((sh - 900 * u) / 2), x1 = x0 + 1600 * u, y1 = y0 + 900 * u;
     window_box(c, x0, y0, x1, y1, 44 * u, u);
 
@@ -611,7 +594,6 @@ void Panel::draw(int width, int height, const Values &v, const std::vector<Mappi
 
     const float left = x0 + 28 * u, right = x1 - 28 * u, top = y0 + 108 * u;
     if (controls_) {
-        // a table: the PS2 controller, this controller, the keyboard and the mouse; the head stays, the rows scroll under it
         const float bottom = y1 - 78 * u, size = 38 * u, icon = 50 * u, high = 74 * u, l = left + 14 * u, edge = right - 44 * u;
         const float at[3] = {l + 30 * u, l + 420 * u, l + 690 * u}, from = top + 66 * u, view = bottom - 12 * u - from;
         field(c, left, top, right, bottom, 26 * u, u, kField);
@@ -630,11 +612,10 @@ void Panel::draw(int width, int height, const Values &v, const std::vector<Mappi
         float y = from - above;
         for (const Mapping &m : controls) {
             const float low = y + tall(m);
-            y = low - (m.menu_keys.empty() ? high : high + 62 * u);  // a gap before what the console does not have
+            y = low - (m.menu_keys.empty() ? high : high + 62 * u);
             if (low > from && y < from + view) {
                 row_box(c, l, y + 4 * u, edge, low - 4 * u, u, false);
                 const float middle = y + high / 2;
-                // a list that is wider than its column gets smaller
                 const auto put = [&](const std::vector<std::string> &inputs, float x, float mid, float room, bool playstation) {
                     const float wide = draw_inputs(nullptr, inputs, 0, 0, icon, playstation), h = wide > room ? icon * room / wide : icon;
                     draw_inputs(&c, inputs, x, mid, h, playstation);
@@ -696,7 +677,6 @@ void Panel::draw(int width, int height, const Values &v, const std::vector<Mappi
         c.triangle({b + d, middle}, {b - d, middle + d}, {b - d, middle - d}, lit ? kInk : kArrow);
         hits_[i].left = {a - 60 * u, t, a + 60 * u, t + line};
     }
-    // what the row does, on one line or two
     const float under = y1 - 150 * u, end = y1 - 74 * u, size = 32 * u;
     field(c, left, under, right, end, 26 * u, u, kPale);
     const std::string words = v.save_failed ? "These settings could not be saved." : help(row(v), v);
@@ -728,4 +708,4 @@ void draw_note(int width, int height, const std::string &text, Picture &out) {
     for (std::size_t i = 0; i < rows.size(); ++i) c.text(size, w / 2, pad + size * static_cast<float>(i), kInk, rows[i], 0.5f);
 }
 
-}  // namespace settings_panel
+}

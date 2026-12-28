@@ -85,7 +85,6 @@ inline std::uint64_t swap64(std::uint64_t x)
 
 inline std::uint64_t rotl64(std::uint64_t x, int r) { return (x << r) | (x >> (64 - r)); }
 
-// The low and the high half of a 64x64 product, folded together.
 inline std::uint64_t mul_fold(std::uint64_t a, std::uint64_t b)
 {
 #if defined(__SIZEOF_INT128__)
@@ -166,7 +165,7 @@ inline std::uint64_t hash_long(const std::uint8_t *input, std::size_t len)
 {
     std::uint64_t acc[8] = {kPrime32_3, kPrime64_1, kPrime64_2, kPrime64_3,
                              kPrime64_4, kPrime32_2, kPrime64_5, kPrime32_1};
-    constexpr std::size_t kBlockLen = 1024;  // (192 - 64) / 8 stripes of 64 bytes
+    constexpr std::size_t kBlockLen = 1024;
     constexpr std::size_t kStripesPerBlock = 16;
     const std::size_t blocks = (len - 1) / kBlockLen;
     for (std::size_t n = 0; n < blocks; ++n) {
@@ -181,9 +180,8 @@ inline std::uint64_t hash_long(const std::uint8_t *input, std::size_t len)
     return merge_accs(acc, kSecret + 11, static_cast<std::uint64_t>(len) * kPrime64_1);
 }
 
-}  // namespace detail
+}
 
-// The 64-bit hash of the bytes, the same value xxHash gives with its default secret.
 inline std::uint64_t hash(const void *data, std::size_t len)
 {
     using namespace detail;
@@ -231,4 +229,4 @@ inline std::uint64_t hash(const void *data, std::size_t len)
     return hash_long(input, len);
 }
 
-}  // namespace ps2::gs::gpu::xxh3
+}

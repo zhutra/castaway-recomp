@@ -12,12 +12,11 @@
 
 struct PS2GSStateAccess::Strips
 {
-	static inline u64 taken = 0; // vertices, for the test
-	// Where a loop of the tag has its registers, in bytes. The position is the last one of the loop.
+	static inline u64 taken = 0;
 	struct Shape
 	{
 		u32 step = 0, st = 0, rgba = 0;
-		bool has_st = false, has_rgba = false, fog = false, whole = false; // whole: PCSX2 has a handler for the loop as one
+		bool has_st = false, has_rgba = false, fog = false, whole = false;
 	};
 
 	static bool shape_of(const GIFPath& p, Shape& s)
@@ -28,7 +27,7 @@ struct PS2GSStateAccess::Strips
 			switch (p.regs.U8[i])
 			{
 				case GIF_REG_STQ:
-					if (s.has_st || s.has_rgba) // a colour takes the Q that came before it
+					if (s.has_st || s.has_rgba)
 						return false;
 					s.has_st = true, s.st = i * 16;
 					break;
@@ -47,18 +46,17 @@ struct PS2GSStateAccess::Strips
 		return s.fog || last == GIF_REG_XYZ2;
 	}
 
-	// Nothing here can change inside a tag that only holds vertices.
 	static bool plain(GSState& g)
 	{
 		const GIFRegPRIM& prim = *g.PRIM;
 		if (prim.PRIM != GS_TRIANGLESTRIP || prim.AA1 || g.m_scissor_invalid || GSConfig.UserHacks_DrawBuffering ||
 			GSConfig.UserHacks_Limit24BitDepth != GSLimit24BitDepth::Disabled)
 			return false;
-		if (prim.TME) // a texture that starts where the draw's target does: IsAutoFlushDraw may split the draw
+		if (prim.TME)
 		{
 			const GSDrawingContext& c = *g.m_context;
 			const u32 frame = c.FRAME.Block(), depth = c.ZBUF.Block();
-			for (u32 level = 0; level <= std::min<u32>(c.TEX1.MXL, 6); level++) // GetTex0Layer reports a 7 as an error and takes level 0
+			for (u32 level = 0; level <= std::min<u32>(c.TEX1.MXL, 6); level++)
 				if (const u32 at = g.GetTex0Layer(level).TBP0; at == frame || at == depth)
 					return false;
 		}
@@ -94,7 +92,6 @@ struct PS2GSStateAccess::Strips
 		{
 			GSState::GSVertexBuff& vb = *g.m_vertex;
 			GSState::GSIndexBuff& ib = *g.m_index;
-			// so many vertices go in before the queue has to grow or the draw is full
 			const u32 full = std::min(g.m_max_vertex_count, 0xFFFFu - 3);
 			u32 tail = vb.tail;
 			if ((g.m_dirty_gs_regs && ib.tail) || g.m_scissor_invalid || tail + 1 >= full)
@@ -112,7 +109,7 @@ struct PS2GSStateAccess::Strips
 			const bool begun = ib.tail != 0;
 			u32 head = vb.head, next = vb.next, xy_tail = vb.xy_tail;
 			GSVector4i m0(g.m_v.m[0]), m1(g.m_v.m[1]);
-			const GSVector4i uvf = GSVector4i::loadl(&g.m_v.UV); // UV and FOG
+			const GSVector4i uvf = GSVector4i::loadl(&g.m_v.UV);
 			GSVector4i q = GSVector4i::load(static_cast<int>(std::bit_cast<u32>(g.m_q)));
 			GSVector4i a = vb.xy[(xy_tail - 2) & 3], b = vb.xy[(xy_tail - 1) & 3];
 			u64 key_a = low(a), key_b = low(b);
@@ -124,7 +121,7 @@ struct PS2GSStateAccess::Strips
 				{
 					const GSVector4i st = GSVector4i::load<true>(mem + s.st);
 					q = st.zzzz();
-					q = q.blend8(tiny, q == zero); // see GSState::GIFPackedRegHandlerSTQ
+					q = q.blend8(tiny, q == zero);
 					if (!s.whole)
 						q = GSVector4i::cast(GSVector4::cast(q).replace_nan(GSVector4::m_max));
 					if constexpr (RGBA)
@@ -160,7 +157,7 @@ struct PS2GSStateAccess::Strips
 						take = ((seen < seen.zwzw()) & (box < box.zwzw())).mask() == 0x00ff && key_a != key_b && key_b != key_c && key_a != key_c;
 						if (take)
 						{
-							if (!begun) // PCSX2's handler takes this vertex again and begins the draw
+							if (!begun)
 							{
 								xy_tail--, tail--;
 								first = true;
@@ -208,7 +205,7 @@ struct PS2GSStateAccess::Strips
 			}
 			else if constexpr (ST)
 			{
-				if (s.whole) // that handler leaves the last Q as it came
+				if (s.whole)
 					std::memcpy(&g.m_q, mem - s.step + s.st + 8, 4);
 			}
 		}
@@ -220,13 +217,12 @@ struct PS2GSStateAccess::Strips
 		s.fog ? run<ST, RGBA, true>(g, p, s, mem, p.nloop) : run<ST, RGBA, false>(g, p, s, mem, p.nloop);
 	}
 
-	// A message, in place of GSState::Transfer.
 	template <int index>
 	static void transfer(GSState& g, const u8* mem, u32 size)
 	{
 		GIFPath& p = g.m_path[index];
-		const u8* from = mem; // what waits for PCSX2's own reader
-		if (!p.nloop && !g.m_dump) // a recording takes messages as they come
+		const u8* from = mem;
+		if (!p.nloop && !g.m_dump)
 		{
 			while (size)
 			{
@@ -234,7 +230,7 @@ struct PS2GSStateAccess::Strips
 				std::memcpy(&tag, mem, 16);
 				const u32 loops = tag.NLOOP, regs = tag.NREG ? tag.NREG : 16;
 				const u32 data = !loops ? 0 : tag.FLG == GIF_FLG_PACKED ? loops * regs : tag.FLG == GIF_FLG_REGLIST ? (loops * regs + 1) / 2 : loops;
-				if (data >= size) // the message ends inside this tag
+				if (data >= size)
 					break;
 				if (loops >= 4 && tag.FLG == GIF_FLG_PACKED && regs <= 4 && take(g, p, tag, from, mem, index))
 					from = mem + (data + 1) * 16;
@@ -252,7 +248,7 @@ struct PS2GSStateAccess::Strips
 		const u32 last = static_cast<u32>(tag.REGS >> (4 * ((tag.NREG ? tag.NREG : 16) - 1))) & 15;
 		if ((last != GIF_REG_XYZ2 && last != GIF_REG_XYZF2) || (tag.PRE && (tag.PRIM & 7) != GS_TRIANGLESTRIP))
 			return false;
-		if (mem > from) // the registers these vertices go by may be in there
+		if (mem > from)
 		{
 			const u32 before = static_cast<u32>((mem - from) / 16);
 			index == 1 ? g.Transfer<1>(from, before) : index == 2 ? g.Transfer<2>(from, before) : g.Transfer<3>(from, before);
@@ -273,13 +269,12 @@ struct PS2GSStateAccess::Strips
 					 : s.has_rgba ? run_fog<false, true>(g, p, s, data) : run_fog<false, false>(g, p, s, data);
 			p.nloop = 0;
 		}
-		else // PCSX2 goes on behind the tag
+		else
 			index == 1 ? g.Transfer<1>(data, p.nloop * p.nreg) : index == 2 ? g.Transfer<2>(data, p.nloop * p.nreg) : g.Transfer<3>(data, p.nloop * p.nreg);
 		return true;
 	}
 };
 
-// GSVertexTrace keeps the table of its search functions to itself; an explicit instantiation may name it.
 using TraceTable = void (*[2][2][2][2][4])(GSVertexTrace&, const void*, const u16*, int);
 TraceTable& trace_table(GSVertexTrace& t);
 template <TraceTable GSVertexTrace::*Member>
@@ -289,9 +284,6 @@ struct OpenTrace
 };
 template struct OpenTrace<&GSVertexTrace::m_fmm>;
 
-// The least and greatest position, colour and texture coordinate of a draw of triangles. PCSX2's GSVertexTraceFMM::FindMinMax goes by the
-// indices, so it takes each vertex of a strip three times, with a division each time. This one takes it once: the vertices done so far are a range,
-// and an index inside it is passed over. Only for draws where a triangle's three vertices count alike (smooth colours, or no colour wanted).
 struct PS2GSStateAccess::Extent
 {
 	template <u32 tme, u32 fst, u32 color>
@@ -315,7 +307,7 @@ struct PS2GSStateAccess::Extent
 				const GSVector4 st = stq0.xyxy(stq1) / stq0.wwww(stq1);
 				stq0 = st.xyww(stq0);
 				stq1 = st.zwww(stq1);
-				const GSVector4 fine0 = stq0 == stq0, fine1 = stq1 == stq1; // not a NaN
+				const GSVector4 fine0 = stq0 == stq0, fine1 = stq1 == stq1;
 				tmin = tmin.blend32(tmin.min(stq0), fine0);
 				tmin = tmin.blend32(tmin.min(stq1), fine1);
 				tmax = tmax.blend32(tmax.max(stq0), fine0);
@@ -333,7 +325,7 @@ struct PS2GSStateAccess::Extent
 			pmax = pmax.max_u32(p0.max_u32(p1));
 		};
 
-		u32 low = 0, size = 0; // the range that is done or waits as `held`
+		u32 low = 0, size = 0;
 		const GSVertex* held = nullptr;
 		for (int i = 0; i < count; i++)
 		{
@@ -385,7 +377,7 @@ struct PS2GSStateAccess::Extent
 
 	static void install(GSState& g, bool own)
 	{
-		MULTI_ISA_SELECT(GSVertexTracePopulateFunctions)(g.m_vt); // PCSX2's
+		MULTI_ISA_SELECT(GSVertexTracePopulateFunctions)(g.m_vt);
 		if (!own)
 			return;
 		TraceTable& t = trace_table(g.m_vt);
@@ -394,7 +386,6 @@ struct PS2GSStateAccess::Extent
 	}
 };
 
-// For the test (ps2pcsx2wiretest <api> strips): a sum over everything the vertices of the last messages left behind.
 struct PS2GSStateAccess::Sum
 {
 	static u64 mix(u64 sum, const void* data, size_t bytes)
@@ -411,8 +402,7 @@ struct PS2GSStateAccess::Sum
 		return std::rotl((sum ^ rest) * 0x9E3779B97F4A7C15ull, 29);
 	}
 
-	static inline u64 draws = 0; // so many at the last call: a draw split in two counts
-	// `vertex` and `index`: where the queue ended at the last call; what lies before it is in the sum already.
+	static inline u64 draws = 0;
 	static u64 add(GSState& g, u64 sum, u32& vertex, u32& index)
 	{
 		const GSState::GSVertexBuff& v = *g.m_vertex;
@@ -425,12 +415,11 @@ struct PS2GSStateAccess::Sum
 			static_cast<u32>(GSState::s_n - draws)};
 		draws = GSState::s_n;
 		sum = mix(sum, numbers, sizeof numbers);
-		for (u32 n = 1; n <= 4; n++) // the ring goes on counting from draw to draw
+		for (u32 n = 1; n <= 4; n++)
 			sum = mix(sum, &v.xy[(v.xy_tail - n) & 3], 16);
 		sum = mix(sum, &g.m_v, sizeof g.m_v);
 		if (i.tail)
 			sum = mix(sum, &g.temp_draw_rect, 16);
-		// Of 0 and -0 as the least coordinate each way keeps the one it met last; nothing that reads it tells them apart.
 		const GSVector4 t[] = {g.m_vt.m_min.t + GSVector4::zero(), g.m_vt.m_max.t + GSVector4::zero()};
 		sum = mix(sum, t, sizeof t);
 		sum = mix(sum, &g.m_vt.m_min.p, 16), sum = mix(sum, &g.m_vt.m_max.p, 16);

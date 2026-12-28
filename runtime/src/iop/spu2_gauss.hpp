@@ -1,8 +1,6 @@
 // SPDX-FileCopyrightText: 2002-2026 PCSX2 Dev Team
 // SPDX-License-Identifier: GPL-3.0+
 
-// The sound chip's interpolation table: for each 1/256 of a sample the weights of the four samples around it (a rounded bell, "Gaussian").
-// From PCSX2 (pcsx2/SPU2/interpolate_table.h at cf68d5193, "table generator from Near, with credit to nocash and Ryphecha"), as numbers only.
 #pragma once
 
 #include <cstdint>

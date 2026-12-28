@@ -23,7 +23,6 @@
 #include <string>
 
 namespace ps2::iop {
-// libs.cpp: a guest address that reaches past the end of memory is said there (rate-limited).
 void bad_span(const char *what, std::uint32_t address, std::uint64_t size, const char *outcome);
 }
 
@@ -53,7 +52,7 @@ struct Voice {
     Envelope vol[2];
     std::uint32_t ssa = 0, lsax = 0, next = 0, block[2] = {};
     bool lsax_written = false, key_on = false, end = false;
-    std::uint8_t kon_sample = 0;  // how many samples into the batch the key on came (envx() below); in a byte that was padding, so a saved state keeps its layout
+    std::uint8_t kon_sample = 0;
     Phase phase = kOff;
     Envelope env;
     std::int16_t buffer[56] = {};
@@ -83,8 +82,6 @@ struct Core {
 alignas(4096) std::array<std::uint16_t, kRamWords> g_ram;
 Core g_cores[2];
 bool g_block_end[2][24][2];
-// What the reverb's filters still need of the samples before this batch (run_reverb): what went in, and the results of its steps. Not in a
-// saved state (it is 0.8 ms of sound), only in the snapshots of running ahead.
 struct ReverbHistory {
     std::int16_t in[2][39], made[2][19];
 };
@@ -96,17 +93,13 @@ bool *block_end(const Voice &v) {
 }
 std::uint16_t g_spdif_out = 0, g_spdif_mode = 0, g_spdif_media = 0;
 std::function<void(const std::int16_t *, std::size_t)> g_sink;
-bool g_output_suppressed = false;  // rollback replay advances the sound chip but must not publish speculative audio
+bool g_output_suppressed = false;
 std::uint64_t g_next_tick = 0;
-bool g_reverb_off = false;  // PS2_SPU2_REVERB=0 leaves the reverb out (to compare with the sound from before it existed)
+bool g_reverb_off = false;
 bool g_tick_pending = false;
 std::uint64_t g_first_tick = 0, g_last_tick = 0;
 
-// ---- what the problem report (F9) says about the sound (summary() at the end of this file) ----
-// A few relaxed atomics that only the emulation thread writes (the key on/off registers, the DMA and the sound tick all run there) and
-// that the report may read from another thread. They are not part of a save state and do not change what the chip does. Events are
-// counted per second of IOP time in a small ring, so "the last 5 seconds" needs no list of events and no clock of its own.
-constexpr std::uint64_t kClockHz = 36864000;  // the IOP's clock, which kernel::now() counts
+constexpr std::uint64_t kClockHz = 36864000;
 constexpr unsigned kBuckets = 8, kWindowSeconds = 5;
 using Counter = std::atomic<std::uint32_t>;
 using Counter64 = std::atomic<std::uint64_t>;
@@ -118,21 +111,20 @@ void raise(Counter &c, std::uint32_t v) {
 }
 
 struct Bucket {
-    Counter64 second;  // the IOP second this bucket counts, plus 1 (0 = never used)
+    Counter64 second;
     Counter kon[2], koff[2], blank_kon[2], upload_bytes[2], adma_bytes[2], peak_pre[2], peak_out;
 };
 Bucket g_buckets[kBuckets];
 
 struct Totals {
     Counter64 kon[2], koff[2], blank_kon[2], upload_bytes[2], uploads[2], adma_bytes[2], adma_stops[2];
-    Counter64 last_upload[2], last_adma[2], last_stop[2], last_kon[2], last_batch, batches;  // IOP time + 1 (0 = never)
+    Counter64 last_upload[2], last_adma[2], last_stop[2], last_kon[2], last_batch, batches;
     Counter peak_out, peak_pre[2];
 };
 Totals g_totals;
 
-// A voice that is playing, as the summary shows it (refreshed about six times a second).
 struct VoiceNote {
-    Counter w[3];  // 0: valid, voice, phase, start address; 1: pitch and flags; 2: envelope level
+    Counter w[3];
 };
 struct Live {
     Counter attr[2], admas[2], input_frames[2], queued[2], playing[2], keyed_no_mixer[2];
@@ -142,7 +134,6 @@ struct Live {
 Live g_live;
 constexpr unsigned kNoteFlagVoll = 1, kNoteFlagVolr = 2, kNoteFlagData = 4, kNoteFlagMixed = 8;
 
-// A machine reset starts the counts over (the IOP clock they are stamped with starts over too).
 void clear_summary() {
     for (Bucket &b : g_buckets) {
         b.second.store(0, std::memory_order_relaxed);
@@ -170,8 +161,6 @@ Bucket &bucket() {
 }
 void stamp(Counter64 &t) { t.store(kernel::now() + 1, std::memory_order_relaxed); }
 
-// A 48000 Hz 16-bit stereo WAV file written while the sound is made, so a long run needs no memory for it. The header is
-// brought up to date about once a second, so a run that is killed still leaves a file that plays up to that point.
 class WavFile {
 public:
     ~WavFile() { close(); }
@@ -194,8 +183,6 @@ public:
         frames_ += frames;
         if (frames_ - synced_ >= 48000) header();
     }
-    // closes the file and says how much went in: the chip makes 48000 samples per second of emulated IOP time from its first
-    // sample on, which the second figure checks
     void close() {
         if (!file_) return;
         header();
@@ -223,9 +210,6 @@ private:
     std::uint64_t frames_ = 0, synced_ = 0;
 };
 
-// PS2_DUMP_AUDIO: everything the sound chip puts out, before the host's sound queue. PS2_AUDIO_DUMP is the sound that goes to
-// the sound device: with a device (a window run) the host writes that file itself (host/window.cpp), without one there is no
-// queue in between and it is the same chip output, written here.
 WavFile g_chip_wav, g_out_wav;
 
 void check_irq(std::uint32_t address, std::uint32_t words) {
@@ -240,8 +224,6 @@ void check_irq(std::uint32_t address, std::uint32_t words) {
     }
 }
 
-// samples = false reads only the block's header (its flags and where the next block is), for a voice whose envelope has stopped:
-// its samples are never heard, and a key on decodes the voice afresh.
 void decode_block(Voice &v, std::int16_t *out, bool samples = true) {
     static const int kFilter[5][2] = {{0, 0}, {60, 0}, {115, -52}, {98, -55}, {122, -60}};
     const std::uint16_t *const ram = g_ram.data();
@@ -250,7 +232,6 @@ void decode_block(Voice &v, std::int16_t *out, bool samples = true) {
     const int shift = header & 0xF, filter = std::min((header >> 4) & 0xF, 4);
     const unsigned flags = header >> 8;
     if (samples) {
-        // the history in locals, so the 28 dependent steps do not go through memory
         const int f0 = kFilter[filter][0], f1 = kFilter[filter][1];
         std::int32_t s1 = v.s1, s2 = v.s2;
         for (int j = 0; j < 7; ++j) {
@@ -269,21 +250,15 @@ void decode_block(Voice &v, std::int16_t *out, bool samples = true) {
     }
     v.block[out == v.buffer ? 0 : 1] = at;
     block_end(v)[out == v.buffer ? 0 : 1] = (flags & 1u) != 0;
-    v.next = (at + 8) & kRamMask;  // enter_block() turns it to the loop address behind a last block
+    v.next = (at + 8) & kRamMask;
 }
 
-// The reader is at the start of block[0]: a loop start there sets the loop address (unless the driver has set one), the block after it is read
-// ahead, behind a last block from the loop address.
 void enter_block(Voice &v, bool samples) {
     if (((g_ram[v.block[0] & kRamMask] >> 8) & 4u) && !v.lsax_written) v.lsax = v.block[0];
     if (block_end(v)[0]) v.next = v.lsax;
     decode_block(v, v.buffer + 28, samples);
 }
 
-// The driver has moved the loop address (LSAX) while the voice plays. A driver that streams through a double buffer does that when the last block
-// of one half has begun, so that the sound goes on in the other half. The chip's reader is 12 to 16 samples ahead of what is heard (PCSX2,
-// DecodeSamples), so in the first half of a last block the new address still counts, and the block read ahead is read again from there.
-// Decided a block earlier, as this was before, the voice played the old half once more.
 void loop_moved(Voice &v) {
     v.lsax_written = true;
     if (!block_end(v)[0] || (v.position >> 12) >= 14) return;
@@ -307,13 +282,10 @@ void key_on(Voice &v) {
     check_irq(v.block[0], 8);
 }
 
-// How an envelope (ADSR) or a volume sweep moves: each sample adds `count` to a counter, and when it reaches 0x8000 the level moves by `delta`.
-// As psx-spx ("Envelope Operation depending on Shift/Step/Mode/Direction") and PCSX2 have it: a rate of all ones never moves, the slowest
-// others move every 32768 samples. The counter goes on when the phase changes, so it has to count in the chip's units.
 struct EnvRate {
     int count = 0, delta = 0;
-    bool slow_top = false;  // exponential increase: a quarter of the speed above 0x6000
-    bool scaled = false;    // exponential decrease: the step times the level
+    bool slow_top = false;
+    bool scaled = false;
 };
 constexpr int kStepAt = 0x8000;
 
@@ -329,9 +301,6 @@ EnvRate env_rate(int rate, bool decrease, bool exponential, bool never) {
 
 inline int count_at(const EnvRate &r, std::int32_t level) { return r.slow_top && level > 0x6000 && r.count > 1 ? std::max(r.count >> 2, 1) : r.count; }
 
-// The chip scales an exponential decrease with a shift, which rounds down. A division rounds to 0, which made the step 0 once
-// the step times the level fell under 0x8000, so a release stopped short (at 4095 for rates 44 and up, lower for faster ones) and the voice never
-// went off: ENVX never read 0 and Digital Devil Saga's sound driver stopped starting effects (a wall switch made no sound).
 inline std::int32_t step_at(const EnvRate &r, std::int32_t level) { return r.scaled ? (r.delta * level) >> 15 : r.delta; }
 
 EnvRate phase_rate(const Voice &v, Phase phase) {
@@ -344,7 +313,6 @@ EnvRate phase_rate(const Voice &v, Phase phase) {
     }
 }
 
-// The phase after a sample at this level: attack ends at the top, decay at the sustain level, release at 0 (the voice is off then).
 inline Phase next_phase(Phase phase, std::int32_t level, std::uint16_t adsr1) {
     switch (phase) {
     case kAttack: return level >= 0x7FFF ? kDecay : phase;
@@ -363,8 +331,6 @@ inline void step_envelope(Phase &phase, Envelope &e, std::uint16_t adsr1, const 
     phase = next_phase(phase, e.level, adsr1);
 }
 
-// The envelope over a batch: `level` for each sample, and how many samples pass until the voice is off (all of them when it plays on).
-// The same as step_envelope() sample by sample; the samples between two steps of a slow envelope are filled in at once.
 unsigned run_envelope(Voice &v, std::int32_t *level) {
     unsigned n = 0;
     Phase phase = v.phase;
@@ -374,7 +340,7 @@ unsigned run_envelope(Voice &v, std::int32_t *level) {
         const Phase was = phase;
         do {
             const int count = count_at(rate, e.level);
-            if (e.counter + count < kStepAt && next_phase(phase, e.level, v.adsr1) == phase) {  // samples that only count
+            if (e.counter + count < kStepAt && next_phase(phase, e.level, v.adsr1) == phase) {
                 const unsigned idle = count ? static_cast<unsigned>((kStepAt - 1 - e.counter) / count) : kBatch, run = std::min(idle, kBatch - n);
                 for (unsigned i = 0; i < run; ++i) level[n + i] = e.level;
                 n += run;
@@ -390,8 +356,6 @@ unsigned run_envelope(Voice &v, std::int32_t *level) {
     return n;
 }
 
-// A volume register with bit 15 set moves the volume by itself, from where it is: bits 14 exponential, 13 down, 12 the negative side ("phase"),
-// 6-0 the rate. Going up on the negative side means towards -0x8000. As psx-spx and PCSX2 (V_VolumeSlide::Update) have it.
 void run_sweep(std::uint16_t reg, Envelope &e, std::int32_t *level) {
     const bool negative = reg & 0x1000u, decrease = reg & 0x2000u, exponential = reg & 0x4000u;
     EnvRate rate = env_rate(reg & 0x7F, decrease, exponential, (reg & 0x7Fu) == 0x7Fu);
@@ -409,11 +373,6 @@ void run_sweep(std::uint16_t reg, Envelope &e, std::int32_t *level) {
 
 std::int16_t clamp16(std::int32_t v) { return static_cast<std::int16_t>(std::clamp(v, -32768, 32767)); }
 
-// Where one core sends what it makes: the registers VMIXL/VMIXR (dry left/right) and VMIXEL/VMIXER (into the reverb) have one bit per
-// voice, and MMIX has one switch per source for the core as a whole, left and right each: bits 11/10 the voices dry, 9/8 the voices into
-// the reverb, 7/6 the sound that comes in by DMA (ADMA) dry, 5/4 the same into the reverb, and on core 1 bits 3/2 the sound of core 0 dry,
-// 1/0 the same into core 1's reverb (the sound of core 0 always goes through core 1). libsd sets 0xFF0 on core 0 and 0xFFC on core 1. The
-// reverb is only on while bit 7 of the core's attribute register is set. The switches are masks here: all ones or 0.
 struct Routing {
     std::uint32_t dry[2] = {}, wet[2] = {};
     std::int32_t voices_dry[2] = {}, input_dry[2] = {}, input_wet[2] = {}, core0_dry[2] = {}, core0_wet[2] = {};
@@ -429,7 +388,7 @@ Routing routing(const Core &k) {
     r.dry[0] = pair(0x188);
     r.dry[1] = pair(0x190);
     const bool core1 = &k == &g_cores[1];
-    for (unsigned side = 0; side < 2; ++side) {  // left is the higher bit of each pair
+    for (unsigned side = 0; side < 2; ++side) {
         r.voices_dry[side] = on(11 - side);
         r.input_dry[side] = on(7 - side);
         if (core1) r.core0_dry[side] = on(3 - side);
@@ -441,19 +400,12 @@ Routing routing(const Core &k) {
     return r;
 }
 
-// The noise generator, one per core, as the public PlayStation hardware documentation (nocash's psx-spx, "SPU Noise Generator")
-// describes the first PlayStation's: a 16-bit shift register that takes in one new bit (the inverted parity of bits 15, 12, 11 and 10)
-// each time a timer runs out; the timer counts down by 4..7 each sample and is reloaded with 0x20000 >> shift. The rate comes from the
-// core's attribute register, bits 8-9 (the step) and 10-13 (the shift). A voice whose bit is set in NON (0x184/0x186) plays the
-// register's value instead of its sound data (the data still runs on, for its loop and end flags), through its envelope and volumes.
-// GTA Vice City's sound driver times the chip at start-up by watching a quiet noise voice change the core's output ring (issue 100).
-// Its state lives in two unused words of the core's register array (0x3D0, 0x3D2/0x3D4), so a saved state needs nothing new.
 constexpr std::uint32_t kNoiseLevel = 0x3D0, kNoiseTimer = 0x3D2;
 void run_noise(Core &k, std::int16_t *out) {
     const unsigned clock = (k.attr >> 8) & 0x3Fu, step = 4 + (clock & 3u), reload = 0x20000u >> (clock >> 2);
     std::uint16_t level = k.regs[kNoiseLevel >> 1];
     std::int32_t timer = static_cast<std::int32_t>(static_cast<std::uint32_t>(k.regs[kNoiseTimer >> 1]) | static_cast<std::uint32_t>(k.regs[(kNoiseTimer + 2) >> 1]) << 16);
-    if (timer > static_cast<std::int32_t>(reload)) timer = static_cast<std::int32_t>(reload);  // the rate was just made faster
+    if (timer > static_cast<std::int32_t>(reload)) timer = static_cast<std::int32_t>(reload);
     for (unsigned n = 0; n < kBatch; ++n) {
         timer -= static_cast<std::int32_t>(step);
         if (timer < 0) {
@@ -469,10 +421,6 @@ void run_noise(Core &k, std::int16_t *out) {
     k.regs[(kNoiseTimer + 2) >> 1] = static_cast<std::uint16_t>(static_cast<std::uint32_t>(timer) >> 16);
 }
 
-// The chip reads a sample between two others with a four-point filter: the four samples from the reader's place on, each times its weight
-// for the place between them (kGauss, 256 places). Each product is cut to 16 bits before they are added, as PCSX2 does it. Four samples of
-// the voice at a time in clang's own vector types (the same on every processor). `out` is filled up to the next multiple of 4 samples, which
-// may read up to 3 steps past the last sample wanted: never more than 47 samples into the 56 of the voice's buffer.
 using Words = std::int16_t __attribute__((vector_size(8)));
 using Ints = std::int32_t __attribute__((vector_size(16)));
 inline Ints weighted(const std::int16_t *buffer, std::uint32_t position) {
@@ -490,13 +438,8 @@ inline void interpolate(const std::int16_t *buffer, std::uint32_t position, std:
     }
 }
 
-using Side = std::int32_t[kBatch];  // one side's samples of a batch
+using Side = std::int32_t[kBatch];
 
-// The sample reader of a voice over a batch: `sample` for the first `playing` samples, after them only the blocks' headers, because the reader
-// keeps moving NAX, setting ENDX and reaching the IRQ address after the envelope stops (psx-spx, "SPU Interrupt": every voice keeps
-// reading sound memory, even after its release has finished). Returns how many samples play: fewer when the sound itself ends (a last block
-// without the repeat flag), with the voice off from there.
-// `bend`: the voice before this one bends its pitch (PMON): its samples, each of which changes how far this voice's reader moves.
 unsigned run_reader(Voice &v, unsigned playing, std::int32_t *sample, const std::int16_t *noise, const Side *bend) {
     constexpr std::uint32_t kBlock = 28u << 12;
     std::uint32_t step = std::min<std::uint32_t>(v.pitch, 0x3FFFu);
@@ -504,7 +447,7 @@ unsigned run_reader(Voice &v, unsigned playing, std::int32_t *sample, const std:
     for (unsigned n = 0; n < kBatch;) {
         const bool silent = n >= playing;
         if (silent && step == 0 && !bend) break;
-        unsigned run = (silent ? kBatch : playing) - n;  // up to the sample after which the reader leaves the block
+        unsigned run = (silent ? kBatch : playing) - n;
         if (bend) {
             step = static_cast<std::uint32_t>(std::clamp(static_cast<std::int32_t>(static_cast<std::int16_t>(v.pitch)) * (0x8000 + (*bend)[n]) >> 15, 0, 0x3FFF));
             run = 1;
@@ -541,8 +484,6 @@ inline void add(Side &sum, const Side &part) {
     for (unsigned n = 0; n < kBatch; ++n) sum[n] += part[n];
 }
 
-// One voice's 32 samples: the envelope, the reader, then the volumes and the four sends, each as a pass of its own over the batch.
-// `made` is what it plays before its volumes, for the next voice's pitch.
 void render_voice(Voice &v, unsigned voice, const Routing &route, Side (&dry)[2], Side (&wet)[2], Side &made, const Side *bend, std::int16_t *raw, const std::int16_t *noise) {
     if (v.key_on) key_on(v);
     const std::uint32_t bit = 1u << voice;
@@ -550,7 +491,7 @@ void render_voice(Voice &v, unsigned voice, const Routing &route, Side (&dry)[2]
     alignas(32) std::int32_t sample[kBatch + 4];
     const std::uint16_t reg[2] = {v.voll, v.volr};
     for (unsigned side = 0; side < 2; ++side)
-        if (reg[side] & 0x8000u) run_sweep(reg[side], v.vol[side], volume[side]);  // moves whether the voice plays or not
+        if (reg[side] & 0x8000u) run_sweep(reg[side], v.vol[side], volume[side]);
     const unsigned playing = run_reader(v, run_envelope(v, level), sample, noise, bend);
     if (!playing) {
         std::memset(made, 0, sizeof made);
@@ -582,19 +523,16 @@ void feed_input(int core) {
         const std::uint32_t chunk = std::min<std::uint32_t>(t.bytes, 1024);
         const std::uint32_t frames = std::max<std::uint32_t>(chunk / 4, 1);
         const std::uint8_t *src = ram_ptr(t.madr);
-        // A block that runs over the end of the IOP's memory (only a bad address does that): read round to the start, as the
-        // mirrored memory would, instead of up to 1 KiB past the array (its padding is 16 bytes).
         std::uint8_t wrapped[1024];
         if ((phys(t.madr) & (iop::kRamSize - 1)) + chunk > iop::kRamSize) {
             bad_span("ADMA sound input", t.madr, chunk, "read round to the start");
             for (std::uint32_t i = 0; i < chunk; ++i) wrapped[i] = *ram_ptr(t.madr + i);
             src = wrapped;
         }
-        static const char *const trace_pieces = std::getenv("PS2_TRACE_ADMA");  // "2": every piece the chip takes in, with the time (see dma())
+        static const char *const trace_pieces = std::getenv("PS2_TRACE_ADMA");
         if (trace_pieces && trace_pieces[0] == '2')
             std::fprintf(stderr, "[adma-piece] %.5f s core %d reads 0x%06X (%u bytes), %u bytes of the block left, %u frames waiting\n",
                          static_cast<double>(kernel::now()) / 36864000.0, core, t.madr, chunk, t.bytes, k.input_count);
-        // PS2_DUMP_ADMA=file (porting work): the sound exactly as the chip takes it in, piece by piece, at the moment it takes it
         static const char *const dump_adma = std::getenv("PS2_DUMP_ADMA");
         if (dump_adma && !snapshot::speculating()) {
             if (std::FILE *f = std::fopen(dump_adma, "ab")) {
@@ -620,10 +558,6 @@ void feed_input(int core) {
         }
         t.madr += chunk;
         t.bytes -= chunk;
-        // The channel's address register moves on with each piece the chip takes in, as on the console, where the chip asks for the
-        // next piece each time 256 samples of its input buffer have played. Drivers read it to see how far a looping stream has got
-        // (libsd's BlockTransStatus); GTA Vice City's sound driver times the chip with it at start-up (issue 100). Only the
-        // newest transfer shows there: an older one still queued ahead of it is not what the register holds.
         if (t.channel >= 0 && k.transfers.size() == 1) hw::dma_progress(static_cast<unsigned>(t.channel), t.madr);
         if (!t.bytes) {
             const int channel = t.channel;
@@ -633,7 +567,6 @@ void feed_input(int core) {
     }
 }
 
-// One batch of the sound that comes in by DMA, times its volume (BVOL).
 void render_input(int core, Side (&in)[2], std::int16_t *raw_l, std::int16_t *raw_r) {
     Core &k = g_cores[core];
     const std::int32_t volume[2] = {static_cast<std::int16_t>(k.bvol[0]), static_cast<std::int16_t>(k.bvol[1])};
@@ -654,10 +587,6 @@ void render_input(int core, Side (&in)[2], std::int16_t *raw_l, std::int16_t *ra
     }
 }
 
-// The master volume (MVOL) is a volume register like a voice's: fixed, or moving by itself with bit 15 set. The volume it has now can be read
-// (MVOLX, 0x10/0x12 of the master block; writes to it do nothing). It lives in unused words of the core's register array, as the noise
-// does: the level where the master block from 0x10 on is kept (0x3E0/0x3E2), the counter of a moving one at 0x3D6/0x3D8.
-// A state from before that has another value in the word kStateMark (adopt() below).
 constexpr std::uint32_t kStateMark = 0x3DE;
 constexpr std::uint16_t kStateNow = 0x5350;
 constexpr std::uint32_t kMasterLevel = 0x3E0, kMasterCounter = 0x3D6;
@@ -677,16 +606,6 @@ void run_master(Core &k, unsigned side, Side &volume) {
     }
 }
 
-// The reverb. The chip's reverb is the one of the first PlayStation's sound chip, written about in the public PlayStation hardware
-// documentation (nocash's psx-spx, "SPU Reverb"): a short ring of memory (from ESA to the end given by EEA), two same-side and two
-// cross-side reflections with a damping filter, four early echoes (combs) and two all-pass filters, once for the left and once for the
-// right side. This version runs one step for every two output samples (24000 steps a second; the register values of the game are
-// those of the first chip, counted in 16-bit words) and reads the sum of everything sent to it (the wet side of the mixer), through the chip's filter (below). Where
-// each register sits (the 22 addresses from 0x2E4, the 10 volumes in the master block from 0x10) is read from what libsd writes:
-// the values of its "Studio Large" preset (dAPF1 0x38C = 0xE3 * 4, volumes 6F60 4FA8 BCE0 4510 BEF0 A680 5680 52C0 8000 8000, which sit
-// in the master block at 0x14 to 0x26 of each core; 0x10 and 0x12 are the current master volume, see run_master()).
-// The master block from 0x10 on is kept in the unused end of the core's register array (0x3E0 on), so a saved state needs nothing new
-// (a state saved before this existed has no volumes in it: its reverb stays silent until the game sets the reverb again).
 enum { kRevAddress = 0x2E4, kRevVolume = 0x3E4 };
 enum { kApf1Size, kApf2Size, kSameLDst, kSameRDst, kComb1L, kComb1R, kComb2L, kComb2R, kSameLSrc, kSameRSrc, kDiffLDst, kDiffRDst, kComb3L, kComb3R,
        kComb4L, kComb4R, kDiffLSrc, kDiffRSrc, kApf1LDst, kApf1RDst, kApf2LDst, kApf2RDst };
@@ -694,18 +613,14 @@ enum { kVolIir, kVolComb1, kVolComb2, kVolComb3, kVolComb4, kVolWall, kVolApf1, 
 
 std::int32_t mul15(std::int32_t sample, std::uint16_t volume) { return sample * static_cast<std::int16_t>(volume) >> 15; }
 
-// The reverb works at half the chip's rate, the left side in the even samples and the right side in the odd ones. A filter of 39 weights
-// (psx-spx, "Reverb Buffer Resampling"; PCSX2, ReverbResample.cpp) takes the sound down to that rate and brings the result up again. Every
-// second weight is 0 but the middle one, so a step costs 10 products (the weights are the same from both ends) and the middle.
 constexpr std::int32_t kTaps[10] = {-1, 2, -10, 35, -103, 266, -616, 1332, -2960, 10246}, kMiddle = 16384;
 constexpr unsigned kSteps = kBatch / 2;
-void filter(const std::int32_t *in, std::int32_t (&sum)[kSteps]) {  // in: 19 values more than steps
+void filter(const std::int32_t *in, std::int32_t (&sum)[kSteps]) {
     std::memset(sum, 0, sizeof sum);
     for (unsigned j = 0; j < 10; ++j)
         for (unsigned t = 0; t < kSteps; ++t) sum[t] += kTaps[j] * (in[t + j] + in[t + 19 - j]);
 }
 
-// Does a core wait for the reverb to touch its IRQ address? Every cell the reverb uses moves on by one word a step.
 void check_reverb_irq(std::uint32_t start, std::uint32_t size, std::uint32_t at, const std::uint32_t *cells, unsigned count) {
     for (const Core &k : g_cores) {
         if (!(k.attr & 0x40u) || k.irq || k.irqa - start >= size) continue;
@@ -718,7 +633,6 @@ void check_reverb_irq(std::uint32_t start, std::uint32_t size, std::uint32_t at,
     }
 }
 
-// The 'out' of 32 samples for the 32 samples of the wet side 'in'. step_base counts the reverb steps from the start of the run.
 void run_reverb(Core &k, std::uint64_t step_base, const Side (&in)[2], Side (&out)[2], ReverbHistory &history) {
     const auto reg32 = [&k](std::uint32_t off) { return static_cast<std::uint32_t>(k.regs[off >> 1]) << 16 | k.regs[(off + 2) >> 1]; };
     const std::uint32_t start = reg32(0x2E0) & kRamMask, end = ((static_cast<std::uint32_t>(k.regs[0x33C >> 1]) << 16) | 0xFFFFu) & kRamMask;
@@ -730,9 +644,6 @@ void run_reverb(Core &k, std::uint64_t step_base, const Side (&in)[2], Side (&ou
     std::uint32_t address[22];
     for (unsigned i = 0; i < 22; ++i) address[i] = reg32(kRevAddress + i * 4);
     const std::uint16_t *vol = &k.regs[kRevVolume >> 1];
-    // A cell of the ring is (at + offset + size + adjust) % size. Every offset is the same for the whole batch, so it is taken modulo the
-    // ring's size once here, and a step only adds and subtracts the size (at < size and offset < size): the same cell, without a 64-bit
-    // division for each of the 28 cells a step touches. The all-pass filters' "offset - back" is first cut to 32 bits as before.
     std::uint32_t off[22];
     for (unsigned i = 0; i < 22; ++i) off[i] = static_cast<std::uint32_t>(address[i] % size);
     const auto back_off = [&](unsigned apf, unsigned back) {
@@ -740,10 +651,10 @@ void run_reverb(Core &k, std::uint64_t step_base, const Side (&in)[2], Side (&ou
     };
     const std::uint32_t back_l[2] = {back_off(kApf1LDst, kApf1Size), back_off(kApf2LDst, kApf2Size)};
     const std::uint32_t back_r[2] = {back_off(kApf1RDst, kApf1Size), back_off(kApf2RDst, kApf2Size)};
-    const auto n32 = static_cast<std::uint32_t>(size);  // at most kRamWords
+    const auto n32 = static_cast<std::uint32_t>(size);
     std::uint32_t at = static_cast<std::uint32_t>(step_base % size);
     const auto before = [n32](std::uint32_t offset) { return offset ? offset - 1 : n32 - 1; };
-    struct Cells {  // one side's cells; 'cross' is the other side's, for the reflection from there
+    struct Cells {
         std::uint32_t same_src, same_dst, same_prev, cross_src, cross_dst, cross_prev, comb[4], apf1_src, apf1_dst, apf2_src, apf2_dst;
     };
     const Cells cells[2] = {
@@ -753,7 +664,6 @@ void run_reverb(Core &k, std::uint64_t step_base, const Side (&in)[2], Side (&ou
          {off[kComb1R], off[kComb2R], off[kComb3R], off[kComb4R]}, back_r[0], off[kApf1RDst], back_r[1], off[kApf2RDst]}};
     static_assert(sizeof(Cells) == 14 * sizeof(std::uint32_t));
     if ((g_cores[0].attr | g_cores[1].attr) & 0x40u) [[unlikely]] check_reverb_irq(start, n32, at, &cells[0].same_src, 28);
-    // Down to half the rate: at sample n the filter sees the 39 samples before n. Left steps are at even n, right ones at odd n.
     std::int32_t input[2][kSteps];
     for (unsigned side = 0; side < 2; ++side) {
         std::int16_t x[39 + kBatch];
@@ -771,11 +681,9 @@ void run_reverb(Core &k, std::uint64_t step_base, const Side (&in)[2], Side (&ou
     std::uint16_t *const ring = g_ram.data() + start;
     for (unsigned t = 0; t < kSteps; ++t, at = at + 1 == n32 ? 0 : at + 1)
         for (unsigned side = 0; side < 2; ++side) {
-            // a cell of the ring, 'offset' words away from where this step is (a step further on, the same cell is one nearer to the writer)
             const auto place = [&](std::uint32_t offset) { return at + offset < n32 ? at + offset : at + offset - n32; };
             const auto cell = [&](std::uint32_t offset) { return static_cast<std::int32_t>(static_cast<std::int16_t>(ring[place(offset)])); };
             const auto store = [&](std::uint32_t offset, std::int32_t value) { ring[place(offset)] = static_cast<std::uint16_t>(clamp16(value)); };
-            // everything is read before anything is written, and only what goes into the memory or out is cut to 16 bits
             const Cells &c = cells[side];
             const std::int32_t same_prev = cell(c.same_prev), cross_prev = cell(c.cross_prev), d1 = cell(c.apf1_src), d2 = cell(c.apf2_src);
             const std::int32_t same = mul15(input[side][t] + mul15(cell(c.same_src), vol[kVolWall]) - same_prev, vol[kVolIir]) + same_prev;
@@ -789,7 +697,6 @@ void run_reverb(Core &k, std::uint64_t step_base, const Side (&in)[2], Side (&ou
             store(c.apf2_dst, apf2);
             made[side][19 + t] = clamp16(d2 + mul15(apf2, vol[kVolApf2]));
         }
-    // Up again: the weights are twice as large (the middle one is cut to 0x7FFF). In the samples between two of a side's steps only the middle counts.
     for (unsigned side = 0; side < 2; ++side) {
         std::int32_t sum[kSteps];
         filter(made[side], sum);
@@ -801,10 +708,6 @@ void run_reverb(Core &k, std::uint64_t step_base, const Side (&in)[2], Side (&ou
     }
 }
 
-// Each core streams every sample into fixed rings in SPU RAM, per core c at c*0x800: input L/R (core 1's input is core 0's
-// output), voice 1, voice 3; at 0x1000+c*0x800: dry L/R, wet L/R. Those writes trip IRQA, and some games (Burnout 3:
-// IRQA 0x400) use that as their audio clock. The mixer also reads each core's input buffer (0x2000 + c*0x400, left and right) at the same
-// place all the time, whether a stream plays or not, and that reaches the address too. One range check per ring per batch keeps it cheap.
 void write_rings(int core, const std::int16_t (*rings)[kBatch]) {
     const auto pos = static_cast<std::uint32_t>(g_next_tick / (kBatch * kCyclesPerSample) % (kRingWords / kBatch) * kBatch);
     for (std::uint32_t r = 0; r < 8; ++r) {
@@ -815,9 +718,6 @@ void write_rings(int core, const std::int16_t (*rings)[kBatch]) {
     for (std::uint32_t side = 0; side < 2; ++side) check_irq(kInputBase[core] + side * kRingWords + pos, kBatch);
 }
 
-// Every voice reads the header of the block it is in again with each sample (PCSX2, UpdateBlockHeader), so an address at the start of that
-// block is reached at once when the interrupt is switched on, and also by a voice whose pitch is 0. Once a batch here. The words behind the
-// header are only reached when the voice gets there (key_on() and run_reader() look at the whole block at once).
 void check_voice_blocks() {
     for (const Core &waiting : g_cores) {
         if (!(waiting.attr & 0x40u) || waiting.irq) continue;
@@ -827,7 +727,6 @@ void check_voice_blocks() {
     }
 }
 
-// The sound summary's view of the cores, refreshed every 256 batches (about 0.17 s of sound): what is playing and where it goes.
 void publish_live() {
     constexpr auto kRelaxed = std::memory_order_relaxed;
     for (int c = 0; c < 2; ++c) {
@@ -880,9 +779,9 @@ void note_batch(const std::int32_t (&peak_pre)[2], std::int32_t peak_out) {
 void tick() {
     const cost::Timer time_it(cost::kSpuTick);
     std::int16_t out[kBatch * 2];
-    Side core0[2] = {};  // what core 0 hands to core 1, after core 0's master volume
+    Side core0[2] = {};
     std::int16_t rings[2][8][kBatch] = {};
-    std::int32_t peak_pre[2] = {}, peak_out = 0;  // for the problem report: the loudest sample before and after the master volume
+    std::int32_t peak_pre[2] = {}, peak_out = 0;
     static const bool count_enabled = std::getenv("PS2_SPU2_COUNT") != nullptr;
     const bool output = !snapshot::speculating();
     const bool count = count_enabled && output;
@@ -894,13 +793,10 @@ void tick() {
         Side dry[2] = {}, wet[2] = {}, in[2], mix[2];
         std::int16_t noise[kBatch];
         run_noise(g_cores[c], noise);
-        // The digital output passes a finished AC3 or DTS stream on ("bypass" with a bitstream): core 0's sound is that stream then, noise to a
-        // loudspeaker, and does not go into core 1 (PCSX2, PlayMode 4). The game sends its normal sound through core 1 beside it.
         const std::int32_t heard = c == 0 && (g_spdif_out & 0x100u) && !(g_spdif_mode & 0x2u) ? 0 : -1;
         const std::uint32_t non = g_cores[c].regs[0x184 >> 1] | static_cast<std::uint32_t>(g_cores[c].regs[0x186 >> 1] & 0xFFu) << 16;
-        // PMON (0x180/0x182): the pitch of these voices follows the sound of the voice before them, sample by sample (vibrato, sirens, engines)
         const std::uint32_t pmon = (k.regs[0x180 >> 1] | static_cast<std::uint32_t>(k.regs[0x182 >> 1] & 0xFFu) << 16) & ~1u;
-        Side made[2] = {};  // the voice before this one and this one, in turn
+        Side made[2] = {};
         for (int i = 0; i < 24; ++i) {
             Voice &v = g_cores[c].voices[i];
             const bool active_voice = v.key_on || v.phase != kOff;
@@ -915,12 +811,6 @@ void tick() {
             render_voice(v, static_cast<unsigned>(i), route, dry, wet, made[i & 1], pmon >> i & 1u ? &made[~i & 1] : nullptr, i == 1 ? rings[c][2] : i == 3 ? rings[c][3] : nullptr,
                          (non >> i) & 1u ? noise : nullptr);
         }
-        // The core's mixer. The voices' sums are saturated to 16 bits (that is also what goes into the chip's memory), then the voices,
-        // the stream input and, on core 1, the sound of core 0 (after core 1's volume for it, AVOL) are added as the switches of MMIX
-        // say, once dry and once for the reverb. The core's mix is saturated again before its master volume: the mixer's path is 16 bits
-        // wide, as is the sample the chip hands out. Unsaturated, a loud mix overflowed the 32-bit product (above about 65,540 times the
-        // full master volume 0x7FFE): a report for Ace Combat 04's bomb impacts (up to 15 voices of one rumble, hard right) gave a sum of
-        // 83203, which wrapped negative, so the right side jumped between full positive and full negative (a loud crackle).
         render_input(c, in, c ? nullptr : rings[0][0], c ? nullptr : rings[0][1]);
         for (unsigned side = 0; side < 2; ++side) {
             const std::int32_t from_core0 = static_cast<std::int16_t>(k.avol[side]);
@@ -936,7 +826,7 @@ void tick() {
             Side echo[2];
             run_reverb(k, g_next_tick / (2 * kCyclesPerSample), wet, echo, g_reverb_history[c]);
             for (unsigned side = 0; side < 2; ++side) {
-                const std::int32_t volume = static_cast<std::int16_t>(k.evol[side]);  // unlike MVOL a plain signed number, no sweep
+                const std::int32_t volume = static_cast<std::int16_t>(k.evol[side]);
                 for (unsigned n = 0; n < kBatch; ++n) mix[side][n] += echo[side][n] * volume >> 15;
             }
         }
@@ -952,7 +842,7 @@ void tick() {
             peak_pre[c] = std::max(peak_pre[c], loudest);
             if (c) {
                 peak_out = std::max(peak_out, loudest_out);
-                for (unsigned n = 0; n < kBatch; ++n) out[n * 2 + side] = clamp16(made[n]);  // -1.0 times -1.0 is one too many
+                for (unsigned n = 0; n < kBatch; ++n) out[n * 2 + side] = clamp16(made[n]);
             } else {
                 for (unsigned n = 0; n < kBatch; ++n) core0[side][n] = made[n] & heard;
                 for (unsigned n = 0; n < kBatch; ++n) rings[1][side][n] = static_cast<std::int16_t>(core0[side][n]);
@@ -980,7 +870,7 @@ void tick() {
     kernel::schedule(g_next_tick, kernel::Job{kernel::kJobSpuTick});
 }
 
-constexpr std::uint32_t kTransferIrq = 1;  // a job of the chip that is not a batch: a transfer reaches the IRQ address in `b`
+constexpr std::uint32_t kTransferIrq = 1;
 
 void keep_ticking() {
     if (g_tick_pending) return;
@@ -992,16 +882,11 @@ void keep_ticking() {
 std::uint32_t set_hi(std::uint32_t address, std::uint32_t v) { return ((v & 0xFu) << 16) | (address & 0xFFFFu); }
 std::uint32_t set_lo(std::uint32_t address, std::uint32_t v) { return (address & 0xF0000u) | (v & 0xFFFFu); }
 
-// How many samples the chip has made since the last batch of ours (0 to kBatch): it makes one every 768 cycles, we make 32 at once.
 unsigned samples_into_batch() {
     const std::uint64_t now = kernel::now(), batch = g_next_tick - kBatch * kCyclesPerSample;
     return now <= batch ? 0u : static_cast<unsigned>(std::min<std::uint64_t>((now - batch) / kCyclesPerSample, kBatch));
 }
 
-// The envelope register (ENVX). A voice keyed on since the last batch still has the level 0 it starts from here, for up to 0.67 ms, while
-// on the chip its envelope rises from the first sample on. A driver takes a level of 0 for "this sound is over": Sony's MultiStream
-// starts a stream's voice, sleeps 40 us (two samples) and then looks, and it closed the stream again whenever no batch had come in
-// between. NHL Hitz 20-03 waited for ever for such a stream (issue #283). So such a voice's level is worked out up to now.
 std::uint32_t envx(const Voice &v) {
     if (v.phase != kAttack || v.env.level || v.env.counter) return static_cast<std::uint32_t>(v.env.level);
     Phase phase = v.phase;
@@ -1037,16 +922,12 @@ std::uint32_t read_voice(Core &k, std::uint32_t off) {
     }
 }
 
-// PS2_TRACE_SPU2 also reports the first few voice volumes written in sweep mode (bit 15), which fades a voice instead of setting it
 bool trace_sweep(std::uint32_t value) {
     static const bool trace = std::getenv("PS2_TRACE_SPU2") != nullptr;
     static int reported = 0;
     return trace && (value & 0x8000u) && !snapshot::speculating() && reported++ < 40;
 }
 
-// The chip collects key ons and key offs and looks at them once a sample, the offs first (PCSX2, TimeUpdate): a voice that gets both within
-// the same sample plays, whichever came last. The key off of a voice that was keyed on in this very sample does nothing here therefore, and
-// a start address written after the key on but in the same sample is the one it starts from.
 bool just_keyed_on(const Voice &v) {
     return v.phase == kAttack && !v.env.level && !v.env.counter && !v.position && v.block[0] == (v.ssa & kRamMask) && v.kon_sample == samples_into_batch();
 }
@@ -1090,17 +971,12 @@ void write_voice(Core &k, std::uint32_t off, std::uint32_t value) {
     }
 }
 
-// PS2_TRACE_KON: key on/off events and the reads that see a voice's state before its key on took effect
 bool trace_kon() {
     static const bool on = std::getenv("PS2_TRACE_KON") != nullptr;
     return on;
 }
 double trace_time() { return g_first_tick ? static_cast<double>(kernel::now() - g_first_tick) / 36864000.0 : 0.0; }
 
-// The chip takes a key on within a sample: ENDX, ENVX and NAX of the voice start over at once. The sound driver may look at them
-// right after the key on (Urban Reign's NUSOUND does), and a voice still marked as ended there is taken for a free one and given to
-// the next sound, so the first sound (a fighter's cry when knocked out) never plays. PS2_SPU2_KON_LATE=1 keeps the old way (the key
-// on waits for the next batch of 32 samples), to compare.
 bool kon_late() {
     static const bool on = std::getenv("PS2_SPU2_KON_LATE") != nullptr;
     return on;
@@ -1123,12 +999,11 @@ void key(Core &k, std::uint32_t mask, bool on) {
             v.phase = kRelease;
             v.env.counter = 0;
         }
-        // for the problem report
         if (snapshot::speculating()) continue;
         Bucket &b = bucket();
         const int c = static_cast<int>(&k - g_cores);
         if (on) {
-            bool data = false;  // does the sound data at the voice's start address hold anything (a block of zeros is silence)?
+            bool data = false;
             for (unsigned w = 0; w < 8; ++w) data |= g_ram[(v.ssa + w) & kRamMask] != 0;
             bump(b.kon[c]);
             bump(g_totals.kon[c]);
@@ -1144,10 +1019,6 @@ void key(Core &k, std::uint32_t mask, bool on) {
     }
 }
 
-// STATX (0x344), as PCSX2 has it: bit 7 "ready for a transfer" and bit 10 "a transfer runs". Ready goes off when the core is given no transfer
-// mode (ATTR bits 5-4) and comes back when it is given one; a transfer (not the auto-DMA) turns it off and the busy bit on until it ends.
-// libsd's start waits for (STATX & 0x7FF) == 0 after it wrote ATTR without a mode, and for bit 7 after a transfer. The word lives in the
-// register array, the time at which the running transfer ends in four unused words behind the registers.
 constexpr std::uint32_t kStatx = 0x344, kReady = 0x80, kBusy = 0x400, kBusyUntil = 0x3C8;
 void transfer_ended(Core &k) {
     std::uint16_t &statx = k.regs[kStatx >> 1];
@@ -1207,7 +1078,7 @@ void write_core(int core, std::uint32_t off, std::uint32_t value) {
         write_voice(k, off, value);
         return;
     }
-    if (off == 0x344) return;  // the status is read-only
+    if (off == 0x344) return;
     k.regs[off >> 1] = static_cast<std::uint16_t>(value);
     switch (off) {
     case 0x19A:
@@ -1284,8 +1155,6 @@ void write_global(std::uint32_t off, std::uint32_t value) {
 
 }
 
-// What the chip's registers and memory hold when a game starts, as the console's own start-up leaves them (read from consoles, PCSX2's
-// V_Core::Init and SPU2 reset): a sound driver that trusts one of them works. Mega Man X7 needs the block at 0xE870.
 constexpr std::uint32_t kIdleBlock = 0x2800;
 
 void reset() {
@@ -1294,7 +1163,6 @@ void reset() {
     for (Core &k : g_cores) {
         k = Core{};
         k.mvol[0] = k.mvol[1] = 0;
-        // the mixer's switches as the console's start-up program leaves them: a driver that never touches them is heard
         for (std::uint32_t off = 0x188; off < 0x198; off += 4) {
             k.regs[off >> 1] = 0xFFFF;
             k.regs[(off + 2) >> 1] = 0x00FF;
@@ -1302,7 +1170,7 @@ void reset() {
         k.regs[0x198 >> 1] = &k == &g_cores[0] ? 0xFF0 : 0xFFC;
         k.regs[kStateMark >> 1] = kStateNow;
         k.regs[kStatx >> 1] = kReady;
-        for (Voice &v : k.voices) {  // every voice runs silently round the block at 0x2800, and all have reached its end
+        for (Voice &v : k.voices) {
             v.pitch = 0x3FFF;
             v.ssa = v.lsax = v.next = v.block[0] = v.block[1] = kIdleBlock;
             v.end = true;
@@ -1320,9 +1188,8 @@ void reset() {
     clear_summary();
     const std::string chip = os::env("PS2_DUMP_AUDIO"), out = os::env("PS2_AUDIO_DUMP");
     if (!chip.empty() && g_chip_wav.open(chip)) std::fprintf(stderr, "[spu2] writing the sound chip's output to %s\n", chip.c_str());
-    // the sink is set before the machine resets (host/window.cpp opens the sound device first)
     if (!out.empty() && out != chip && !g_sink && g_out_wav.open(out)) std::fprintf(stderr, "[spu2] writing the sound to %s (no sound device)\n", out.c_str());
-    if (g_chip_wav || g_out_wav) {  // not left to the objects' destructors: they do not run where os::end_before_driver_teardown() ends the process
+    if (g_chip_wav || g_out_wav) {
         static const bool registered = (os::at_exit([] { g_chip_wav.close(); g_out_wav.close(); }), true);
         static_cast<void>(registered);
     }
@@ -1357,7 +1224,7 @@ void write(std::uint32_t a, std::uint32_t v, unsigned size) {
     else if (off < 0x7B0u) {
         const std::uint32_t core = (off - 0x760u) / 0x28, at = (off - 0x760u) % 0x28;
         if (at < 4) set_master(g_cores[core], at / 2, static_cast<std::uint16_t>(v));
-        else if (at != 0x10 && at != 0x12) {  // the volume as it is now: Tokyo Xtreme Racer Zero writes it, which does nothing (PCSX2)
+        else if (at != 0x10 && at != 0x12) {
             if (std::uint16_t *reg = master_reg(static_cast<int>(core), at)) *reg = static_cast<std::uint16_t>(v);
         }
         static const bool trace = std::getenv("PS2_TRACE_SPU2") != nullptr;
@@ -1369,12 +1236,6 @@ void write(std::uint32_t a, std::uint32_t v, unsigned size) {
 
 namespace {
 
-// A stream starts into an empty input buffer (the first block, or the first after the game turned ADMA off, which empties it). On the
-// console the input buffer is a ring of 512 samples that the chip reads at the same position as it writes its output rings, and it asks
-// for the next piece each time it has played half of it, so a piece only ever goes into the half that is not playing. The first piece
-// therefore plays from the next half boundary on, and every later one comes in exactly as a half ends, in step with the output rings.
-// Here the buffer is a queue: start it at the ring position the next batch plays, with silence up to that boundary. A driver that times
-// the chip with the stream (GTA Vice City's sound driver at start-up, issue 100) sees the pieces come at the moments it expects.
 static_assert(kInputFrames == kRingWords, "the input buffer runs in step with the output rings");
 void align_input(Core &k) {
     const auto pos = static_cast<unsigned>(g_next_tick / (kBatch * kCyclesPerSample) % (kRingWords / kBatch) * kBatch);
@@ -1390,7 +1251,7 @@ void dma(int core, std::uint32_t madr, std::uint32_t words, bool to_spu, int cha
     keep_ticking();
     Core &k = g_cores[core];
     if (to_spu && (k.admas & (1u << core))) {
-        static const bool trace_adma = std::getenv("PS2_TRACE_ADMA") != nullptr;  // porting work: when each ADMA block starts, and the blocks
+        static const bool trace_adma = std::getenv("PS2_TRACE_ADMA") != nullptr;
         if (trace_adma) std::fprintf(stderr, "[adma] core %d dma of %u bytes from 0x%06X at %.4f s, %u frames already waiting, %zu transfers queued\n", core, words * 4, madr,
                                                         g_first_tick ? static_cast<double>(kernel::now() - g_first_tick) / 36864000.0 : 0.0, k.input_count, k.transfers.size());
         if (!k.input_count && k.transfers.empty()) align_input(k);
@@ -1399,9 +1260,6 @@ void dma(int core, std::uint32_t madr, std::uint32_t words, bool to_spu, int cha
         return;
     }
     const std::uint32_t halfwords = words * 2;
-    // A transfer in either direction reaches the IRQ address of both cores, but not when it starts there: Chaos Legion waits for the start of
-    // the half of its double buffer that it fills at that moment, and an interrupt from that transfer would leave its voices in the same
-    // samples for ever (PCSX2, FinishDMAwrite, which also has the time: with the end of the piece of 256 halfwords the address is in).
     for (unsigned c = 0; c < 2; ++c) {
         const Core &waiting = g_cores[c];
         const std::uint32_t ahead = (waiting.irqa - k.tsa) & kRamMask;
@@ -1421,19 +1279,11 @@ void dma(int core, std::uint32_t madr, std::uint32_t words, bool to_spu, int cha
         bump(g_totals.uploads[core]);
         stamp(g_totals.last_upload[core]);
     }
-    // The end of the transfer comes late enough for the driver to be ready for it. Sony's EZADPCM.IRX starts a transfer and only then puts
-    // in the handler that wakes it; with a quick end (words / 4, also words * 8) the wake-up was lost and Atelier Iris repeated the last
-    // syllable of a voice line for good (#258). 48 cycles a word is one 64-byte block (the size of the chip's input queue) per
-    // sample of the chip. The real rate is not documented here (psx-spx measures 4 cycles a word for the first console's bus and doubts
-    // that the sound chip keeps up with it), so this figure rests on the game.
     const std::uint64_t end = kernel::now() + 64 + static_cast<std::uint64_t>(words) * 48;
     transfer_started(k, end);
     if (channel >= 0) kernel::schedule(end, kernel::Job{kernel::kJobDmaDone, static_cast<std::uint32_t>(channel)});
 }
 
-// The game stopped the DMA channel of the core (the start bit written as 0): the auto-DMA blocks that were still waiting to go into the
-// input buffer are dropped, as the stopped channel would not have sent them. Without this the old blocks stay in the queue, play ahead of
-// the blocks of the next transfer and keep the stream one block off for as long as the game streams.
 void dma_stop(int core) {
     Core &k = g_cores[core];
     static const bool trace_adma = std::getenv("PS2_TRACE_ADMA") != nullptr;
@@ -1442,7 +1292,7 @@ void dma_stop(int core) {
                      g_first_tick ? static_cast<double>(kernel::now() - g_first_tick) / 36864000.0 : 0.0, k.transfers.size(), k.input_count);
     k.transfers.clear();
     if (k.regs[kStatx >> 1] & kBusy) transfer_ended(k);
-    kernel::cancel(kernel::kJobDmaDone, core == 0 ? 4u : 7u);  // its end must not end the transfer the driver starts next
+    kernel::cancel(kernel::kJobDmaDone, core == 0 ? 4u : 7u);
     if (!snapshot::speculating()) {
         bump(g_totals.adma_stops[core]);
         stamp(g_totals.last_stop[core]);
@@ -1472,8 +1322,6 @@ void dump_voices() {
         }
 }
 
-// Called when the run ends (with PS2_DUMP_AUDIO set): closes the files the sound went into while it ran, the one path names
-// included. A file left open is closed by the exit work registered when it was opened, or keeps its last header update.
 void dump_audio(const char *) {
     g_chip_wav.close();
     g_out_wav.close();
@@ -1485,32 +1333,27 @@ namespace ps2::iop::spu2 {
 
 namespace {
 
-// A core loaded from a state that was saved before the words of the register array it lacks were in use: give them what the chip would hold.
 void adopt(Core &k) {
     if (k.regs[kStateMark >> 1] == kStateNow) return;
     k.regs[kStateMark >> 1] = kStateNow;
     k.regs[kStatx >> 1] = k.attr & 0x30u ? kReady : 0;
     for (unsigned side = 0; side < 2; ++side) {
-        // a moving master volume was played at full volume: take it as arrived where it was going
         k.regs[(kMasterLevel >> 1) + side] = static_cast<std::uint16_t>(k.mvol[side] & 0x8000u ? k.mvol[side] & 0x2000u ? 0 : 0x7FFF : k.mvol[side] << 1);
         k.regs[(kMasterCounter >> 1) + side] = 0;
     }
-    if (!k.regs[0x198 >> 1]) k.regs[0x198 >> 1] = &k == &g_cores[0] ? 0xFF0 : 0xFFC;  // never written: what the chip starts with
+    if (!k.regs[0x198 >> 1]) k.regs[0x198 >> 1] = &k == &g_cores[0] ? 0xFF0 : 0xFFC;
 }
 
 }
 
 void state(ps2::state::Stream &s) {
     s.tag("spu2");
-    // Keep the vector length in the disk format. The chip has a fixed amount
-    // of RAM and its tracked pages must never move during a checkpoint.
     if (s.count(g_ram.size()) != g_ram.size()) throw std::runtime_error("invalid SPU2 RAM size");
     s.pages(g_ram.data(), g_ram.size() * sizeof(g_ram[0]));
     if (s.transient()) {
         s.pod(g_block_end);
         s.pod(g_reverb_history);
     } else if (s.loading()) {
-        // the saved states have no room for the reverb filter's last 39 samples (under 1 ms): always start it empty, so that a state sounds the same each time
         for (ReverbHistory &h : g_reverb_history) h = {};
     }
     for (Core &k : g_cores) {
@@ -1556,7 +1399,6 @@ struct Window {
     std::uint32_t peak_pre[2] = {}, peak_out = 0;
 };
 
-// the sums of the buckets of the last kWindowSeconds seconds of IOP time (4 to 5 seconds, since the newest one is still filling)
 Window window(std::uint64_t now) {
     Window w;
     const std::uint64_t current = now / kClockHz + 1;
@@ -1586,20 +1428,16 @@ std::string text(const char *format, ...) {
     return buffer;
 }
 
-// "never" or "3.2 s ago" for a time stamp (IOP time plus 1, 0 = never)
 std::string ago(std::uint64_t stamp, std::uint64_t now) {
     if (!stamp) return "never";
     const double seconds = stamp - 1 > now ? 0.0 : static_cast<double>(now - (stamp - 1)) / static_cast<double>(kClockHz);
     return text("%.1f s ago", seconds);
 }
 
-// a master or bus volume register is zero when it is not sweeping and its 15 value bits are 0
 bool volume_set(std::uint32_t reg) { return (reg & 0x8000u) || (reg & 0x7FFFu); }
 
-}  // namespace
+}
 
-// The sound part of the problem report: plain lines (indented four spaces) that tell from one report whether the game's sound driver
-// starts voices, whether sound data reached the sound memory, whether the stream (auto-DMA) goes on and whether anything comes out.
 std::string summary() {
     constexpr auto kRelaxed = std::memory_order_relaxed;
     const std::uint64_t now = kernel::now();
@@ -1652,7 +1490,6 @@ std::string summary() {
     }
     out += text("    loudness:        last 5 s: loudest output sample %u of 32767 (core 0 before its master volume %u, core 1 %u); since start %u\n", w.peak_out, w.peak_pre[0], w.peak_pre[1], t.peak_out.load(kRelaxed));
 
-    // the one-line reading, only where the numbers make it safe to say
     const bool playing_now = g_live.playing[0].load(kRelaxed) + g_live.playing[1].load(kRelaxed) > 0;
     const bool active = sum2w(w.kon) > 0 || playing_now || stream_flowing;
     const bool ever_started = sum2(t.kon) > 0 || sum2(t.adma_bytes) > 0;
@@ -1661,7 +1498,7 @@ std::string summary() {
         meaning = sum2(t.upload_bytes) ? "sound data was loaded, but no voice was ever started and no stream ever ran: the game's sound driver has not played anything yet."
                                        : "no sound data was ever loaded and no voice or stream was ever started: the game's sound driver is probably not running.";
     } else if (active && w.peak_out == 0) {
-        int muted_core = -1, quiet_stream = -1;  // a core that makes sound before its master volume but has it at zero; a stream whose input volume is zero
+        int muted_core = -1, quiet_stream = -1;
         for (int c = 0; c < 2; ++c) {
             if (w.peak_pre[c] && !volume_set(g_live.mvol[c][0].load(kRelaxed)) && !volume_set(g_live.mvol[c][1].load(kRelaxed))) muted_core = c;
             if (w.adma[c] && !volume_set(g_live.bvol[c][0].load(kRelaxed)) && !volume_set(g_live.bvol[c][1].load(kRelaxed))) quiet_stream = c;

@@ -35,12 +35,12 @@ namespace ps2::vu { extern std::uint32_t g_trace_vu1_pc; void trace_dump(const c
 
 namespace ps2::gs {
 
-namespace trace {  // defined further down (PS2_TRACE_DRAWS)
+namespace trace {
 extern std::uint64_t g_frame, g_number;
 extern int g_path;
 bool traced(std::uint64_t frame);
 void offset_set(int ctx, std::uint64_t value);
-bool any();  // PS2_TRACE_DRAWS is set: kick() looks at this flag instead of calling into the trace code for every shape
+bool any();
 }
 
 State g_state;
@@ -50,16 +50,16 @@ void serve_state(const void *payload);
 
 namespace {
 
-alignas(4096) std::uint8_t g_memory[kMemorySize];  // whole pages for the snapshot write guard
+alignas(4096) std::uint8_t g_memory[kMemorySize];
 
 std::uint64_t g_pmode, g_smode1, g_smode2, g_srfsh, g_synch1, g_synch2, g_syncv;
 std::uint64_t g_dispfb[2], g_display[2], g_extbuf, g_extdata, g_extwrite, g_bgcolor;
 std::uint64_t g_csr = 0x551B4000ull, g_imr = 0x7F00ull, g_busdir, g_siglblid;
-std::uint32_t g_finish_pending = 0;  // FINISH events that arrived while CSR.FINISH was still set; raised as the game clears the bit
-bool g_path1_drawing = false;  // one thread: write() is drawing a PATH1 packet (path1_drawing)
-std::uint32_t g_finish_queued = 0;   // FINISH writes that came while an earlier one was still on its way; each gets its own event (not in a state)
+std::uint32_t g_finish_pending = 0;
+bool g_path1_drawing = false;
+std::uint32_t g_finish_queued = 0;
 std::uint64_t g_primitives = 0;
-constexpr std::uint64_t kFinishDelay = 1000; // EE cycles from the FINISH write to CSR.FINISH
+constexpr std::uint64_t kFinishDelay = 1000;
 
 #ifdef PS2_GPU
 bool gpu_on() { return gpu::mode() != gpu::Mode::off; }
@@ -73,13 +73,6 @@ bool trace_display() {
     static const bool enabled = std::getenv("PS2_TRACE_DISPLAY") != nullptr;
     return enabled && !snapshot::speculating();
 }
-// The lines of the picture the video mode displays: DH+1 lines at most, no more than the mode has (PAL 288 a field, NTSC 240; twice
-// that interlaced), and fewer when the game moves the display rectangle down. DY counts lines from the top of the frame and the mode's
-// first line is `top` (36 PAL, 25 NTSC; doubled interlaced): a rectangle that starts `below` lines under it loses that many lines at
-// the bottom of the TV picture. Follows upstream a75fcdd and fe11596 (snuri00/ps2-web-recomp).
-// Only the TV modes have those limits: NTSC (2) and PAL (3) of SetGsCrt, and 0 when it was never called. Progressive scan (480p 0x50),
-// 1080i, 720p and VGA (the mode values of ps2sdk's graph library) show DH+1 lines whatever DY says, so a game moved to 480p by a
-// no-interlacing patch is not cut to half of its height (upstream has this fault).
 std::uint32_t shown_lines(std::uint32_t dh, std::uint32_t dy, std::uint64_t smode2) {
     const std::uint32_t mode = hw::crt_mode();
     if (mode != 0u && mode != 2u && mode != 3u) return dh;
@@ -89,26 +82,12 @@ std::uint32_t shown_lines(std::uint32_t dh, std::uint32_t dy, std::uint64_t smod
     const std::uint32_t below = dy > top ? std::min(dy - top, span) : 0u;
     return std::min({dh, lines, below ? span - below : lines});
 }
-// Height of the displayed picture in lines. The display rectangle's height DH+1 counts lines of the video frame, and a TV picture
-// cannot have more than 576 of them (PAL; NTSC has 480). A game in interlaced field mode (SMODE2 INT=1, FFMD=0) that still asks for
-// more (Silent Hill 2 sets 896 for a 448 line picture) counts the lines of both fields: the picture is half of it.
-// `crop` is false for circuit 1 of the merged display: its rectangle sits where it sits to land in the picture, so its DY says nothing
-// about lines lost at the bottom (Devil May Cry's message strip).
 std::uint32_t display_height(std::uint64_t disp, std::uint64_t smode2, bool crop = true) {
     const std::uint32_t magv = (static_cast<std::uint32_t>(disp >> 27) & 3u) + 1;
     std::uint32_t dh = (static_cast<std::uint32_t>(disp >> 44) & 0x7FFu) + 1;
     if ((smode2 & 3u) == 1u && dh / magv > 576) dh /= 2;
     return shown_lines(dh, crop ? static_cast<std::uint32_t>(disp >> 12) & 0x7FFu : 0u, smode2) / magv;
 }
-// The two read circuits of the display (PMODE bits EN1 and EN2). With both on, the picture is circuit 2's, and circuit 1 shows over its own
-// rectangle of it, blended by PMODE's fixed alpha ALP (MMOD set, bits 8-15). Devil May Cry shows its typed message windows this way: a
-// 512x32 strip with the text sits at the end of video memory, circuit 1 puts it at the bottom of the picture, ALP is 0xFF (all of circuit 1),
-// and nothing else of the picture shows the text. Positions come from DISPLAY1/DISPLAY2 (DX, DY: where the rectangle starts, in video
-// clocks and lines, so the offset between the two is the offset in the picture).
-// Only that case is merged: ALP 0xFF, SLBG clear (circuit 2 is the base, not the background colour), the same magnification. Other
-// blends stay as they were, circuit 2 alone. In particular God of War and Resident Evil 4 turn both circuits on with ALP 0x80 and
-// the same picture one line apart: the hardware's anti-flicker filter, a blur that emulators usually leave out as well.
-// Source: the PMODE and DISPLAYx register descriptions of the GS user's manual, and what Devil May Cry shows.
 DisplayOverlay display_overlay(std::uint64_t pmode, std::uint64_t smode2, std::uint64_t fb1, std::uint64_t disp1, std::uint64_t disp2) {
     DisplayOverlay o;
     if ((pmode & 3u) != 3u || !(pmode & 0x20u) || (pmode & 0x80u) || ((pmode >> 8) & 0xFFu) != 0xFFu) return o;
@@ -131,23 +110,19 @@ DisplayOverlay display_overlay(std::uint64_t pmode, std::uint64_t smode2, std::u
 std::uint64_t g_writes[128];
 std::vector<std::uint32_t> g_gpu_frame;
 bool g_odd_field = false;
-// For another renderer only: when the vertical blank began, and whether the game's last read of CSR came so soon after it that the
-// console's FIELD bit would still have shown the old field (see priv_regs).
 std::uint64_t g_vblank_at = 0;
 bool g_field_read_early = false;
 
 struct Transfer {
     bool active = false;
-    std::uint8_t reserved[3]{};  // initialize the serialized alignment gap
+    std::uint8_t reserved[3]{};
     std::uint32_t x = 0, y = 0;
-    // For a renderer other than the one that saved (Extras). Both stood here unused (zero) before: `mark` is kMarked plus the kMark bits,
-    // `cbp` the colour table's CBP0 and CBP1 plus 1, 0 for none.
     std::uint32_t cbp = 0, mark = 0;
 } g_transfer;
 static_assert(sizeof(Transfer) == 20);
 
 constexpr std::uint32_t kMarked = 0x67730000u, kMarkClut = 1, kMarkEarly = 2;
-std::uint32_t g_clut_cbp[2] = {~0u, ~0u};  // CBP0 and CBP1 (TEX0's CLD 2 to 5)
+std::uint32_t g_clut_cbp[2] = {~0u, ~0u};
 
 std::uint32_t g_off32[32][64], g_offz32[32][64];
 std::uint32_t g_off16[64][64], g_off16s[64][64], g_offz16[64][64], g_offz16s[64][64];
@@ -248,11 +223,10 @@ struct CachedDownload {
     DownloadKey key;
     std::vector<std::uint8_t> data;
     std::uint64_t used;
-    std::uint64_t frame = 0;  // the frame the game last asked for this rectangle (frames_run)
-    std::uint32_t vram_lo = 0, vram_hi = 0;  // source VRAM byte range [lo, hi) for invalidation on host->local/local->local writes
+    std::uint64_t frame = 0;
+    std::uint32_t vram_lo = 0, vram_hi = 0;
 };
 
-// Conservative byte range [lo, hi) in GS VRAM touched by a transfer rectangle (source when src=true, destination when src=false).
 std::pair<std::uint32_t, std::uint32_t> transfer_vram_range(std::uint64_t buf, std::uint64_t pos, std::uint64_t reg, bool src) {
     const std::uint32_t shift = src ? 0u : 32u;
     const std::uint32_t bp = static_cast<std::uint32_t>(buf >> shift) & 0x3FFFu;
@@ -272,9 +246,6 @@ std::pair<std::uint32_t, std::uint32_t> transfer_vram_range(std::uint64_t buf, s
     return {lo, hi};
 }
 
-// A cached download stands in for a fresh one only while the game reads the same rectangle every frame or so (the case the cache is
-// for: the answer is then one frame old). A read of a rectangle last asked for longer ago than this waits for the real contents:
-// Urban Reign reads its pause background once per pause, and the cache gave it the picture of the pause before.
 constexpr std::uint64_t kCacheFrames = 2;
 
 std::mutex g_cache_mutex;
@@ -282,20 +253,14 @@ std::vector<CachedDownload> g_download_cache;
 std::atomic<std::uint32_t> g_download_cache_count{0};
 std::uint64_t g_cache_clock = 0;
 DownloadKey g_shadow{};
-// The GS-to-memory download the last TRXDIR seen by the emulation thread started, latched at that write as the GS does (the game may
-// set up its next transfer's registers before it is done reading). None while that TRXDIR started no download: a rectangle set up
-// where the GIF scan does not see it (REGLIST, PATH1 on the vector thread) then keeps the FIFO reading as full (download_left).
 struct ShadowDownload {
     bool active = false;
     std::uint32_t w = 0, h = 0, psm = 0;
-    std::uint64_t qwords = 0;  // the rectangle's size, a last part-filled quadword counted
-    std::uint32_t reads = 0;   // read_image calls since (PS2_TRACE_DOWNLOADS)
+    std::uint64_t qwords = 0;
+    std::uint32_t reads = 0;
 };
 ShadowDownload g_shadow_download{};
 
-// `refresh`: the drawing thread's fresh copy after a cache hit (kDownloadAsync). It updates the data of an entry that is still there and keeps
-// the frame the game asked in: stamped with the drawing thread's later frame, a read in the next frame would look like a same-frame re-read
-// and wait; an entry an upload or copy removed meanwhile stays removed (the copy was read before that write).
 void remember(const DownloadKey &key, const std::uint8_t *data, std::size_t bytes, bool refresh = false) {
     std::lock_guard lock(g_cache_mutex);
     auto it = std::find_if(g_download_cache.begin(), g_download_cache.end(), [&](const CachedDownload &c) { return c.key == key; });
@@ -325,9 +290,6 @@ void forget(const DownloadKey &key) {
     g_download_cache_count.store(static_cast<std::uint32_t>(g_download_cache.size()), std::memory_order_relaxed);
 }
 
-// Evict any cached GS->host download whose source VRAM range is overwritten by a host->local or local->local transfer.
-// Games like Ratchet: Deadlocked use the GS as a hardware texture swizzler by repeatedly uploading textures into the
-// same scratch VRAM slot and downloading them back; without invalidation, the cache returns the previous texture's pixels.
 void invalidate_download_cache(std::uint32_t lo, std::uint32_t hi) {
     if (!g_download_cache_count.load(std::memory_order_relaxed)) return;
     std::lock_guard lock(g_cache_mutex);
@@ -357,9 +319,6 @@ void download_source(const State &s) {
     }
     const std::pair<std::uint32_t, std::uint32_t> range{first, end - first};
     const bool seen = std::find(g_seen_ranges.begin(), g_seen_ranges.end(), range) != g_seen_ranges.end();
-    // A download started ahead lands before the game's next read of the cache (read_image); when none can be started (every slot waits) the
-    // rectangle is read now: ignoring that left the emulation's copy of it as it was, and the cached answer with it (issue #135, the bottom
-    // half of Code: Veronica X's blurred picture stayed at the effect's first frame).
     if (queue::active() && seen && gpu::download_async(g_memory, first, end - first, g_transfer_serial)) {
         g_transfer_stale = true;
         g_stale_first = first;
@@ -434,9 +393,6 @@ void local_copy() {
     const std::uint32_t ssax = static_cast<std::uint32_t>(pos) & 0x7FFu, ssay = static_cast<std::uint32_t>(pos >> 16) & 0x7FFu;
     const std::uint32_t dsax = static_cast<std::uint32_t>(pos >> 32) & 0x7FFu, dsay = static_cast<std::uint32_t>(pos >> 48) & 0x7FFu;
     const std::uint32_t rrw = static_cast<std::uint32_t>(reg) & 0xFFFu, rrh = static_cast<std::uint32_t>(reg >> 32) & 0xFFFu;
-    // TRXPOS.DIR (bits 59..60) selects the GS pixel-transmission scan order for overlapping copies;
-    // it does NOT flip or mirror the copied rectangle (dst(x, y) always receives src(x, y)).
-    // Buffering the source rectangle first already preserves overlap semantics without flipping.
     std::vector<std::uint32_t> pixels(static_cast<std::size_t>(rrw) * rrh);
     for (std::uint32_t y = 0; y < rrh; ++y)
         for (std::uint32_t x = 0; x < rrw; ++x)
@@ -446,15 +402,9 @@ void local_copy() {
             write_pixel(dpsm, dbp, dbw, (dsax + x) & 0x7FFu, (dsay + y) & 0x7FFu, pixels[y * rrw + x]);
 }
 
-// The colours a TEX0 loads, from g_memory into g_state.clut.
 void read_clut(std::uint64_t tex0) {
     const std::uint32_t cbp = static_cast<std::uint32_t>(tex0 >> 37) & 0x3FFFu;
     const std::uint32_t psm = static_cast<std::uint32_t>(tex0 >> 20) & 0x3Fu;
-    // The CLUT is a 32-bit container even when TEX0.CPSM says 24-bit: the
-    // hardware reads palette entries as 32-bit words (PCSX2 GSClut.cpp reads
-    // CPSM 24/32 identically as 32-bit). Masking to 24 bits here strips the
-    // alpha byte the game uploads (0x7f), so every indexed CPSM=1 draw blends
-    // against alpha 0 — the Hitz 2002 gray-silhouette failure.
     const std::uint32_t cpsm_raw = static_cast<std::uint32_t>(tex0 >> 51) & 0xFu;
     const std::uint32_t cpsm = (cpsm_raw == 0 || cpsm_raw == PSMCT24) ? PSMCT32 : cpsm_raw;
     const std::uint32_t csm = static_cast<std::uint32_t>(tex0 >> 55) & 1u;
@@ -530,10 +480,6 @@ void swizzle_tables(std::vector<std::uint32_t> &out) {
     for (auto &row : g_off4) out.insert(out.end(), std::begin(row), std::end(row));
 }
 
-// The base pointer (in 256-byte blocks) and buffer width of mip levels 0 to 6 (GS User's Manual: TEX0, TEX1 MTBA, MIPTBP1/2; docs/mipmap.md).
-// MIPTBP1 holds levels 1 to 3 and MIPTBP2 levels 4 to 6, each as a 14-bit base pointer and a 6-bit width, 20 bits a level.
-// With MTBA = 1 the chip works out levels 1 to 3 itself; the rule used here (each level right after the one before, the buffer width halved)
-// is the natural packing and a guess in its details: the manual's restrictions on that mode are not checked.
 void mip_levels(const Context &c, std::uint32_t bp[7], std::uint32_t bw[7]) {
     bp[0] = static_cast<std::uint32_t>(c.tex0) & 0x3FFFu;
     bw[0] = static_cast<std::uint32_t>(c.tex0 >> 14) & 0x3Fu;
@@ -636,23 +582,18 @@ void write_pixel(std::uint32_t psm, std::uint32_t bp, std::uint32_t bw, std::uin
     }
 }
 
-// Another renderer than the painter and the software one (backend.hpp): PS2_GS=<its name>.
 std::atomic<const Backend *> g_backend{nullptr};
 bool g_backend_open = false;
 static const Backend *g_offered = nullptr;
 static std::uint32_t g_backend_scale = 1;
-static std::uint32_t g_scale_beyond = 0;  // the resolution asked for when it is more than the painter takes: the other renderer gets it again
+static std::uint32_t g_scale_beyond = 0;
 
 void offer(const Backend &backend) { g_offered = &backend; }
 const char *offered_backend() { return g_offered ? g_offered->name : nullptr; }
 
-// The graphics API the other renderer is told when it was chosen at the start because the classic one has no real graphics chip here (init):
-// Direct3D 11. Empty: it was chosen by PS2_GS or keys.ini, and PS2_GS_API or its own automatic choice picks.
 static std::string g_automatic_api;
-bool backend_automatic() { return !g_automatic_api.empty(); }  // host/window.cpp: the note in the title bar
+bool backend_automatic() { return !g_automatic_api.empty(); }
 
-// The other renderer lost its graphics device. It says so on the drawing thread, in the middle of its work, so this only
-// notes it; the emulation thread asks at every vertical blank and changes to the classic renderer at the next safe point (quick_keys.inc).
 static std::atomic<bool> g_backend_lost{false};
 static std::atomic<void (*)(const char *)> g_backend_stays{nullptr};
 
@@ -665,7 +606,7 @@ static void backend_lost(const char *why, void (*stays)(const char *why)) {
 bool backend_is_lost() { return g_backend_lost.load(std::memory_order_relaxed); }
 
 bool leave_lost_backend(std::string &why) {
-    if (!g_backend_lost.exchange(false) || !backend_on()) return true;  // the player changed it in the meantime
+    if (!g_backend_lost.exchange(false) || !backend_on()) return true;
     if (use_backend(false, why)) return true;
     if (void (*stays)(const char *) = g_backend_stays.load()) stays(("The graphics device is lost and the classic renderer could not take over: " + why).c_str());
     return false;
@@ -676,7 +617,6 @@ static bool backend_stats() {
     return on;
 }
 
-// PS2_GS_API=auto|d3d11|d3d12|vulkan, PS2_GS_CACHE=<folder> for its compiled shaders (next to the quick saves unless set)
 static bool open_offered(std::uint32_t scale) {
     const Backend *b = g_offered;
     BackendOptions options;
@@ -717,30 +657,19 @@ const Backend *open_backend() {
     return nullptr;
 }
 
-// What the display circuits read at this moment, with the field the picture is for (emulation thread). Our SetGsCrt does not write
-// SMODE1 and SYNCV as the BIOS does; a renderer that tells the video mode by them gets the BIOS's values.
-//
-// `field` is the one the coming vertical blank begins, which is what PCSX2's core hands its renderer. But the console swaps CSR's FIELD
-// about 3.5 lines after the blank begins (3 in PAL; PCSX2's Counters.cpp), and we swap it at the blank itself. A game that reads it
-// at the blank (the kernel's SetVSyncFlag, which sceGsSyncV uses, writes CSR into the game's memory right then) is told the old field
-// on the console and the new one here, so it draws each picture for the other field. A renderer that weaves the fields (field mode,
-// SMODE2.FFMD) then puts every line pair the wrong way round: Gran Turismo 4's fixed texts break into lines. So when the game's last
-// read came that early, the renderer gets the field the game was told. The painter does not weave and never asks.
 static PrivRegs priv_regs(bool field) {
     field = field != g_field_read_early;
     PrivRegs r{g_pmode, g_smode1, g_smode2, g_srfsh, g_synch1, g_synch2, g_syncv, g_dispfb[0], g_display[0], g_dispfb[1], g_display[1], g_extbuf, g_extdata, g_extwrite, g_bgcolor, field};
     const std::uint32_t mode = hw::crt_mode();
     const bool pal = mode == 3u || (mode < 2u && g_options.pal);
     if (!r.smode1) {
-        const std::uint64_t lc = mode == 0x51u || mode == 0x52u ? 22 : 32, cmod = mode >= 0x50u ? 0 : pal ? 3 : 2;  // GS manual, SMODE1
+        const std::uint64_t lc = mode == 0x51u || mode == 0x52u ? 22 : 32, cmod = mode >= 0x50u ? 0 : pal ? 3 : 2;
         r.smode1 = 4u | (lc << 3) | (cmod << 13);
     }
-    if (!r.syncv) r.syncv = (pal ? 0x00A9000502101400ull : 0x00C7800601A01800ull) | ((r.smode2 & 1u) ? 1u : pal ? 4u : 2u);  // an odd front porch: interlaced
+    if (!r.syncv) r.syncv = (pal ? 0x00A9000502101400ull : 0x00C7800601A01800ull) | ((r.smode2 & 1u) ? 1u : pal ? 4u : 2u);
     return r;
 }
 
-// PS2_GS_STATS=1: every 60 vertical blanks, per frame: the graphics chip's time, the drawing thread's processor time (with one thread: all
-// of the program's), draws and downloads. With the painter only the processor time (it has PS2_GPU_LIVE_TIME for the chip).
 static void frame_stats(const Backend *b) {
     if (!backend_stats()) return;
     static std::uint32_t frames = 0;
@@ -759,10 +688,8 @@ static void frame_stats(const Backend *b) {
     frames = 0, chip = 0, cpu = cpu_now, last = now;
 }
 
-static bool g_backend_vsynced = false;  // the picture of the coming vertical blank is made already (a present or a read picture just before it)
+static bool g_backend_vsynced = false;
 
-// The renderer makes (and, with a window, shows) a picture once per vertical blank: at the present or the read of the picture right before
-// it, so the picture belongs to that frame as the painter's does, else at the blank itself.
 static void backend_vsync(const Backend &b, const PrivRegs &r) {
     if (g_backend_vsynced) return;
     g_backend_vsynced = true;
@@ -781,7 +708,6 @@ static void backend_vsync(const Backend &b, const PrivRegs &r) {
     b.set_widescreen(g_options.widescreen);
     b.vsync(r);
     frame_stats(&b);
-    // PS2_GS_SCALE_EVERY=<n>, for tests: another resolution every n pictures, always the same list, 1x often in it
     static const std::uint32_t every = static_cast<std::uint32_t>(std::max(std::atoi(os::env("PS2_GS_SCALE_EVERY").c_str()), 0));
     if (every) [[unlikely]] {
         static std::uint32_t pictures = 0, seed = 1;
@@ -791,7 +717,6 @@ static void backend_vsync(const Backend &b, const PrivRegs &r) {
             set_video_scale(pick & 1u ? 1u : 1u + (pick >> 1) % b.max_scale);
         }
     }
-    // the resolution the quick menu asks for: from the next picture on
     if (const std::uint32_t wanted = std::clamp<std::uint32_t>(video_scale(), 1u, b.max_scale); wanted != g_backend_scale) {
         g_backend_scale = b.set_scale(wanted);
         set_video_scale(g_backend_scale);
@@ -804,27 +729,20 @@ void init() {
     if (built) return;
     build_tables();
     built = true;
-    // Run-ahead rewinds the CPU painter's own VRAM. A card's commands and private memory cannot be rolled back with it.
     if (g_options.run_ahead || g_options.netplay_enabled) return;
     const std::string chosen = os::env("PS2_GS");
     if (const int scale = std::atoi(os::env("PS2_SCALE").c_str()); scale > 4) g_scale_beyond = static_cast<std::uint32_t>(scale);
     if (g_offered && chosen == g_offered->name) {
-        g_backend.store(g_offered);  // opened on the drawing thread, with the window if there is one (attach_window) or at its first use
+        g_backend.store(g_offered);
         return;
     }
     if (chosen == "pcsx2") std::fprintf(stderr, "[gs] PS2_GS=pcsx2: this program was built without that renderer, the painter draws\n");
 #ifdef PS2_GPU
     const char *backend = std::getenv("PS2_GS");
-    // PS2_GS=classic is the painter, as gpu (the word keys.ini and the quick menu use)
     const gpu::Mode wanted = !backend || std::strcmp(backend, "gpu") == 0 || chosen == "classic" || chosen == "pcsx2" ? gpu::Mode::primary
                              : std::strcmp(backend, "both") == 0                                                       ? gpu::Mode::mirror
                                                                                                                           : gpu::Mode::off;
 #ifdef _WIN32
-    // Nobody set PS2_GS (keys.ini's "renderer = pcsx2" sets it; "classic" does not) and the other renderer is in the program: the painter takes
-    // only a real graphics chip first. Some PCs have none for Direct3D 12 or Vulkan (an old GeForce driver, an Intel HD 4000; issues
-    // #150 and #151), and the painter on Direct3D's software adapter (WARP) crawls. PCSX2's renderer also draws with Direct3D 11, which such chips
-    // have: it draws then, for this run only (keys.ini is not touched, the quick menu can still change it). If Direct3D 11 also has no real
-    // chip, the painter takes what there is, as before. PS2_GS=classic keeps the painter on any PC.
     if (g_offered && chosen.empty() && wanted == gpu::Mode::primary) {
         if (gpu::init_hardware_only(wanted)) return;
         std::string adapter;
@@ -833,7 +751,7 @@ void init() {
             std::fprintf(stderr, "[gs] the classic renderer has no real graphics chip on this PC (only a software adapter or none on Direct3D 12 and Vulkan): "
                                  "PCSX2's renderer draws instead, with Direct3D 11 on %s (PS2_GS=classic keeps the classic one)\n",
                          adapter.c_str());
-            g_backend.store(g_offered);  // opened on the drawing thread, as when PS2_GS chose it
+            g_backend.store(g_offered);
             return;
         }
         std::fprintf(stderr, "[gs] Direct3D 11 has no real graphics chip either: the classic renderer takes what there is\n");
@@ -858,8 +776,6 @@ void render_reset() {
     if (const Backend *b = backend()) b->reset(true);
 }
 
-// A reset through CSR clears the drawing environment, not just the vertex queue,
-// as PCSX2 does: Downhill Domination's movie player leaves SCANMSK set for it.
 void soft_reset() {
     std::uint32_t clut[512];
     std::memcpy(clut, g_state.clut, sizeof clut);
@@ -885,20 +801,6 @@ void reset() {
     else render_reset();
 }
 
-// Draw trace, to find which draws make a part of the picture (docs/gow2-shadows.md, "The draw trace"):
-// PS2_TRACE_DRAWS=<frame>[,<count>] prints the GS draws of <count> frames (default 1) from <frame> on, to stderr. A frame
-// is the time from one vertical blank to the next, numbered like the --frames-dir pictures and --press (the numbers go on
-// after --load-state); the draws of frame N first show in the picture of frame N+1 or later. Primitives in a row that draw
-// with the same registers share one line: their numbers within the frame, how many, the box they cover, the first one's
-// vertices (with the context's offset already taken off), then the registers, the context's XYOFFSET in pixels ("ofs x,y": a
-// vertex's raw value is its printed one plus this) and the GIF path whose data drew it ("path 1" VU1 XGKICK, "2" VIF1 DIRECT,
-// "3" GIF DMA). Every XYOFFSET write gets a [gs-ofs] line in order with the draws: which context, which path, the new offset.
-// Image transfers into GS memory and copies inside it get a [gs-xfer] line.
-// PS2_DRAW_RANGE=<first>,<last> draws only the primitives with those numbers in the traced frames and skips the others,
-// to see what the frame looks like part way through; PS2_DRAW_SKIP=<first>,<last> skips just those, to see what they add.
-// PS2_TRACE_PIXEL=<x>,<y> adds a [gs-pixel] line for every primitive of the traced frames that reaches that pixel (of any
-// buffer): what became of it (drawn, or which test stopped it), the pixel and depth before and after (software renderer).
-// Exact frame borders need one thread (--frames-dir or PS2_ONE_THREAD=1); with threads they can be off by a few draws.
 namespace trace {
 
 const char *spec() {
@@ -906,15 +808,15 @@ const char *spec() {
     return value;
 }
 
-bool any() {  // read on first use, not when the program loads, so switches.txt can set it
+bool any() {
     static const bool on = spec() != nullptr;
     return on;
 }
 
-std::uint64_t g_frame = 0;  // frame of the draws the render side is doing now
-int g_path = 0;             // GIF path (1-3) of the data the render side is reading now (gif::render sets it; 0 before any)
-std::uint64_t g_number = 0; // primitives so far in this frame
-std::string g_state;        // registers of the line being collected
+std::uint64_t g_frame = 0;
+int g_path = 0;
+std::uint64_t g_number = 0;
+std::string g_state;
 std::uint64_t g_first = 0, g_count = 0, g_line_frame = 0;
 int g_x0, g_y0, g_x1, g_y1;
 std::string g_vertices;
@@ -934,8 +836,6 @@ void flush() {
     g_count = 0;
 }
 
-// An XYOFFSET write (A+D or REGLIST) in a traced frame: in order with the draws, so a sprite drawn with the offset before or after
-// the one meant for it shows (issue #128).
 void offset_set(int ctx, std::uint64_t value) {
     if (!traced(g_frame) || snapshot::speculating()) return;
     flush();
@@ -974,8 +874,6 @@ std::string registers(const State &s, std::uint64_t attr) {
     return line;
 }
 
-// PS2_DUMP_TEXAT=<n>,<path prefix>: at primitive <n> of the traced frame, writes the texture it uses (raw indices or colours,
-// <prefix>_tex.pgm / .ppm) and the 256 palette entries the software renderer holds (<prefix>_clut.txt).
 void dump_texture(const State &s, std::uint64_t attr, const char *spec) {
     const Context &c = s.ctx[(attr >> 9) & 1u];
     const char *comma = std::strchr(spec, ',');
@@ -1002,7 +900,6 @@ void dump_texture(const State &s, std::uint64_t attr, const char *spec) {
     }
 }
 
-// Called for every primitive; false: skip drawing it (PS2_DRAW_RANGE).
 bool draw(const State &s, int needed) {
     if (!traced(g_frame)) [[likely]] return true;
     static const char *range = std::getenv("PS2_DRAW_RANGE");
@@ -1013,7 +910,7 @@ bool draw(const State &s, int needed) {
     static const std::uint64_t skip_last = skip && std::strchr(skip, ',') ? std::strtoull(std::strchr(skip, ',') + 1, nullptr, 10) : skip_first;
     const std::uint64_t n = g_number++;
     const bool show = n >= first && n <= last && !(skip && n >= skip_first && n <= skip_last);
-    if (snapshot::speculating()) {  // keep draw-range selection, leave trace files and the current line alone
+    if (snapshot::speculating()) {
         raster::g_probe.on = false;
         return show;
     }
@@ -1077,7 +974,6 @@ void transfer(const State &s, std::uint64_t dir) {
 
 }
 
-// Inlined into the PACKED run (write_packed_run): as a call of its own it cost the ship about 0.15 ms of the drawing thread a frame.
 [[gnu::always_inline]] static inline void kick(bool draw) {
     State &s = g_state;
     const std::uint32_t prim = static_cast<std::uint32_t>(s.prim) & 7u;
@@ -1133,7 +1029,6 @@ void transfer(const State &s, std::uint64_t dir) {
     kick(draw);
 }
 
-// PS2_TRACE_GSSEQ=<n>: the register writes from the n-th on. Read on first use, so switches.txt can set it.
 static const char *gsseq() {
     static const char *const value = std::getenv("PS2_TRACE_GSSEQ");
     return value;
@@ -1148,8 +1043,6 @@ void write(std::uint32_t reg, std::uint64_t value) {
         static std::uint64_t n = 0, start = std::strtoull(gsseq(), nullptr, 10);
         if (++n >= start && n < start + 100000) std::fprintf(stderr, "[gs] w %02X %016llX\n", reg, static_cast<unsigned long long>(value));
     }
-    // With one thread the GIF does not scan its packets (gif.cpp, out()): the emulation thread's copy of the transfer registers
-    // (download_left, the VIF1 FIFO count) is kept here, since this is the emulation thread then
     if (reg >= 0x50 && reg <= 0x53 && !queue::active()) note_transfer(reg, value);
     switch (reg) {
     case 0x00:
@@ -1208,7 +1101,6 @@ void write(std::uint32_t reg, std::uint64_t value) {
     case 0x4A: case 0x4B: s.ctx[reg - 0x4A].fba = value; break;
     case 0x4C: case 0x4D:
         s.ctx[reg - 0x4C].frame = value;
-        // one thread: PATH2 and PATH3 reach the GS here, unread by gif.cpp's scan (as SIGNAL below); PATH1's FRAME is the scan's then
         if (!queue::active() && !g_path1_drawing) frame_set(trace::g_path, value);
         break;
     case 0x4E: case 0x4F: s.ctx[reg - 0x4E].zbuf = value; break;
@@ -1246,11 +1138,8 @@ void write(std::uint32_t reg, std::uint64_t value) {
     }
 }
 
-// A game that counts FINISH events (Metal Gear Solid 3) would lose those that land while CSR.FINISH is still set from the one
-// before: they merge into one. So a FINISH that arrives with the bit set waits and is raised, one by one, as the game clears the
-// bit (follows upstream 75ccb0b, where the FINISH is raised at the write itself).
 static bool trace_finish() {
-    static const bool on = !ps2::os::env("PS2_TRACE_FINISH").empty();   // debugging: one line for every FINISH event and every write to CSR
+    static const bool on = !ps2::os::env("PS2_TRACE_FINISH").empty();
     return on && !snapshot::speculating();
 }
 
@@ -1277,13 +1166,7 @@ void signal(std::uint32_t reg, std::uint64_t value) {
         raise(1);
         break;
     case 0x61:
-        if (!snapshot::speculating()) queue::note_finish();   // PS2_WAIT_STATS only
-        // The GS only gets to FINISH after it has drawn what came before, so it must not be visible the
-        // moment the DMA starts: ps2sdk's graph_wait_vsync writes CSR back right after starting the DMA,
-        // and a FINISH that is already set would be wiped before draw_wait_finish ever sees it.
-        // The scheduler keeps one event per id, so a second FINISH written before the first has fired would replace it and one event
-        // would be lost; a game that counts them (Metal Gear Solid 3 sends three in a row and waits for all three) then waits for ever.
-        // The later ones wait in g_finish_queued and follow one kFinishDelay apart.
+        if (!snapshot::speculating()) queue::note_finish();
         if (scheduled_at(hw::kEventGsFinish) != UINT64_MAX) {
             ++g_finish_queued;
             if (trace_finish()) std::fprintf(stderr, "[gs] FINISH write f%llu queued behind an earlier one (%u waiting)\n",
@@ -1304,15 +1187,11 @@ void frame_set(int path, std::uint64_t value) {
     if (trace_display())
         std::fprintf(stderr, "[gs] frame 0x%llX into the shown buffer (path %d) f%llu\n", static_cast<unsigned long long>(value), path,
                      static_cast<unsigned long long>(frame_count()));
-    kernel::pace_copy();  // the end-of-run count; the hold of a game with 'pace = 30 copy'
+    kernel::pace_copy();
 }
 
 static void write_packed_generic(std::uint32_t reg, const Reg128 &q);
 
-// The register writes of the PACKED mode that make up almost every shape (colour, texture coordinates, vertices) go straight to the code that
-// stores them; write() would unpack the vertex words into one 64-bit value just for vertex() to take them apart again. It counts the register
-// in g_writes (statistics) and does not change g_setup_generation for these registers, as write() does. The rest, and everything while
-// PS2_TRACE_GSSEQ prints the writes, goes the old way.
 [[gnu::always_inline]] static inline void packed_one(std::uint32_t reg, const Reg128 &q) {
     State &s = g_state;
     switch (reg) {
@@ -1352,10 +1231,6 @@ void write_packed(std::uint32_t reg, const Reg128 &q) {
     packed_one(reg, q);
 }
 
-// Fast path for the dominant 3-register PACKED vertex triplet (ST, RGBAQ, XYZF2/XYZ2 -> regs 0x412 / 0x512).
-// Keeps g_state (st, q, rgbaq, queue, count), g_writes, and g_primitives bit-identical to running packed_one() on
-// each qword, while eliminating per-qword register decode, switch dispatch, wrap checks, rgbaq/st pack-then-unpack,
-// per-vertex 80-byte triangle-strip queue shifts, and 4x8-bit -> 32-bit store-forwarding stalls on Vertex::r..a.
 template <bool Xyzf>
 [[gnu::always_inline]] static inline std::uint32_t packed_run_st_rgbaq_xyz(const std::uint8_t *data, std::uint32_t count) {
     State &s = g_state;
@@ -1366,10 +1241,6 @@ template <bool Xyzf>
     const std::uint32_t uv_v = static_cast<std::uint32_t>(s.uv >> 16) & 0x3FFFu;
     const std::uint8_t fixed_fog = static_cast<std::uint8_t>(s.fog >> 56);
 #ifdef PS2_GPU
-    // Fast triangle-strip path (prim == 4, GPU active, no CPU raster or draw trace):
-    // Accumulate up to 64 vertices into a sliding stack buffer with a draw bitmask and submit the entire chunk
-    // in one gpu::draw_strip() call instead of shifting 80 bytes of s.queue[0..1] and crossing into gpu::draw()
-    // on every single vertex.
     if (prim == 4u && gpu_on() && !cpu_raster() && !trace::any()) [[likely]] {
         static_assert(offsetof(Vertex, g) == offsetof(Vertex, r) + 1 && offsetof(Vertex, b) == offsetof(Vertex, r) + 2 &&
                       offsetof(Vertex, a) == offsetof(Vertex, r) + 3);
@@ -1423,12 +1294,11 @@ template <bool Xyzf>
         g_writes[Xyzf ? 0x04 : 0x05] += w_draw;
         g_writes[Xyzf ? 0x0C : 0x0D] += w_adc;
         g_primitives += prims_drawn;
-        // only the fields: the padding behind `f` is whatever was on the stack here, and a save state holds the queue byte for byte
         const auto keep = [&s](int slot, const Vertex &from) { std::memcpy(&s.queue[slot], &from, offsetof(Vertex, f) + sizeof from.f); };
         if (n >= 2u) {
             keep(0, strip[n - 2u]);
             keep(1, strip[n - 1u]);
-            if (n >= 3u) keep(2, strip[n - 1u]);  // keep dead slot bit-identical for save-state SHA-256
+            if (n >= 3u) keep(2, strip[n - 1u]);
             s.count = 2;
         } else {
             for (std::uint32_t i = 0; i < n; ++i) keep(static_cast<int>(i), strip[i]);
@@ -1443,15 +1313,12 @@ template <bool Xyzf>
         std::memcpy(&q0, p, 16);
         std::memcpy(&q1, p + 16, 16);
         std::memcpy(&q2, p + 32, 16);
-        // 0x2: ST + Q
         const std::uint64_t st = q0.d[0];
         const std::uint32_t qbits = q0.w[2];
         s.st = st;
         std::memcpy(&s.q, &qbits, 4);
-        // 0x1: RGBAQ
         const std::uint32_t rgba = (q1.w[0] & 0xFFu) | ((q1.w[1] & 0xFFu) << 8) | ((q1.w[2] & 0xFFu) << 16) | ((q1.w[3] & 0xFFu) << 24);
         s.rgbaq = static_cast<std::uint64_t>(rgba) | (static_cast<std::uint64_t>(qbits) << 32);
-        // 0x4 (XYZF2) or 0x5 (XYZ2)
         const bool adc = (q2.d[1] >> 47) & 1u;
         ++g_writes[Xyzf ? (adc ? 0x0C : 0x04) : (adc ? 0x0D : 0x05)];
         if (s.count >= 3) s.count = 2;
@@ -1472,9 +1339,6 @@ template <bool Xyzf>
     return triplets * 3u;
 }
 
-// `count` qwords of PACKED data in a row, the first for descriptor `reg` of `regs` (`nreg` of them): the same writes in the same order as
-// write_packed for each one, but one call for the run instead of one per qword. On the God of War ship (about 53,000 small triangles a
-// frame, nine qwords each) the calls, the trace check and the reloads around them took about 0.3 ms of the drawing thread a frame.
 void write_packed_run(const std::uint8_t *data, std::uint32_t count, std::uint64_t regs, std::uint32_t nreg, std::uint32_t reg) {
     if (gsseq()) [[unlikely]] {
         for (std::uint32_t k = 0; k < count; ++k) {
@@ -1549,30 +1413,16 @@ void write_image(const std::uint8_t *data, std::uint32_t qwords) { feed_image(da
 
 std::atomic<std::uint32_t> g_downloads{0};
 
-// The depth round trip (issue #122). Digital Devil Saga reads its whole depth buffer back every frame and later
-// writes the same bytes back, never looking at them on the EE; waiting for the drawing thread for that was half of its emulation
-// thread's time. Here such a download does not wait: the drawing thread copies the depth (every sample) where the download stands in
-// the drawing order, and main memory is left as it was under a page guard. Exact for every game, because no one sees the missing bytes:
-//  - any touch of the guarded pages (a load or store of the game, a DMA, the IOP, a save state; any thread, any code) stops in the
-//    guard handler, which waits for the real bytes, writes them and drops the guard, before the access goes on;
-//  - a GIF upload whose data are exactly those bytes (same address, same length, still guarded, so unchanged since the download) is
-//    sent as a ticket; the drawing thread puts the saved depth back when that upload is the download's rectangle and format and has
-//    had no data yet, and otherwise uploads the real bytes, read from the copy.
-// Only rectangles that are whole pages of PSMZ32, PSMZ16 or PSMZ16S, downloaded in one piece into main memory, on the compute path,
-// where page guards exist (Windows, Linux). On by default on Windows since a player's Digital Devil Saga confirmed it (#122: no hang,
-// no touch, same pictures, the frame 9.4 to 5.5 ms); off by default on Linux until it has been checked on more machines (#173);
-// elsewhere guard() says no anyway. PS2_DEPTH_TRIP=0 turns it off (every depth download waits, as before), =1 on;
-// PS2_DEPTH_TRIP_LOG=1 prints what it did once in a while.
 namespace {
 namespace trip {
 #ifdef PS2_GPU
 constexpr std::uint32_t kSlots = gpu::kTripSlots;
 
 bool enabled() {
-    if (g_options.run_ahead || g_options.netplay_enabled) return false;  // the snapshot already owns the RAM page protections
+    if (g_options.run_ahead || g_options.netplay_enabled) return false;
     static const bool on = [] {
         const char *v = std::getenv("PS2_DEPTH_TRIP");
-        if (!v || !*v) {  // the default: on on Windows, off on Linux for now (read on first use, so switches.txt is seen)
+        if (!v || !*v) {
 #if defined(_WIN32) && !defined(__EMSCRIPTEN__)
             return true;
 #else
@@ -1584,7 +1434,6 @@ bool enabled() {
     return on;
 }
 
-// Any thread: the renderer in use can keep a copy on the card (whether it does is decided at the download's place in the drawing order).
 bool supported() {
     const Backend *b = g_backend.load();
     return b ? b->trip_save != nullptr : gpu::trip_supported();
@@ -1598,14 +1447,13 @@ bool log_on() {
     return on;
 }
 
-// The download's rectangle as whole pages: first byte and length in graphics memory (equal to the bytes the download gives).
 bool shape(std::uint64_t buf, std::uint64_t pos, std::uint64_t reg, std::uint32_t &first, std::uint32_t &bytes) {
     const std::uint32_t sbp = static_cast<std::uint32_t>(buf) & 0x3FFFu, sbw = static_cast<std::uint32_t>(buf >> 16) & 0x3Fu;
     const std::uint32_t spsm = static_cast<std::uint32_t>(buf >> 24) & 0x3Fu;
     const std::uint32_t ssax = static_cast<std::uint32_t>(pos) & 0x7FFu, ssay = static_cast<std::uint32_t>(pos >> 16) & 0x7FFu;
     const std::uint32_t rrw = static_cast<std::uint32_t>(reg) & 0xFFFu, rrh = static_cast<std::uint32_t>(reg >> 32) & 0xFFFu;
     if (spsm != PSMZ32 && spsm != PSMZ16 && spsm != PSMZ16S) return false;
-    const std::uint32_t ph = spsm == PSMZ32 ? 32u : 64u;  // a page is 64 pixels wide in all three
+    const std::uint32_t ph = spsm == PSMZ32 ? 32u : 64u;
     if (!sbw || sbp % 32u || ssax || rrw != sbw * 64u || rrw > 2048 || !rrh || ssay % ph || rrh % ph || ssay + rrh > 2048) return false;
     const std::uint64_t at = static_cast<std::uint64_t>(sbp) * 256 + static_cast<std::uint64_t>(ssay / ph) * sbw * 8192;
     const std::uint64_t size = static_cast<std::uint64_t>(rrh / ph) * sbw * 8192;
@@ -1615,7 +1463,6 @@ bool shape(std::uint64_t buf, std::uint64_t pos, std::uint64_t reg, std::uint32_
     return true;
 }
 
-// What a download of this rectangle gives, read from g_memory (16- and 32-bit formats: the pixels one after another).
 void decode_rect(std::uint64_t buf, std::uint64_t pos, std::uint64_t reg, std::uint8_t *out, std::uint32_t bytes) {
     const std::uint32_t sbp = static_cast<std::uint32_t>(buf) & 0x3FFFu, sbw = static_cast<std::uint32_t>(buf >> 16) & 0x3Fu;
     const std::uint32_t spsm = static_cast<std::uint32_t>(buf >> 24) & 0x3Fu;
@@ -1633,7 +1480,6 @@ struct Payload {
     std::uint32_t slot, id;
 };
 
-// The drawing thread's side, one per slot.
 struct Slot {
     std::uint32_t id = 0;
     bool saved = false, have_real = false;
@@ -1646,28 +1492,23 @@ Slot g_slots[kSlots];
 std::atomic<std::uint32_t> g_wants{0};
 std::uint32_t g_served = 0;
 
-// The emulation side: downloads whose bytes are not in main memory yet. A slot is free, armed (its bytes still missing, the pages
-// guarded) or being made right by one thread (resolve). Only the emulation thread arms; any thread that touches the pages makes them
-// right. The state changes under g_mutex, but nobody ever waits while holding it (issue #122: the emulation thread waited for the
-// drawing thread inside it while the vector thread, which has to pass the download on, blocked on it in trip_match). trip_match reads
-// a slot without the lock (state, id and bytes are atomics; it checks state and id again after reading the bytes).
 constexpr std::uint32_t kFree = 0, kArmed = 1, kResolving = 2;
 struct Armed {
     std::atomic<std::uint32_t> state{kFree}, id{0};
-    std::atomic<std::uint8_t *> lo{nullptr}, hi{nullptr};  // the bytes the download wrote
-    std::uint8_t *page_lo = nullptr, *page_hi = nullptr;  // the guarded pages around them (under g_mutex)
-    std::atomic<std::uint32_t> freed{0};                   // counts the times it was made right, for a thread that waits for another's
+    std::atomic<std::uint8_t *> lo{nullptr}, hi{nullptr};
+    std::uint8_t *page_lo = nullptr, *page_hi = nullptr;
+    std::atomic<std::uint32_t> freed{0};
 };
 std::recursive_mutex g_mutex;
 Armed g_armed[kSlots];
-std::atomic<std::uint32_t> g_armed_count{0};  // slots that are not free
+std::atomic<std::uint32_t> g_armed_count{0};
 std::uint32_t g_next_id = 0;
 
 struct Counts {
     std::atomic<std::uint32_t> kept{0}, restored{0}, uploaded{0}, resolved{0}, touches{0};
 } g_counts;
 
-bool log_every() {  // PS2_DEPTH_TRIP_LOG=2: after every event (tests/depth_trip.py)
+bool log_every() {
     static const bool on = [] {
         const char *v = std::getenv("PS2_DEPTH_TRIP_LOG");
         return v && std::atoi(v) >= 2;
@@ -1685,7 +1526,6 @@ void report() {
                  static_cast<unsigned long long>(frame_count()), kept, g_counts.restored.load(), g_counts.uploaded.load(), g_counts.resolved.load(), g_counts.touches.load());
 }
 
-// Drawing thread: the real bytes of slot k, from its copy.
 void decode(std::uint32_t k) {
     Slot &s = g_slots[k];
     if (const Backend *b = backend()) {
@@ -1719,24 +1559,23 @@ void serve_all() {
     for (std::uint32_t k = 0; k < kSlots; ++k) serve(k);
 }
 
-// Drawing thread, at the download's place in the drawing order.
 void on_download(const Payload &p, std::uint32_t qwords) {
     Slot &s = g_slots[p.slot % kSlots];
     s.id = p.id;
     s.saved = s.have_real = false;
     s.buf = p.buf, s.pos = p.pos, s.reg = p.reg;
     if (!shape(p.buf, p.pos, p.reg, s.first, s.bytes)) s.bytes = qwords * 16;
-    const Backend *b = backend();  // it looks at its own transfer; ours stands still then
+    const Backend *b = backend();
     const bool same = !b && g_transfer.active && (g_state.trxdir & 3u) == 1 && g_state.bitbltbuf == p.buf && g_state.trxpos == p.pos && g_state.trxreg == p.reg &&
                       g_transfer.x == 0 && g_transfer.y == 0 && s.bytes == qwords * 16;
     if (b && s.bytes == qwords * 16 && b->trip_save(p.slot % kSlots, p.buf, p.pos, p.reg, s.bytes)) {
         s.saved = true;
     } else if (same && gpu_on() && !cpu_raster() && gpu::trip_supported()) {
-        g_transfer_stale = false;  // the download started by download_source is not needed
+        g_transfer_stale = false;
         gpu::trip_save(p.slot % kSlots, s.first, s.bytes);
         s.saved = true;
         g_transfer.active = false;
-    } else {  // not the transfer the emulation side saw (never expected), or the other renderer has no such depth: as kDownload does, and keep that
+    } else {
         exact_download();
         s.real.assign(static_cast<std::size_t>(qwords) * 16, 0);
         render_read_image(s.real.data(), qwords);
@@ -1745,10 +1584,9 @@ void on_download(const Payload &p, std::uint32_t qwords) {
     serve(p.slot % kSlots);
 }
 
-// Any thread but the drawing one: the real bytes of the trip in slot k, id; waits for the drawing thread to reach the download.
 std::vector<std::uint8_t> fetch(std::uint32_t k, std::uint32_t id) {
     Slot &s = g_slots[k];
-    if (queue::role() == queue::Role::Render) {  // the drawing thread touched the memory itself: it cannot wait for itself
+    if (queue::role() == queue::Role::Render) {
         if (s.id == id && (s.saved || s.have_real)) {
             if (!s.have_real) decode(k);
             return s.real;
@@ -1756,7 +1594,7 @@ std::vector<std::uint8_t> fetch(std::uint32_t k, std::uint32_t id) {
         std::fprintf(stderr, "[depth-trip] the drawing thread touched a download it has not reached yet\n");
         return {};
     }
-    if (queue::role() == queue::Role::Vu) queue::outbox().flush();  // its held batch may hold the download
+    if (queue::role() == queue::Role::Vu) queue::outbox().flush();
     s.wanted.store(id, std::memory_order_release);
     g_wants.fetch_add(1, std::memory_order_acq_rel);
     queue::render().wake();
@@ -1764,15 +1602,8 @@ std::vector<std::uint8_t> fetch(std::uint32_t k, std::uint32_t id) {
     return s.real;
 }
 
-// Two trips may share a page at their ends (Digital Devil Saga downloads two depth buffers straight after each other into main memory,
-// neither on a page boundary). A shared page can only be opened once the bytes of every trip on it are in place, so trips that share
-// pages, directly or through others, are made right together: a group.
 bool share_pages(const Armed &a, const Armed &b) { return a.page_lo < b.page_hi && b.page_lo < a.page_hi; }
 
-// Makes right every trip pick() chooses, with its whole group (called under g_mutex for each slot that is not free): the armed ones
-// are marked as being made right, their real bytes are taken from the drawing thread (waiting for it if need be) with g_mutex
-// released, then all of them are written into main memory and their guards dropped at once. A group another thread is making right
-// is waited for (on its count, not on the mutex). So no thread ever waits for the drawing thread while holding g_mutex.
 template <class Pick>
 void resolve(Pick pick) {
     for (;;) {
@@ -1781,7 +1612,7 @@ void resolve(Pick pick) {
             std::lock_guard lock(g_mutex);
             bool in[kSlots] = {};
             for (std::uint32_t k = 0; k < kSlots; ++k) in[k] = g_armed[k].state.load() != kFree && pick(g_armed[k]);
-            for (bool grew = true; grew;) {  // the groups of the picked ones
+            for (bool grew = true; grew;) {
                 grew = false;
                 for (std::uint32_t k = 0; k < kSlots; ++k) {
                     if (in[k] || g_armed[k].state.load() == kFree) continue;
@@ -1794,7 +1625,6 @@ void resolve(Pick pick) {
                     theirs = k;
                     seen = g_armed[k].freed.load();
                 }
-            // While another thread makes a group right, take nothing: a trip that shares its pages is in that group and its thread's.
             for (std::uint32_t k = 0; k < kSlots && theirs == kSlots; ++k) {
                 Armed &a = g_armed[k];
                 if (!in[k]) continue;
@@ -1823,7 +1653,7 @@ void resolve(Pick pick) {
                 queue::notify(a.freed);
             }
         } else {
-            if (queue::role() == queue::Role::Vu) queue::outbox().flush();  // its held batch may hold the download the other thread waits for
+            if (queue::role() == queue::Role::Vu) queue::outbox().flush();
             Armed &a = g_armed[theirs];
             for (std::uint32_t f = a.freed.load(); f == seen; f = a.freed.load()) queue::wait(a.freed, f, queue::Wait::Download);
         }
@@ -1844,21 +1674,17 @@ bool on_fault(std::uintptr_t address) {
         std::lock_guard lock(g_mutex);
         bool held = false;
         for (const Armed &a : g_armed) held = held || (a.state.load() != kFree && covers(a));
-        if (held) continue;  // armed again meanwhile: that one too
-        // Nothing holds the page (any more): it was made right just now or by another thread meanwhile. Nothing else guards main
-        // memory, so open the page.
+        if (held) continue;
         queue::guard(page_down(reinterpret_cast<std::uint8_t *>(address)), queue::guard_page(), false);
         return true;
     }
 }
 
-// Emulation side: every trip whose pages meet these bytes is made right first (a download into that memory).
 void touch(const std::uint8_t *data, std::size_t bytes) {
     if (!g_armed_count.load(std::memory_order_acquire)) return;
     resolve([&](const Armed &a) { return a.page_lo < data + bytes && data < a.page_hi; });
 }
 
-// Emulation side, for a depth download: true when it was left to the drawing thread.
 bool arm(const DownloadKey &key, std::uint8_t *data, std::uint32_t qwords) {
     const std::size_t bytes = static_cast<std::size_t>(qwords) * 16;
     std::uint32_t first = 0, size = 0;
@@ -1868,15 +1694,11 @@ bool arm(const DownloadKey &key, std::uint8_t *data, std::uint32_t qwords) {
     static const bool handler = (queue::on_guard_fault(on_fault), true);
     (void)handler;
     const auto meets = [&](const Armed &a) { return a.page_lo < page_hi && page_lo < a.page_hi; };
-    // the same bytes again: the new download overwrites all of them, so the old ones are never seen; it takes the old one's slot
     const auto same = [&](const Armed &a) { return a.state.load() == kArmed && a.lo.load() == lo && a.hi.load() == hi; };
-    // In the way: a trip whose bytes this download overwrites in part, or one on these pages that is being made right (that thread
-    // opens its pages when it is done). One that only shares a page at the ends, with bytes of its own, stays: the two are a group.
     const auto in_way = [&](const Armed &a) {
         return meets(a) && !same(a) && ((a.lo.load() < hi && lo < a.hi.load()) || a.state.load() == kResolving);
     };
     for (bool full = false;;) {
-        // Trips in the way are made right first, with g_mutex released (only this thread arms, so they stay so).
         resolve([&](const Armed &a) { return full || in_way(a); });
         std::lock_guard lock(g_mutex);
         std::uint32_t slot = kSlots;
@@ -1884,12 +1706,12 @@ bool arm(const DownloadKey &key, std::uint8_t *data, std::uint32_t qwords) {
         for (std::uint32_t k = 0; k < kSlots; ++k) {
             const Armed &a = g_armed[k];
             if (same(a)) slot = k;
-            else if (a.state.load() != kFree && in_way(a)) busy = true;  // another thread began to make it right meanwhile
+            else if (a.state.load() != kFree && in_way(a)) busy = true;
         }
         if (busy) continue;
         for (std::uint32_t k = 0; k < kSlots && slot == kSlots; ++k)
             if (g_armed[k].state.load() == kFree) slot = k;
-        if (slot == kSlots) {  // all four in use: make them right first
+        if (slot == kSlots) {
             full = true;
             continue;
         }
@@ -1916,11 +1738,9 @@ void serve_all() {}
 void touch(const std::uint8_t *, std::size_t) {}
 bool arm(const DownloadKey &, std::uint8_t *, std::uint32_t) { return false; }
 #endif
-}  // namespace trip
-}  // namespace
+}
+}
 
-// Without g_mutex: any thread may ask at any time (gif::out on the vector thread, for every XGKICK while a trip is armed), and the
-// answer "no" is always safe (the real bytes go, and a touch of them makes them right first).
 bool trip_match(const std::uint8_t *data, std::uint32_t qwc, TripTicket &ticket) {
 #ifdef PS2_GPU
     if (!trip::g_armed_count.load(std::memory_order_acquire)) return false;
@@ -1972,8 +1792,6 @@ bool trip_restore(const TripTicket &ticket, std::uint32_t qwc, int path) {
                       ((buf >> 56) & 0x3Fu) == ((s.buf >> 24) & 0x3Fu) && ((pos >> 32) & 0x7FFu) == (s.pos & 0x7FFu) && ((pos >> 48) & 0x7FFu) == ((s.pos >> 16) & 0x7FFu) &&
                       (reg & 0xFFFu) == (s.reg & 0xFFFu) && ((reg >> 32) & 0xFFFu) == ((s.reg >> 32) & 0xFFFu);
     if (!same || !gpu::trip_restore(ticket.slot % trip::kSlots, s.first, s.bytes)) return false;
-    // g_transfer stays as it is: an upload on this path (the card's) hands its data to gpu::image_data, which does not count x and y,
-    // so after a whole upload the transfer is still active until the next TRXDIR, and a save state must say the same either way.
     trip::g_counts.restored.fetch_add(1);
     trip::report();
     return true;
@@ -2004,7 +1822,7 @@ const std::vector<std::uint8_t> &trip_bytes(const TripTicket &ticket) {
 void read_image(std::uint8_t *data, std::uint32_t qwords) {
     DownloadKey key = g_shadow;
     key.qwords = qwords;
-    g_shadow.offset += qwords * 16;  // with one thread too: download_left follows it
+    g_shadow.offset += qwords * 16;
     ++g_shadow_download.reads;
     if (!queue::active()) {
         render_read_image(data, qwords);
@@ -2013,10 +1831,7 @@ void read_image(std::uint8_t *data, std::uint32_t qwords) {
     const std::size_t bytes = static_cast<std::size_t>(qwords) * 16;
     const std::uint32_t kind = static_cast<std::uint32_t>(key.buf >> 24) & 0x3Fu;
     if ((kind == PSMZ32 || kind == PSMZ16 || kind == PSMZ16S) && trip::arm(key, data, qwords)) return;
-    trip::touch(data, bytes);  // a download into memory a depth trip still holds: that one is made right first
-    // A depth buffer is always read as it is now: a game that reads its depth and writes it back (Digital Devil Saga does it in
-    // every frame) would otherwise put the depth of the frame before back and draw against it (lights that are tested against
-    // the ceiling go missing while the camera moves).
+    trip::touch(data, bytes);
     const std::uint32_t spsm = static_cast<std::uint32_t>(key.buf >> 24) & 0x3Fu;
     const bool depth = spsm == PSMZ32 || spsm == PSMZ24 || spsm == PSMZ16 || spsm == PSMZ16S;
     if (!depth) {
@@ -2046,7 +1861,6 @@ void note_transfer(std::uint32_t reg, std::uint64_t value) {
     default: {
         ShadowDownload &d = g_shadow_download;
         if (static const bool trace = std::getenv("PS2_TRACE_DOWNLOADS") != nullptr; trace && d.active && !snapshot::speculating())
-            // One line per download, written when the next transfer starts: the rectangle and how much of it the game read
             std::fprintf(stderr, "[gs] download %ux%u psm %02X: %llu qwords, read %u in %u reads (frame %llu)\n", d.w, d.h, d.psm,
                          static_cast<unsigned long long>(d.qwords), g_shadow.offset / 16, d.reads,
                          static_cast<unsigned long long>(frames_run()));
@@ -2054,7 +1868,6 @@ void note_transfer(std::uint32_t reg, std::uint64_t value) {
         d = ShadowDownload{};
         const std::uint32_t xdir = static_cast<std::uint32_t>(value & 3u);
         if (xdir == 0u || xdir == 2u) {
-            // Host->local upload or local->local copy overwrites destination VRAM; invalidate any overlapping cached download.
             const auto [lo, hi] = transfer_vram_range(g_shadow.buf, g_shadow.pos, g_shadow.reg, false);
             invalidate_download_cache(lo, hi);
         } else if (xdir == 1u && g_shadow.reg) {
@@ -2072,9 +1885,6 @@ void note_transfer(std::uint32_t reg, std::uint64_t value) {
 int download_left() {
     const ShadowDownload &d = g_shadow_download;
     if (!d.active) return -1;
-    // A last part-filled quadword counts as waiting: a game that polls FQC before each quadword it reads from the FIFO gets it. (Before
-    // this count the FIFO read as full all the time, so a game that reads fewer quadwords than this and then waits for an empty FIFO
-    // would have waited before too. ATV Offroad Fury 3 reads whole rectangles: 512x256 PSMCT32 in one DMA transfer.)
     const std::uint64_t read = g_shadow.offset / 16;
     return read >= d.qwords ? 0 : static_cast<int>(std::min<std::uint64_t>(d.qwords - read, 0x7FFFFFFF));
 }
@@ -2122,7 +1932,6 @@ void render_read_image(std::uint8_t *data, std::uint32_t qwords) {
 }
 
 std::uint64_t read_privileged(std::uint32_t address) {
-    // CSR and SIGLBLID show PATH1's SIGNAL, FINISH and LABEL: in a run that uses them, what VU1 kicked before this read is in them (gif.hpp)
     if (gif::path1_live() && ((address & 0x1FFFu) == 0x1000 || (address & 0x1FFFu) == 0x1080)) gif::deliver_path1_live();
     switch (address & 0x1FFFu) {
     case 0x1000:
@@ -2136,7 +1945,6 @@ std::uint64_t read_privileged(std::uint32_t address) {
 }
 
 void write_privileged(std::uint32_t address, std::uint64_t value) {
-    // in a run that uses PATH1's SIGNAL, FINISH and LABEL, a write to CSR, IMR or SIGLBLID acts on what was sent before it (gif.hpp)
     if (const std::uint32_t a = address & 0x1FF0u; gif::path1_live() && (a == 0x1000 || a == 0x1010 || a == 0x1080)) gif::deliver_path1_live();
     switch (address & 0x1FF0u) {
     case 0x0000:
@@ -2155,7 +1963,7 @@ void write_privileged(std::uint32_t address, std::uint64_t value) {
     case 0x0070:
         if (value != g_dispfb[0]) {
             if (trace_display()) std::fprintf(stderr, "[gs] dispfb1 0x%llX f%llu\n", static_cast<unsigned long long>(value), static_cast<unsigned long long>(frame_count()));
-            kernel::pace_picture(pace::lead_circuit(g_pmode) == 0);  // a new picture shown (the end-of-run count; the hold of a game with a picture pace)
+            kernel::pace_picture(pace::lead_circuit(g_pmode) == 0);
         }
         g_dispfb[0] = value;
         break;
@@ -2166,7 +1974,7 @@ void write_privileged(std::uint32_t address, std::uint64_t value) {
     case 0x0090:
         if (value != g_dispfb[1]) {
             if (trace_display()) std::fprintf(stderr, "[gs] dispfb2 0x%llX f%llu\n", static_cast<unsigned long long>(value), static_cast<unsigned long long>(frame_count()));
-            kernel::pace_picture(pace::lead_circuit(g_pmode) == 1);  // a new picture shown (the end-of-run count; the hold of a game with a picture pace)
+            kernel::pace_picture(pace::lead_circuit(g_pmode) == 1);
         }
         g_dispfb[1] = value;
         break;
@@ -2229,7 +2037,6 @@ void vblank(bool start) {
 
 bool interlaced_odd_field() { return g_odd_field; }
 
-// The window pictures go to, kept so that another renderer can take it over while the game runs.
 static struct {
     bool known = false;
     int kind = 0;
@@ -2282,7 +2089,7 @@ bool present() { return present(display_regs()); }
 
 bool present(const DisplayRegs &r) {
     if (const Backend *b = backend()) {
-        if (!queue::active()) backend_vsync(*b, priv_regs(!g_odd_field));  // with threads the registers came through the queue (kRegisters)
+        if (!queue::active()) backend_vsync(*b, priv_regs(!g_odd_field));
         return true;
     }
 #ifdef PS2_GPU
@@ -2372,7 +2179,7 @@ bool display(const DisplayRegs &r, std::vector<std::uint32_t> &rgba, std::uint32
 bool copy_frame(std::vector<std::uint32_t> &rgba, std::uint32_t &width, std::uint32_t &height) { return copy_frame(display_regs(), rgba, width, height); }
 
 bool copy_frame(const DisplayRegs &r, std::vector<std::uint32_t> &rgba, std::uint32_t &width, std::uint32_t &height) {
-    if (backend_on()) return display(r, rgba, width, height);  // its fields are put together already
+    if (backend_on()) return display(r, rgba, width, height);
     static std::vector<std::uint32_t> previous;
     bool got = false;
 #ifdef PS2_GPU
@@ -2409,10 +2216,6 @@ std::uint32_t g_posted_presents = 0;
 
 std::atomic<std::uint32_t> g_idle_done{0};
 
-// Returns once everything sent to the GS so far is drawn. With a drawing thread (a window, PS2_THREADS=1) the graphics card's command
-// stream is that thread's: another thread (PS2_TIME) sends a kIdle message behind what it sent and waits for the answer, as a state does
-// (state() below). Calling gpu::wait_idle here as well flushed and submitted from two threads at once ("Encoding must not have ended",
-// a hung card), and without the graphics card it returned before the drawing thread had drawn anything.
 void flush_and_wait() {
     if (queue::active() && queue::role() != queue::Role::Render) {
         const std::uint32_t seen = g_idle_done.load();
@@ -2429,9 +2232,6 @@ void flush_and_wait() {
 #endif
 }
 
-// The drawing thread's ring, 8 MiB: the largest message seen in nine games is 256 KiB, anything over
-// 2 MiB goes through a heap copy (queue.cpp), and a smaller ring keeps the copy in the cache (Silent Hill 2 6 % faster than with 32 MiB).
-// PS2_GS_RING_MB=<n> sets another size (a power of two is taken).
 void start_thread() {
     const char *mb = std::getenv("PS2_GS_RING_MB");
     queue::render().start((mb && std::atoi(mb) > 0 ? static_cast<std::size_t>(std::atoi(mb)) : 8u) << 20);
@@ -2450,7 +2250,7 @@ void post_present() {
     queue::post(queue::kPresent, static_cast<std::uint32_t>(frame_count()), 0, &regs, sizeof regs);
     ++g_posted_presents;
     queue::stats_vblank(static_cast<std::uint32_t>(frame_count()), g_posted_presents - g_presented.load(), kernel::pace_pictures(),
-                        kernel::pace_refreshes(), kernel::pace_copies());   // PS2_WAIT_STATS only
+                        kernel::pace_refreshes(), kernel::pace_copies());
     for (std::uint32_t done = g_presented.load(); g_posted_presents - done > 2; done = g_presented.load()) queue::wait(g_presented, done, queue::Wait::Present);
 }
 
@@ -2461,19 +2261,17 @@ Rendered render_pending(const std::function<void(const DisplayRegs &)> &on_prese
     queue::Header h;
     const std::uint8_t *payload = nullptr;
     const auto start = std::chrono::steady_clock::now();
-    struct BusyNote {   // PS2_WAIT_STATS only: how long the window thread works, for the share of its time
+    struct BusyNote {
         std::chrono::steady_clock::time_point from;
         ~BusyNote() { if (queue::wait_stats()) queue::note_window_busy(static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - from).count())); }
     } busy_note{start};
-    // PS2_HITCH_LOG=<ms>: per picture, how long the window thread worked on each kind of message (wall clock and its own CPU time), and any
-    // single message that took longer than the limit (docs/hitches.md). The picture's lines are printed when it is handed to the screen.
     static double busy[16] = {};
     static std::uint32_t messages[16] = {}, last_frame = 0;
     static double cpu_at_start = 0;
     const bool hitch_on = hitch::on();
     trip::serve_all();
     for (std::uint32_t n = 1; queue::render().peek(h, payload); ++n) {
-        trip::serve_all();  // a thread that touched a depth download's memory waits for its bytes
+        trip::serve_all();
         if (!(n & 7u) && std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count() > budget_ms) return Rendered::busy;
         bool presented = false;
         hitch::Clock::time_point step_start{};
@@ -2490,12 +2288,12 @@ Rendered render_pending(const std::function<void(const DisplayRegs &)> &on_prese
         case queue::kSoftReset: soft_reset(); break;
         case queue::kVblank:
             trace::frame_start(h.arg0);
-            if (!backend_on()) frame_stats(nullptr);  // PS2_GS_STATS only
+            if (!backend_on()) frame_stats(nullptr);
 #ifdef PS2_GPU
             if (gpu_on()) gpu::flush();
 #endif
             break;
-        case queue::kRegisters:  // another renderer's vertical blank, right before kPresent (arg0 1) or kVblank (0)
+        case queue::kRegisters:
             if (const Backend *b = backend()) {
                 PrivRegs regs;
                 std::memcpy(&regs, payload, sizeof regs);
@@ -2559,7 +2357,7 @@ Rendered render_pending(const std::function<void(const DisplayRegs &)> &on_prese
             if (presented) {
                 double total = 0;
                 for (const double b : busy) total += b;
-                static std::FILE *const table = [] {  // PS2_HITCH_PICTURES=<file>: one line per picture
+                static std::FILE *const table = [] {
                     const std::string path = os::env("PS2_HITCH_PICTURES");
                     std::FILE *f = path.empty() ? nullptr : os::open(path.c_str(), "w");
                     if (f) std::fprintf(f, "frame gap_ms gif_msgs gif_ms other_ms flush_ms acquire_ms submit_ms present_ms\n");
@@ -2594,9 +2392,8 @@ Rendered render_pending(const std::function<void(const DisplayRegs &)> &on_prese
     return Rendered::idle;
 }
 
-std::uint64_t primitives_drawn() { return g_primitives; }  // another renderer counts its own (PS2_GS_STATS)
+std::uint64_t primitives_drawn() { return g_primitives; }
 
-// Another renderer's picture memory, for the two dumps below (one thread only: the renderer belongs to the drawing thread).
 static void fetch_memory() {
     const Backend *b = queue::active() ? nullptr : backend();
     static State none;
@@ -2631,7 +2428,6 @@ void dump_region(const char *spec) {
     std::fclose(f);
 }
 
-// PS2_DUMP_VRAM_RAW=<path>: the 4 MB of graphics memory as the program ends, and its hash on the log.
 void dump_raw(const char *path) {
     fetch_memory();
 #ifdef PS2_GPU
@@ -2667,17 +2463,15 @@ namespace {
 std::atomic<std::uint32_t> g_state_done{0};
 std::string g_state_error;
 
-// The colour table of the texture in use from g_memory into g_state.clut, for a state whose own is not known.
 void reread_clut() {
     const Context &c = g_state.ctx[(g_state.prim >> 9) & 1u];
     const std::uint32_t psm = static_cast<std::uint32_t>(c.tex0 >> 20) & 0x3Fu;
     if ((psm & 7u) == 3u || (psm & 7u) == 4u) read_clut(c.tex0);
 }
 
-// What the painter has besides g_state, for a state or another renderer; its picture memory is in g_memory already.
 void painter_extras(Extras &e) {
 #ifdef PS2_GPU
-    if (gpu_on() && !cpu_raster() && (g_state.trxdir & 3u) == 0 && g_transfer.active) {  // the graphics chip's side knows where an upload is
+    if (gpu_on() && !cpu_raster() && (g_state.trxdir & 3u) == 0 && g_transfer.active) {
         g_transfer.active = gpu::image_progress(g_transfer.x, g_transfer.y, g_carry, e.part_bytes);
         g_carried = g_transfer.active ? e.part_bytes : 0;
         if (!g_transfer.active) g_transfer.x = g_transfer.y = 0;
@@ -2691,7 +2485,6 @@ void painter_extras(Extras &e) {
     std::memcpy(e.clut_cbp, g_clut_cbp, sizeof e.clut_cbp);
 }
 
-// The other direction: g_state and g_memory are another renderer's or a state's.
 void extras_to_painter(const Extras &e) {
     g_transfer.active = e.transfer;
     g_transfer.x = e.x, g_transfer.y = e.y;
@@ -2702,12 +2495,8 @@ void extras_to_painter(const Extras &e) {
 }
 
 void render_state(ps2::state::Stream &s) {
-    // The single-threaded CPU painter reads directly from VRAM. It has no pending draws, download cache or renderer extras.
     if (!s.transient()) flush_and_wait();
     if (!s.transient() && s.loading()) {
-        // What was read back from the picture memory of the program that has run on is not the picture memory that is loaded now: the
-        // copies kept to answer the next read (and the ranges that are read a frame late) start again, as in a program that was
-        // started to load the state.
         {
             std::lock_guard lock(g_cache_mutex);
             g_download_cache.clear();
@@ -2759,7 +2548,7 @@ void render_state(ps2::state::Stream &s) {
     s.pod(g_siglblid);
     if (s.transient() || s.version() >= 9) s.pod(g_finish_pending);
     else g_finish_pending = 0;
-    if (!s.transient() && s.loading()) g_finish_queued = 0;   // a file keeps only the event that is on its way
+    if (!s.transient() && s.loading()) g_finish_queued = 0;
     s.pod(g_primitives);
     s.pod(g_odd_field);
     s.pod(g_transfer);
@@ -2767,8 +2556,6 @@ void render_state(ps2::state::Stream &s) {
     s.size(g_carried);
     s.pages(g_memory, kMemorySize);
     if (s.transient()) {
-        // Keep the exact transfer (including partial reads), field timing and interrupt queue. The file format
-        // reconstructs some of these from renderer-independent metadata and discards the rest.
         s.pod(g_finish_queued);
         s.pod(g_path1_drawing);
         s.pod(g_field_read_early);
@@ -2791,7 +2578,6 @@ void render_state(ps2::state::Stream &s) {
         const bool marked = (g_transfer.mark & 0xFFFF0000u) == kMarked;
         const auto any = [](std::uint32_t word) { return word != 0; };
         if (clut.size() >= 512) std::copy_n(clut.begin(), 512, g_state.clut);
-        // an older state: the painter's has the table, PCSX2's renderer's had none (all zero)
         extras.clut = marked ? (g_transfer.mark & kMarkClut) != 0 : std::any_of(std::begin(g_state.clut), std::end(g_state.clut), any);
         for (int i = 0; i < 2; ++i) extras.clut_cbp[i] = marked ? ((g_transfer.cbp >> (i * 16)) & 0x7FFFu) - 1 : Extras::kNoCbp;
         extras.transfer = g_transfer.active;
@@ -2819,7 +2605,6 @@ void render_state(ps2::state::Stream &s) {
 std::atomic<std::uint32_t> g_renderer_done{0};
 std::string g_renderer_error;
 
-// A long stop of the drawing thread with the window still answering, where the host offers that (Windows).
 void while_busy(const std::function<void()> &work) {
     if (g_options.while_busy) g_options.while_busy(work);
     else work();
@@ -2835,7 +2620,6 @@ bool window_to_painter() {
 #endif
 }
 
-// The state in g_state, g_memory and `extras` into the painter that has just been opened.
 void fill_painter(const Extras &extras) {
     extras_to_painter(extras);
     ++g_setup_generation;
@@ -2855,8 +2639,6 @@ bool open_for_window(std::uint32_t scale) {
     return open_offered(scale);
 }
 
-// On the drawing thread, between two frames. The new renderer is opened before the old one is given up, except for the window, which takes
-// only one swap chain.
 bool change_renderer(bool other, std::string &why) {
     if (!g_offered) {
         why = "this program has only one renderer";
@@ -2903,7 +2685,7 @@ bool change_renderer(bool other, std::string &why) {
         if (gpu_on()) gpu::suspend();
 #endif
     } else {
-        if (!g_backend_open) {  // chosen, but nothing was drawn yet
+        if (!g_backend_open) {
             why = "the renderer is not open yet";
             return false;
         }
@@ -2959,7 +2741,7 @@ static void serve_renderer(bool other) {
 
 bool use_backend(bool other, std::string &why) {
 #ifdef PS2_GPU
-    trip::resolve([](const trip::Armed &) { return true; });  // a depth download that only the old renderer holds
+    trip::resolve([](const trip::Armed &) { return true; });
 #endif
     g_renderer_error.clear();
     if (queue::active()) {

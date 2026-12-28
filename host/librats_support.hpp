@@ -6,9 +6,6 @@
 
 namespace ps2::host {
 
-// Both the lobby browser and a relaunched game use this directory. librats keeps
-// the Noise identity here so the PeerId shown in the lobby remains stable when
-// the selected room is joined in the relaunched process.
 inline std::string librats_data_directory() {
     if (const char *override_dir = std::getenv("PS2_NETPLAY_DATA_DIR")) {
         if (*override_dir) return override_dir;
@@ -36,4 +33,4 @@ inline std::string librats_data_directory() {
     return base.string();
 }
 
-} // namespace ps2::host
+}

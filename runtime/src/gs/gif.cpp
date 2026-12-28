@@ -18,7 +18,7 @@
 #include <mutex>
 #include <vector>
 
-namespace ps2::gs::trace { extern int g_path; }  // gs.cpp: the path the draw trace (PS2_TRACE_DRAWS) prints
+namespace ps2::gs::trace { extern int g_path; }
 
 namespace ps2::gif {
 
@@ -26,7 +26,7 @@ namespace {
 
 struct Path {
     bool active = false;
-    std::uint8_t reserved[3]{};  // initialize the serialized alignment gap
+    std::uint8_t reserved[3]{};
     std::uint32_t nloop = 0, loop = 0, nreg = 0, reg = 0, flg = 0;
     std::uint64_t regs = 0;
     bool eop = false;
@@ -37,12 +37,6 @@ static_assert(sizeof(Path) == 40);
 
 Path g_paths[4];
 std::uint32_t g_stat = 0;
-// Channel 2 (PATH3) finishes synchronously here; games that start PATH3 and immediately poll
-// GIF_STAT for OPH (bit 9) and APATH (bits 10..11) to see PATH3 active before kicking VIF1
-// (e.g. 007: Quantum of Solace, WRC 4) otherwise spin forever. Tie the busy window to EE cycle
-// time (2 cycles per quadword — the same 128-bit bus rate used by VIF1 and IPU — with a small
-// minimum so an immediate poll after a tiny transfer still sees it) rather than a read count, so
-// a read much later (e.g. GTA Vice City polling GIF_STAT once per frame) always sees idle.
 constexpr std::uint64_t kPath3MinBusyCycles = 64;
 std::uint64_t g_path3_busy_until = 0;
 std::uint64_t g_tags[4][4];
@@ -67,13 +61,10 @@ void walk(Path &p, const std::uint8_t *data, std::uint32_t qwc, Sink &sink) {
         }
         switch (p.flg) {
         case 0: {
-            // PACKED data is nearly all of a draw: take the qwords one after another with the loop counters in registers (the sink is a call
-            // the compiler cannot see into, so with `p` in memory it would load and store them for every qword) and write them back at the end.
             std::uint32_t reg = p.reg, loop = p.loop;
             const std::uint32_t nreg = p.nreg, nloop = p.nloop;
             const std::uint64_t regs = p.regs;
             if (sink.runs(regs, nreg)) {
-                // the rest of this tag's data, or of this message, in one call (gs::write_packed_run)
                 const std::uint64_t left = static_cast<std::uint64_t>(nloop - loop) * nreg - reg;
                 const std::uint32_t n = static_cast<std::uint32_t>(std::min<std::uint64_t>(left, qwc - i));
                 sink.packed_run(data + static_cast<std::size_t>(i) * 16, n, regs, nreg, reg);
@@ -122,31 +113,21 @@ void walk(Path &p, const std::uint8_t *data, std::uint32_t qwc, Sink &sink) {
     }
 }
 
-// In the path argument of a GIF message: end that path's packet there (end_runaway_kick).
 constexpr int kEndPacket = 0x100;
-// The data of this message are a gs::TripTicket standing for qwc quadwords of image data: a depth download's bytes, sent back
-// unchanged (gs.cpp).
 constexpr int kTripFlag = 0x200;
 
-// Signs that the GIF is reading something that is not a packet (vertex data taken for a tag, which then sprays the rest over random
-// registers): writes to GS registers that do not exist, and XGKICK packets without an end. A game does neither on purpose. Counted
-// per path on the drawing thread (render()), with the first of each kept, and printed by stats(), so a player's log shows which
-// path and from which frame on (public issue #69, Nickelodeon Barnyard: about 15000 writes to every missing register).
 struct Odd {
     std::uint64_t count = 0;
     std::uint32_t frame = 0, reg = 0, address = 0;
-    char how = 0;  // 'a' an A+D address, 'p' a PACKED register descriptor, 'r' a REGLIST one
+    char how = 0;
     std::uint64_t tag[2] = {0, 0};
 };
 Odd g_missing[4], g_runaway[4];
 std::uint64_t g_last_tag[4][2];
 
-// The GS registers by address (GS manual, register list; 0x7F is the address ps2sdk writes as a NOP, and 0x0F, a NOP as a PACKED
-// descriptor, is what WRC 4 fills its register lists up with: a write there does nothing, like one to any address without a register).
 constexpr std::uint64_t kRegsLow = 0xA8F000041FF0B7FFull, kRegsHigh = 0x80000007001FFFFFull;
 bool exists(std::uint32_t reg) { return reg < 64 ? ((kRegsLow >> reg) & 1u) : reg < 128 && ((kRegsHigh >> (reg - 64)) & 1u); }
 
-// The first of each is also printed at once: a run that freezes later never reaches stats().
 void note(Odd &o, int path, std::uint32_t reg, char how, std::uint32_t address) {
     if (snapshot::speculating() || o.count++) return;
     o.frame = gs::present_frame();
@@ -174,13 +155,10 @@ struct GsSink {
         if (((q.d[0] >> 46) & 1u) && p.flg == 0) gs::write(0x00, (q.d[0] >> 47) & 0x7FFu);
     }
     void packed(std::uint32_t reg, const Reg128 &q) {
-        // 0xB is the one PACKED descriptor the GS manual leaves reserved; 0xE is A+D, whose address byte must name a register.
         if ((reg == 0xEu && !exists(static_cast<std::uint32_t>(q.d[1]) & 0xFFu)) || reg == 0xBu) [[unlikely]]
             note(g_missing[path], path, reg == 0xEu ? static_cast<std::uint32_t>(q.d[1]) & 0xFFu : reg, reg == 0xEu ? 'a' : 'p', 0);
         gs::write_packed(reg, q);
     }
-    // True when none of the tag's descriptors is A+D (0xE, whose address is checked qword by qword) or the reserved 0xB: its data can then
-    // go to the GS in runs (packed_run) with no check per qword.
     static bool runs(std::uint64_t regs, std::uint32_t nreg) {
         for (std::uint32_t r = 0; r < nreg; ++r) {
             const std::uint32_t d = static_cast<std::uint32_t>(regs >> (r * 4)) & 0xFu;
@@ -198,9 +176,6 @@ struct GsSink {
     void image(const std::uint8_t *data, std::uint32_t qwords) { gs::write_image(data, qwords); }
 };
 
-// PATH1's SIGNAL, FINISH and LABEL (gif.hpp): found by the thread that runs VU1 (the emulation thread or the vector thread), kept here
-// in order until the emulation thread hands them on. Each carries the number of fences (path1_fence) that thread had passed when it found
-// it, so the emulation thread can tell what was sent before a fence it posted. The count lets a delivery with nothing waiting skip the lock.
 struct Found {
     std::uint32_t reg, fence;
     std::uint64_t value;
@@ -208,7 +183,7 @@ struct Found {
 std::mutex g_path1_lock;
 std::vector<Found> g_path1;
 std::atomic<std::uint32_t> g_path1_count{0};
-std::atomic<std::uint32_t> g_path1_fences{0};  // written only by the thread that runs VU1
+std::atomic<std::uint32_t> g_path1_fences{0};
 std::uint64_t g_path1_delivered = 0;
 
 void keep_path1(std::uint32_t reg, std::uint64_t value) {
@@ -217,10 +192,6 @@ void keep_path1(std::uint32_t reg, std::uint64_t value) {
     g_path1_count.fetch_add(1, std::memory_order_release);
 }
 
-// `path1`: the packet is an XGKICK one, read by the thread that runs VU1. Its SIGNAL, FINISH and LABEL are kept for deliver_path1, and
-// the transfer registers are noted only on the emulation thread (they are its shadow; with the vector thread on it does not see them,
-// as before). FRAME_1/2 (0x4C/0x4D) go where SIGNAL goes, in console time like it: the picture pace's second sign of a new picture
-// (gs::frame_set, ps2/pace.hpp into_shown). PATH1's are kept with the others, so the emulation thread compares them with the shown buffer.
 void scan(Path &p, const std::uint8_t *data, std::uint32_t qwc, bool path1 = false, int path = 0) {
     std::uint32_t i = 0;
     while (i < qwc) {
@@ -288,14 +259,6 @@ void scan(Path &p, const std::uint8_t *data, std::uint32_t qwc, bool path1 = fal
 
 Path g_scan[4];
 
-// PATH3 under VIF1's MSKPATH3: while the mask is up a real GIF leaves channel 2's data
-// waiting, and a mask that comes up while a packet is under way stops PATH3 at the packet's
-// end (the tag with EOP). Games stream textures through a few slots of GS memory this way:
-// the VIF1 list drops the mask and raises it again right away before each draw that needs
-// the next texture, which lets exactly one packet through, and leaves it down at the end of
-// the list, which lets the rest through. Channel 2 finishes at once here, so its data is
-// held until then, in the thread that runs VIF1 for real so that it reaches the GS in order
-// with VIF1's own.
 struct Held {
     bool masked = false, mid_packet = false, flowing = false;
     std::uint64_t left = 0;
@@ -305,8 +268,6 @@ struct Held {
 
 bool hold_here() { return !gs::queue::vu_active() || gs::queue::role() == gs::queue::Role::Vu; }
 
-// The emulation thread reads PATH2 and PATH3 packets for SIGNAL, FINISH and LABEL before it sends them on (the vector thread only passes
-// them on). PATH1 packets come only from the thread that runs VU1, which reads them itself (g_scan[1] is that thread's).
 void scan_here(int path, const std::uint8_t *data, std::uint32_t qwc) {
     if (path == 1) scan(g_scan[1], data, qwc, true, 1);
     else if (gs::queue::role() != gs::queue::Role::Vu) scan(g_scan[path], data, qwc, false, path);
@@ -315,12 +276,12 @@ void scan_here(int path, const std::uint8_t *data, std::uint32_t qwc) {
 void out(int path, const std::uint8_t *data, std::uint32_t qwc) {
     if (!qwc) return;
     if (!gs::queue::active()) {
-        if (gs::backend_on()) {  // another renderer does not hand SIGNAL, FINISH and LABEL on: they are read here, as with threads
+        if (gs::backend_on()) {
             scan_here(path, data, qwc);
             render(path, data, qwc);
             return;
         }
-        if (path == 1) {  // one thread: PATH1's SIGNAL, FINISH and LABEL wait for deliver_path1 here too, so the run matches one with threads
+        if (path == 1) {
             scan(g_scan[1], data, qwc, true, 1);
             gs::path1_drawing(true);
             render(path, data, qwc);
@@ -330,12 +291,11 @@ void out(int path, const std::uint8_t *data, std::uint32_t qwc) {
         render(path, data, qwc);
         return;
     }
-    if (path & kTripFlag) {  // a ticket the vector thread passes on
+    if (path & kTripFlag) {
         gs::queue::post(gs::queue::kGif, static_cast<std::uint32_t>(path), qwc, data, sizeof(gs::TripTicket));
         return;
     }
     if (gs::TripTicket ticket; gs::trip_match(data, qwc, ticket)) {
-        // a depth download's bytes going back untouched: the ticket goes instead (the scan reads image data only if it is not)
         scan_here(path, data, qwc);
         gs::queue::post(gs::queue::kGif, static_cast<std::uint32_t>(path | kTripFlag), qwc, &ticket, sizeof ticket);
         return;
@@ -344,8 +304,6 @@ void out(int path, const std::uint8_t *data, std::uint32_t qwc) {
     gs::queue::post(gs::queue::kGif, static_cast<std::uint32_t>(path), qwc, data, qwc * 16);
 }
 
-// How many of these qwords belong to the packet under way; mid_packet is left set when
-// the packet goes on past them.
 std::uint32_t packet_length(const std::uint8_t *data, std::uint32_t qwc) {
     Held &h = g_held;
     std::uint32_t i = 0;
@@ -373,7 +331,6 @@ std::uint32_t packet_length(const std::uint8_t *data, std::uint32_t qwc) {
     return qwc;
 }
 
-// Lets held data out while PATH3 may run; with only_one, just the next packet.
 void release(bool only_one) {
     Held &h = g_held;
     std::size_t done = 0;
@@ -390,8 +347,6 @@ void release(bool only_one) {
 
 }
 
-// The emulation thread's: this run has handed PATH1 writes on since it started or since its last state save or load, so it hands them on
-// at every delivery point from now on, not only at a vblank. Read inline by deliver_path1 and path1_live (gif.hpp).
 bool g_path1_live = false;
 
 void drop_held() {
@@ -405,7 +360,7 @@ void reset() {
     g_path3_busy_until = 0;
     if (hold_here()) {
         drop_held();
-        g_scan[1] = Path{};  // PATH1's reader belongs to the thread that runs VU1; the vector thread resets its own (reset_path1_scan)
+        g_scan[1] = Path{};
     }
     if (gs::backend_on()) g_scan[0] = g_scan[2] = g_scan[3] = Path{};
     if (gs::queue::active()) {
@@ -421,7 +376,6 @@ void render_reset() {
     if (const gs::Backend *b = gs::backend()) b->gif_reset();
 }
 
-// Another renderer reads the packets itself (gs/backend.hpp). After a loaded state it first gets the packets that were under way.
 bool g_paths_loaded = false;
 
 static void render_other(const gs::Backend &b, int path, const std::uint8_t *data, std::uint32_t qwc) {
@@ -442,7 +396,7 @@ static void render_other(const gs::Backend &b, int path, const std::uint8_t *dat
         b.end_packet(path & 3);
         return;
     }
-    if (path & kTripFlag) [[unlikely]] {  // as in render() below; the renderer knows its own packets
+    if (path & kTripFlag) [[unlikely]] {
         path &= 3;
         gs::TripTicket ticket;
         std::memcpy(&ticket, data, sizeof ticket);
@@ -460,13 +414,13 @@ void render(int path, const std::uint8_t *data, std::uint32_t qwc) {
         render_other(*b, path, data, qwc);
         return;
     }
-    gs::trace::g_path = path & 3;  // one store a message; the draw trace prints it with each shape
+    gs::trace::g_path = path & 3;
     if (path & kTripFlag) [[unlikely]] {
         path &= 3;
         gs::TripTicket ticket;
         std::memcpy(&ticket, data, sizeof ticket);
         Path &p = g_paths[path];
-        if (p.active && p.flg >= 2 && p.nloop - p.loop >= qwc && gs::trip_restore(ticket, qwc, path)) {  // as walk() takes image data
+        if (p.active && p.flg >= 2 && p.nloop - p.loop >= qwc && gs::trip_restore(ticket, qwc, path)) {
             p.loop += qwc;
             if (p.loop >= p.nloop) p.active = false;
             return;
@@ -479,7 +433,7 @@ void render(int path, const std::uint8_t *data, std::uint32_t qwc) {
     }
     if (path & kEndPacket) [[unlikely]] {
         path &= 3;
-        note(g_runaway[path], path, 0, 0, qwc);  // qwc carries the kick address here
+        note(g_runaway[path], path, 0, 0, qwc);
         g_paths[path].active = false;
         return;
     }
@@ -487,11 +441,6 @@ void render(int path, const std::uint8_t *data, std::uint32_t qwc) {
     walk(g_paths[path], data, qwc, sink);
 }
 
-// VU1's GIF reads a kicked packet round the data memory until a tag with EOP has had all its data, and the next XGKICK waits for
-// that and then starts with a tag of its own (EE manual, PATH1). vu::xgkick sends at most one pass over the memory and stops before a
-// tag whose data is more than the memory holds; when the packet has not ended by then (only a tag that is not one, such as vertex
-// data, does that) this ends it, in order with the data, so the next kick is read as a new packet instead of as more of this one. Without it one bad tag with a large NLOOP swallowed the
-// packets of many kicks after it and sprayed them over random GS registers.
 void end_runaway_kick(std::uint32_t address) {
     g_scan[1].active = false;
     if (!gs::queue::active()) {
@@ -502,7 +451,7 @@ void end_runaway_kick(std::uint32_t address) {
 }
 
 void transfer(int path, const std::uint8_t *data, std::uint32_t qwc) {
-    if (path & kEndPacket) [[unlikely]] {  // the message above, should it come through the vector thread's queue
+    if (path & kEndPacket) [[unlikely]] {
         end_runaway_kick(qwc);
         return;
     }
@@ -512,13 +461,13 @@ void transfer(int path, const std::uint8_t *data, std::uint32_t qwc) {
         g_path3_busy_until = std::max(start + std::uint64_t{2} * qwc, t + kPath3MinBusyCycles);
     }
     Held &h = g_held;
-    if (path & kTripFlag) [[unlikely]] {  // a depth trip's ticket (out() above, or VIF1 DIRECT data: transfer_ticket), here on the vector thread
-        if (h.flowing && !h.masked) {  // as below: once the mask is down, whatever is still held goes ahead of anything new
+    if (path & kTripFlag) [[unlikely]] {
+        if (h.flowing && !h.masked) {
             h.flowing = false;
             release(false);
         }
         if ((path & 3) == 3) {
-            if (!h.data.empty() || (h.masked && !h.mid_packet) || h.left < qwc) {  // it would be held or cut: as bytes, then
+            if (!h.data.empty() || (h.masked && !h.mid_packet) || h.left < qwc) {
                 gs::TripTicket ticket;
                 std::memcpy(&ticket, data, sizeof ticket);
                 std::vector<std::uint8_t> bytes = gs::trip_fetch(ticket);
@@ -526,7 +475,7 @@ void transfer(int path, const std::uint8_t *data, std::uint32_t qwc) {
                 transfer(3, bytes.data(), qwc);
                 return;
             }
-            h.left -= qwc;  // what packet_length does with data inside a tag
+            h.left -= qwc;
             if (!h.left && h.eop) h.mid_packet = false;
         }
         out(path, data, qwc);
@@ -536,7 +485,6 @@ void transfer(int path, const std::uint8_t *data, std::uint32_t qwc) {
         out(path, data, qwc);
         return;
     }
-    // Once the mask is down, whatever is still held goes ahead of anything new.
     if (h.flowing && !h.masked) {
         h.flowing = false;
         release(false);
@@ -562,13 +510,12 @@ void transfer_ticket(int path, const gs::TripTicket &ticket, std::uint32_t qwc) 
 void scan_signals(int path, const std::uint8_t *data, std::uint32_t qwc) { scan(g_scan[path], data, qwc, false, path); }
 
 namespace {
-std::uint64_t g_path1_waits = 0;  // deliveries that had to let the vector thread finish first (stats)
+std::uint64_t g_path1_waits = 0;
 bool trace_path1() {
-    static const bool on = std::getenv("PS2_TRACE_PATH1") != nullptr;  // debugging: a line for every PATH1 SIGNAL, FINISH and LABEL handed on
+    static const bool on = std::getenv("PS2_TRACE_PATH1") != nullptr;
     return on;
 }
 
-// Hands on, in order, everything kept (all) or what was found before the thread that runs VU1 passed fence `before`.
 bool hand_on(bool all, std::uint32_t before) {
     if (!g_path1_count.load(std::memory_order_acquire)) return false;
     std::vector<Found> found;
@@ -580,8 +527,6 @@ bool hand_on(bool all, std::uint32_t before) {
         g_path1.erase(g_path1.begin(), g_path1.begin() + static_cast<std::ptrdiff_t>(n));
         g_path1_count.store(static_cast<std::uint32_t>(g_path1.size()), std::memory_order_relaxed);
     }
-    // FRAME_1/2 are kept for the picture pace only: they do not make the run hand PATH1's on at every delivery point (g_path1_live), and a
-    // delivery of only them is no delivery to the callers (a game that sends no SIGNAL, FINISH or LABEL by PATH1 runs as before).
     std::size_t signals = 0;
     for (const Found &f : found) {
         if (f.reg < 0x60) {
@@ -599,8 +544,6 @@ bool hand_on(bool all, std::uint32_t before) {
     return signals != 0;
 }
 
-// Everything the emulation thread sent before this point has been read for PATH1 writes: with the vector thread on, an empty queue
-// means it has (a message is taken off after its work); otherwise it is let finish first.
 void read_all_sent() {
     if (gs::queue::vu_active() && gs::queue::role() == gs::queue::Role::Emulation && !gs::queue::vu().empty()) {
         ++g_path1_waits;
@@ -610,8 +553,6 @@ void read_all_sent() {
 
 }
 
-// Only called once the run is live (deliver_path1 in gif.hpp checks that inline): a run that has not used them yet gets them at the
-// vblank (deliver_path1_before) and pays nothing at the delivery points.
 bool deliver_path1_live() {
     read_all_sent();
     return hand_on(true, 0);
@@ -658,13 +599,10 @@ void stats() {
 }
 
 std::uint32_t read(std::uint32_t a) {
-    // While PATH3 is masked a real GIF holds the stalled channel 2 transfer in its FIFO, and
-    // games wait for FQC to read non-zero before they touch the GS; channel 2 finishes at
-    // once here, so report the FIFO full for as long as the mask is up.
     if ((a & 0xF0u) == 0x20u) {
         std::uint32_t v = g_stat | ((g_stat & 2u) ? 16u << 24 : 0u);
         if (!(g_stat & 2u) && now() < g_path3_busy_until) {
-            v |= (1u << 9) | (3u << 10);  // OPH = 1, APATH = 3 (PATH3)
+            v |= (1u << 9) | (3u << 10);
         }
         return v;
     }
@@ -695,8 +633,6 @@ void set_path3_masked(bool masked) {
     Held &h = g_held;
     const bool was = h.masked;
     h.masked = masked;
-    // The packet that starts as the mask drops gets through even if the mask goes straight
-    // back up; the rest waits for more GIF traffic or for VIF1 to go idle with it still down.
     if (was && !masked && !h.data.empty()) {
         release(true);
         h.flowing = !h.data.empty();
@@ -709,11 +645,10 @@ bool path3_masked() { return (g_stat & 2u) != 0; }
 
 namespace ps2::gif {
 
-// The other renderer begins in the middle of the packets our own walk stands in.
 static void paths_to_backend() {
     g_paths_loaded = true;
     if (gs::queue::active()) return;
-    for (int p = 2; p < 4; ++p) {  // a run with one thread and the painter does not have the emulation side's walk
+    for (int p = 2; p < 4; ++p) {
         g_scan[p] = g_paths[p];
         g_scan[p].address_data = false;
         for (std::uint32_t r = 0; g_scan[p].flg == 0 && r < g_scan[p].nreg; ++r) g_scan[p].address_data |= ((g_scan[p].regs >> (r * 4)) & 0xFu) == 0xEu;
@@ -722,8 +657,6 @@ static void paths_to_backend() {
 
 void state(ps2::state::Stream &s) {
     s.tag("gif");
-    // with another renderer our walk over the packets stands still; the emulation side's one is at the same place (nothing is under way
-    // between the threads at a state)
     if (s.saving() && gs::backend_on())
         for (int p = 1; p < 4; ++p) g_paths[p] = g_scan[p];
     s.pod(g_paths);
@@ -731,8 +664,6 @@ void state(ps2::state::Stream &s) {
     s.pod(g_tags);
     s.pod(g_scan);
     if (s.transient()) {
-        // Run-ahead is single threaded. Leave undelivered PATH1 writes at their original fences and
-        // preserve PATH3's partial packet, even when the mask is currently down and more data is flowing.
         s.vec(g_path1);
         auto fences = g_path1_fences.load(std::memory_order_relaxed);
         s.pod(fences);

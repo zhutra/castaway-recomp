@@ -1,7 +1,5 @@
 #pragma once
-// The file browser of the first start (host/first_start.cpp), for controller, mouse and keyboard alike: folders and disc images (.iso)
-// only. Nothing is ever changed on the disk. From s2pets-recomp (tools/s2pets_browser.hpp, GPL-3.0, github.com/zhutra/s2pets-recomp);
-// the drawing is host/settings_panel.cpp's.
+// From s2pets-recomp (tools/s2pets_browser.hpp, GPL-3.0, github.com/zhutra/s2pets-recomp).
 
 #include "ps2/os.hpp"
 #include "settings_panel.hpp"
@@ -30,7 +28,6 @@ public:
     using File = settings_panel::File;
 
     bool is_open() const { return open_; }
-    // Where the player was last, or the list of places.
     void open() {
         open_ = true;
         const path was = current_;
@@ -44,7 +41,6 @@ public:
         first_ = std::clamp(first_, std::max(0, selected_ - settings_panel::kFileRows + 1), selected_);
     }
     void scroll(int by) { first_ = std::clamp(first_ + by, 0, std::max(0, static_cast<int>(entries_.size()) - settings_panel::kFileRows)); }
-    // Opens the selected line. Gives the disc image if it was one.
     path accept() {
         if (entries_.empty()) return {};
         const Entry entry = entries_[static_cast<std::size_t>(selected_)];
@@ -53,7 +49,6 @@ public:
         else return open_ = false, entry.where;
         return {};
     }
-    // One folder up; from the top of a place to the list of places; from there back to the first page.
     void back() {
         if (folder_.empty()) {
             open_ = false;
@@ -64,7 +59,6 @@ public:
         if (top || left.parent_path() == left) show_places(left);
         else show(left.parent_path(), left);
     }
-    // A click at x, y; gives the disc image if one was clicked.
     path click(float x, float y, const settings_panel::FileHits &at) {
         if (at.close.has(x, y)) return open_ = false, path();
         if (!at.rows.has(x, y)) return {};
@@ -117,7 +111,7 @@ private:
     }
     void select(const path &wanted) {
         selected_ = first_ = 0;
-        int at = entries_.size() > 1 && entries_[0].kind == File::up ? 1 : 0;  // the line for going up is not what somebody opening a folder wants
+        int at = entries_.size() > 1 && entries_[0].kind == File::up ? 1 : 0;
         for (std::size_t i = 0; i < entries_.size(); ++i)
             if (!wanted.empty() && entries_[i].kind != File::up && entries_[i].where == wanted) at = static_cast<int>(i);
         move(at);
@@ -134,7 +128,6 @@ private:
         places_ = entries_ = places();
         select(wanted);
     }
-    // Home, downloads, desktop, drives and memory cards.
     static std::vector<Entry> places() {
         std::vector<Entry> result;
         const auto add = [&](const std::string &name, const path &where) {
@@ -157,7 +150,6 @@ private:
             if ((drives >> i & 1) && GetDriveTypeA(drive.c_str()) != DRIVE_NO_ROOT_DIR) add("Drive " + drive.substr(0, 2), drive);
         }
 #else
-        // drives and cards are at /run/media/<player>/<name> or /run/media/<name>
         bool unreadable = false;
         for (const char *media : {"/run/media", "/media", "/mnt"})
             for (const Entry &e : list(media, &unreadable)) {
@@ -173,7 +165,7 @@ private:
     }
 
     bool open_ = false, unreadable_ = false;
-    path folder_, current_;  // no folder: the list of places
+    path folder_, current_;
     std::vector<Entry> places_, entries_;
     int selected_ = 0, first_ = 0;
 };

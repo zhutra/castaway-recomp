@@ -3,7 +3,6 @@
 
 #include <cstddef>
 
-// The types the devices' RenderImGui() needs. What it draws is our own panel, one rectangle (gs/pcsx2/panel.cpp).
 using ImTextureID = unsigned long long;
 using ImDrawIdx = unsigned short;
 constexpr ImTextureID ImTextureID_Invalid = 0;
@@ -68,4 +67,4 @@ namespace ImGui
 	inline void* GetCurrentContext() { return nullptr; }
 	inline void Render() {}
 	const ImDrawData* GetDrawData();
-} // namespace ImGui
+}

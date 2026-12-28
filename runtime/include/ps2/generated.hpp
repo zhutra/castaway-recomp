@@ -19,8 +19,6 @@ using UnitFn = void (*)(Cpu &, std::uint32_t entry, std::uint32_t depth);
 #ifdef __OPTIMIZE__
 inline constexpr std::uint32_t kMaxDepth = 192;
 #else
-// Unoptimized (-O0) ee-live quick builds do not reuse stack slots across blocks,
-// so large units can use tens of KiB per frame; cap call depth to avoid stack overflow.
 inline constexpr std::uint32_t kMaxDepth = 16;
 #endif
 
@@ -33,10 +31,6 @@ struct UnitInfo {
 
 struct ModuleInfo {
     const char *name;
-    // Zero for relocatable modules, which are found in memory by their header.
-    // A fixed base is a code window the game itself rewrites: the module is a
-    // precompiled image of one content that can occupy it, and the checks say
-    // whether it is the one in place now.
     std::uint32_t fixed_base;
     std::uint32_t size;
     const std::uint32_t *checks;
@@ -57,9 +51,6 @@ inline bool span_ok(std::uint32_t base, std::uint32_t off, const std::uint32_t *
     return true;
 }
 
-// The live soft table starts with the index of its shared values. Before those values
-// come groups {entry offset, range count, ranges...}. Each range gives a byte offset,
-// a word count and the index of its first expected word relative to the group.
 inline bool soft_ok(std::uint32_t base, const std::uint32_t *group) {
     for (std::uint32_t i = 0; i < group[1]; ++i) {
         const auto *range = group + 2 + 3 * i;
@@ -70,11 +61,8 @@ inline bool soft_ok(std::uint32_t base, const std::uint32_t *group) {
 
 void register_units(const UnitInfo *units, std::uint32_t count);
 void register_modules(const ModuleInfo *modules, std::uint32_t count);
-// More modules while the game runs (runtime/src/ee_live.cpp): the table stays valid for as long as the game runs.
 void add_modules(const ModuleInfo *modules, std::uint32_t count);
-// True when some module of a code window is in place (its checked words are what the memory holds now) where pc is.
 bool window_module_in_place(std::uint32_t pc);
-// True when an active reused view (add_view_module) using `unit` covers `pc` and still matches memory in full.
 bool view_in_place(std::uint32_t pc, UnitFn unit);
 
 void dispatch(Cpu &c, std::uint32_t entry, std::uint32_t depth);
@@ -82,8 +70,6 @@ void call(Cpu &c, std::uint32_t target, std::uint32_t depth);
 void bad_entry(Cpu &c, std::uint32_t unit_base);
 bool preempt(Cpu &c);
 inline bool preempt_at(Cpu &c, std::uint32_t target) {
-    // Leave c.pc alone: replay hashes it and generated calls can keep their
-    // actual continuation in the host stack across many time slices.
     c.resume_pc = target;
     const bool stop = preempt(c);
     c.resume_pc = 0;
@@ -115,9 +101,6 @@ std::uint8_t *vu0_data();
 inline void set32(Reg128 &r, std::uint32_t v) { r.sd[0] = static_cast<std::int32_t>(v); }
 inline void set64(Reg128 &r, std::uint64_t v) { r.d[0] = v; }
 
-// QMTC2: mostly the 32-bit result of an MFC1 or an LW from just before goes to VU0, and the other three words of the register are old. Read as
-// 16 bytes, that load would wait until the store of the lower half is in the cache (20 clocks and more). The asm keeps the compiler from
-// joining the two loads again; it costs no instruction.
 inline void qmtc2(Reg128 &to, const Reg128 &from) {
     std::uint64_t low = from.d[0];
     __asm__("" : "+r"(low));

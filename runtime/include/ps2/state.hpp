@@ -19,12 +19,10 @@ public:
     virtual ~Stream() = default;
     bool saving() const { return saving_; }
     bool loading() const { return !saving_; }
-    // A transient checkpoint stays in this process and can retain host callbacks.
     bool transient() const { return transient_; }
     void set_version(std::uint32_t v) { version_ = v; }
     std::uint32_t version() const { return version_; }
     virtual void bytes(void *data, std::size_t size) = 0;
-    // Stable, page-aligned guest memory. File states still contain every byte.
     virtual void pages(void *data, std::size_t size) { bytes(data, size); }
 
     template <typename T>

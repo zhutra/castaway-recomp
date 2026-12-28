@@ -63,8 +63,6 @@ struct Cpu {
     std::uint32_t facc{};
     std::uint32_t fcr31{};
 
-    // Where a predicted frame can resume while the real branch is still
-    // on the host stack. Uses the alignment gap before vu0 (file ABI).
     std::uint32_t resume_pc{};
     Vu0Regs vu0;
     std::uint32_t cop0[32];
@@ -75,7 +73,6 @@ struct Cpu {
 inline constexpr std::uint32_t kUnwind = 1u;
 inline constexpr std::uint32_t kFpuCondition = 1u << 23;
 
-// COP0 register 25: mfps/mtps (PCCR) and mfpc/mtpc (PCR0 and PCR1), told apart by the low bits of the instruction word.
 std::uint32_t mfperf(Cpu &c, std::uint32_t spec);
 void mtperf(Cpu &c, std::uint32_t spec, std::uint32_t value);
 

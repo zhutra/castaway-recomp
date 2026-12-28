@@ -66,41 +66,31 @@ constexpr std::size_t kCardBytes = static_cast<std::size_t>(kPageBytes) * kPages
 
 struct Card {
     bool present = false;
-    bool looked = false;  // the card file was looked at (once per run: a game resets the IOP several times while it boots)
-    std::string file;     // the file this run reads and writes: the one given with --memcard, or the fresh card beside it
-    std::string crash_file;  // where the card goes after a crash (never over `file`)
-    os::FileLock owner;      // "<--memcard file>.lock", held for the whole run: no second run uses the same card
-    bool backed_up = false;  // a copy of the card file went to its backups folder on this run (or the newest one there was the same)
+    bool looked = false;
+    std::string file;
+    std::string crash_file;
+    os::FileLock owner;
+    bool backed_up = false;
     std::chrono::steady_clock::time_point backup_time{};
     std::vector<std::uint8_t> data;
     std::size_t address = 0;
     std::uint8_t term = 0x55;
-    // The emulation thread changes the card; the window thread (window closed) or a console handler (Ctrl+C) may write the file
-    // while that goes on, so a card command and a file write exclude each other.
     std::mutex lock;
     std::atomic<bool> dirty{false};
-    std::atomic<std::uint32_t> quiet{0};  // frames since the last change; the file is written after 50
-    std::uint64_t reads = 0, writes = 0, erases = 0, reported = 0;  // pages read, pages written, blocks erased (one line at the end of the run)
+    std::atomic<std::uint32_t> quiet{0};
+    std::uint64_t reads = 0, writes = 0, erases = 0, reported = 0;
 };
 
-// A multitap has four slots, so the host can have four controllers. PS2_MULTITAP=1 puts them in the slots of the first
-// controller port; with the switch off there are the usual two controller ports.
 constexpr int kHostPads = 4;
 
-// Which host pad the game reads at a controller port and slot, or -1 when that slot has none. Host pad 1 is also the second
-// controller port's own pad, so a game without a multitap keeps its two-pad set-up; the other host pads are slots 2-4 of the
-// first port.
 int host_pad(int port, int slot) {
     if (port < 0 || port > 1) return -1;
     if (slot == 0) return port;
     return port == 0 && slot < kHostPads ? slot : -1;
 }
 
-// The selected slot of the multitap on each controller port. A game reaches the multitap through the port's memory card side
-// (SEND3 ports 2 and 3); the following pad or card commands use the slot it selected.
 struct Multitap {
     std::uint8_t pad_slot = 0;
-    // The card slot is remembered too, but the runtime keeps one card file, which answers whatever slot is selected.
     std::uint8_t card_slot = 0;
 };
 
@@ -110,16 +100,13 @@ std::uint32_t g_index = 0;
 std::uint32_t g_stat = 0;
 std::deque<std::uint8_t> g_in, g_out;
 Pad g_pads[kHostPads];
-// which ports the host has a controller in; kept out of save states so loading one does not unplug a pad
 bool g_plugged[kHostPads] = {true, false, false, false};
 Feel g_feel[kHostPads];
 Multitap g_mtap[2];
-bool g_multitap = false;  // PS2_MULTITAP=1: the first controller port has a multitap in its four slots
+bool g_multitap = false;
 Card g_card;
 Dma g_dma[2];
 
-// Host flushes, crash recovery and card exports can run on another thread.
-// Only the emulation thread sees the pages changed during prediction.
 std::map<std::size_t, std::array<std::uint8_t, kPageBytes>> g_predicted_pages;
 
 std::uint8_t *card_page(Card &card, std::size_t page, bool writing) {
@@ -136,9 +123,6 @@ std::uint8_t *card_page(Card &card, std::size_t page, bool writing) {
 
 void no_device() { g_stat |= 0xC000u | (0x10000u << (g_index & 15u)); }
 
-// PS2_PAD_LOG=1: what the game's pad driver asks of a controller port. Every command except the poll (0x42) is printed once
-// per use with its argument bytes and the mode the pad is in afterwards, and so is the first poll after the mode changed, with
-// the number of polls before it.
 bool pad_log() {
     static const bool on = [] {
         const std::string value = os::env("PS2_PAD_LOG");
@@ -282,7 +266,6 @@ std::uint8_t xor_of(const std::uint8_t *p, std::size_t n) {
     return v;
 }
 
-// "<folder>/<name>.<tag><extension>" beside a card file: gow2.ps2 -> gow2.fresh.ps2
 std::string beside(const std::string &card, const char *tag) {
     const std::filesystem::path p = os::path(card);
     std::filesystem::path name = p.stem();
@@ -296,11 +279,6 @@ bool exists(const std::string &file) {
     return std::filesystem::exists(os::path(file), error);
 }
 
-// ---- is a card whole? ----
-
-// The three ECC bytes of 128 bytes of a page ([mymc] ps2mc_ecc.py _ecc_calculate, [mcman] McDataChecksum; scripts/mcformat.py has
-// the same in Python, with the sources): column parity from 0x77 over the bits of every byte under the masks 55 33 0F / AA CC F0,
-// line parity from 0x7F over the index of every byte whose bits have odd parity (~index for the first byte, index for the second).
 void chunk_ecc(const std::uint8_t *chunk, std::uint8_t *ecc) {
     struct Tables {
         std::uint8_t parity[256], column[256];
@@ -330,8 +308,6 @@ void chunk_ecc(const std::uint8_t *chunk, std::uint8_t *ecc) {
     ecc[2] = line1 & 0x7F;
 }
 
-// Whether 128 bytes still fit their stored ECC, allowing the one wrong bit a card repairs when it reads the page ([mymc] _ecc_check,
-// [mcman] mcman_correctdata; mcformat.py ecc_verdict).
 bool chunk_readable(const std::uint8_t *chunk, const std::uint8_t *stored) {
     std::uint8_t computed[3];
     chunk_ecc(chunk, computed);
@@ -344,16 +320,11 @@ bool chunk_readable(const std::uint8_t *chunk, const std::uint8_t *stored) {
 
 }
 
-// The 16 spare bytes of a page: the ECC of its four 128-byte parts, then four zero bytes (what mcman writes).
 void page_ecc(const std::uint8_t *data, std::uint8_t *spare) {
     for (int i = 0; i < 4; ++i) chunk_ecc(data + i * 128, spare + i * 3);
     std::memset(spare + 12, 0, 4);
 }
 
-// What is wrong with a card image, empty when nothing is. A game reaches the card through mcman, which writes the ECC of every page
-// it writes and checks it on every read; so on a whole card each page that is not erased (the last spare byte 0xFF, which mcman does
-// not check either) fits its ECC, and page 0 is erased (a new card) or the superblock of a formatted 8 MB card. A file that was cut
-// short and padded, filled with zeros by a power cut, or written over by something else fails here; mymc and PCSX2 cards pass.
 std::string card_problem(const std::uint8_t *data, std::size_t size) {
     if (size != kCardBytes) return "it has " + std::to_string(size) + " bytes, a card has " + std::to_string(kCardBytes);
     std::size_t bad = 0, first_bad = 0;
@@ -381,10 +352,6 @@ namespace {
 
 enum class CardFile { missing, empty, good, unusable, damaged };
 
-// Reads a card file into `data` only when it is a whole card: 16384 pages of 512 bytes data + 16 bytes spare (ECC), 8650752 bytes,
-// that passes card_problem; `why` says what is wrong otherwise. unusable: the file cannot be read at all (a folder, a file another
-// program holds open). damaged: it was read, but is the wrong size (a raw image without the spare bytes, a bigger card, a file cut
-// short) or its pages do not fit their ECC; a damaged file of the right size is still put into `data`, for a copy. empty: 0 bytes.
 CardFile read_card_file(const std::string &file, std::vector<std::uint8_t> &data, std::string &why) {
     namespace fs = std::filesystem;
     const fs::path p = os::path(file);
@@ -422,14 +389,6 @@ CardFile read_card_file(const std::string &file, std::vector<std::uint8_t> &data
     return why.empty() ? CardFile::good : CardFile::damaged;
 }
 
-// ---- backups ----
-
-// Every card file has a folder of copies beside it: "<folder>/<name>.backups/<name>_<date>_<time>.ps2" (gow2.ps2 ->
-// gow2.backups/gow2_2026-11-06_20-36-07.ps2). A copy is made of the file as it is just before the runner replaces it: the first time
-// on each run (so the card as it was when the game started is kept) and then at most every kBackupEvery while the game goes on
-// saving. Only a file that passes card_problem is copied, a copy the same as the newest one is not made again, and the newest
-// kKeepBackups are kept. A card file found damaged when a run starts is replaced by the newest good copy (load_card).
-// Not in the browser build: its files live in the page's storage, where ten 8 MB copies would not fit.
 constexpr std::size_t kKeepBackups = 10;
 constexpr std::chrono::minutes kBackupEvery{15};
 
@@ -453,7 +412,6 @@ std::string now_text() {
     return text;
 }
 
-// the backups of a card, newest first (by the time the file was written, as quick saves: the clock goes back an hour once a year)
 std::vector<std::filesystem::path> list_backups(const std::string &card) {
     namespace fs = std::filesystem;
     const std::string prefix = os::utf8(os::path(card).stem()) + "_";
@@ -471,9 +429,6 @@ std::vector<std::filesystem::path> list_backups(const std::string &card) {
     return paths;
 }
 
-// Copies the card file as it is now into its backups folder (see above). `must`: whatever the time since the last copy (the card
-// about to be written fails the check, so the file there may be the last whole card). Called with the card lock held, before the
-// file is replaced; a copy that cannot be made is said once and does not stop the card write.
 void back_up(Card &c, bool must) {
 #ifdef __EMSCRIPTEN__
     (void)c;
@@ -486,7 +441,7 @@ void back_up(Card &c, bool must) {
     c.backup_time = now;
     std::vector<std::uint8_t> current;
     std::string why;
-    if (read_card_file(c.file, current, why) != CardFile::good) return;  // nothing there yet, or nothing worth keeping
+    if (read_card_file(c.file, current, why) != CardFile::good) return;
     const std::vector<fs::path> earlier = list_backups(c.file);
     if (!earlier.empty()) {
         std::vector<std::uint8_t> newest;
@@ -510,9 +465,6 @@ void back_up(Card &c, bool must) {
 #endif
 }
 
-// The card file `named` is damaged (or empty) and must not be used: the newest backup that passes the check takes its place. A
-// damaged file is first moved aside to "<name>.damaged-<date>_<time>.ps2", never deleted (its newest saves may still be worth
-// something to a tool such as mymc). Returns false, with nothing changed, when there is no good backup or the file cannot be moved.
 bool restore_backup(const std::string &named, bool empty, std::vector<std::uint8_t> &data) {
 #ifdef __EMSCRIPTEN__
     (void)named;
@@ -546,14 +498,6 @@ bool restore_backup(const std::string &named, bool empty, std::vector<std::uint8
 #endif
 }
 
-// A card file that is there but cannot be used is never taken as a blank card: the game would offer to format it, and the
-// formatted card would then be written over the file and the saves in it would be gone. When the file is damaged (the wrong size,
-// pages that do not fit their ECC, or 0 bytes while backups exist) and a good backup exists, the backup takes its place and the
-// damaged file is kept beside it. A damaged file of the right size with no backup is still used (a page cut in half when a run
-// ended loses one save, not the card; mcman reports that page to the game), after a copy of it was put aside. Anything else that
-// cannot be used is left exactly as it is, and the run uses a fresh card beside it ("<name>.fresh.ps2", loaded if an earlier run
-// made it), so the game can still save. A second run with the same --memcard gets no card at all: two runs would each write their
-// own card over the other's saves.
 void load_card() {
     Card &c = g_card;
     if (c.present || c.looked || g_options.memcard_path.empty()) return;
@@ -592,7 +536,7 @@ void load_card() {
             got = CardFile::missing;
         }
     }
-    if (got == CardFile::damaged) got = CardFile::unusable;  // the wrong size, and no backup to go back to
+    if (got == CardFile::damaged) got = CardFile::unusable;
     if (got == CardFile::unusable) {
         std::fprintf(stderr, "[mc] warning: %s cannot be used as a memory card: %s.\n", named.c_str(), why.c_str());
         std::fprintf(stderr, "[mc]          It is left exactly as it is. This run uses the card %s instead, so saves go there.\n", fresh.c_str());
@@ -664,8 +608,6 @@ void memory_card(std::size_t at, std::uint32_t out_size) {
         break;
     }
     case 0x27: {
-        // 81 27 <new terminator> 00 00 -> the answer ends with the OLD terminator (public documentation: ps2tek, "SIO2 PS2 Memcards";
-        // mcman asks again until it sees the new one, which is why either way works for it)
         const std::uint8_t old = c.term;
         if (in.size() > 2) c.term = in[2];
         ack(2);
@@ -684,7 +626,6 @@ void memory_card(std::size_t at, std::uint32_t out_size) {
             c.dirty = true;
             c.quiet = 0;
         }
-        // the answer is 2B, the terminator, the filler, and the terminator again as the last byte (ps2tek; mcman only looks at the last)
         ack(2);
         put(n - 2, 0x00);
         put(2, 0x2B);
@@ -722,11 +663,6 @@ void memory_card(std::size_t at, std::uint32_t out_size) {
     }
 }
 
-// The multitap on a controller port. A game reaches it through the port's memory card side (SEND3 ports 2 and 3): a support
-// check (0x12 for pads, 0x13 for cards) says four slots are there, and a slot select (0x21 for pads, 0x22 for cards) picks the
-// slot that the following pad or card commands use. The reply is the console's: FF 80 5A 04 00 5A for the check, and
-// FF 80 5A 00 00 <slot> 5A for a select, or FF 66 for a slot that is not there. The bytes are a hardware behaviour checked
-// against PCSX2; the code is this project's.
 void multitap(int port, std::size_t at, std::uint32_t out_size) {
     const std::vector<std::uint8_t> in(g_in.begin(), g_in.end());
     if (in.size() < 2 || in[0] != 0x21) {
@@ -738,12 +674,12 @@ void multitap(int port, std::size_t at, std::uint32_t out_size) {
     };
     const std::uint8_t cmd = in[1];
     switch (cmd) {
-    case 0x12:  // is there a multitap on this port?
+    case 0x12:
     case 0x13:
         put(0, 0xFF); put(1, 0x80); put(2, 0x5A); put(3, 0x04); put(4, 0x00); put(5, 0x5A);
         break;
-    case 0x21:    // which slot the pads come from
-    case 0x22: {  // which slot the memory cards come from
+    case 0x21:
+    case 0x22: {
         const std::uint8_t slot = in.size() > 2 ? in[2] : 0xFF;
         const bool there = slot < 4;
         if (there) {
@@ -782,9 +718,6 @@ void process() {
 void run_transfer() {
     Dma &in = g_dma[0], &out = g_dma[1];
     if (in.armed) {
-        // A transfer by DMA starts at the first send3 entry, whatever the one before did (mcman sends a read of several packets
-        // and then the next transfer without writing the control register's reset bits in between; Resident Evil 4's save failed
-        // because the second transfer was read with the entries 16 to 26, so its commands and sizes did not match).
         g_index = 0;
         g_in.clear();
         for (std::uint32_t b = 0; b < in.blocks; ++b) {
@@ -810,8 +743,6 @@ void run_transfer() {
 
 }
 
-// PS2_MULTITAP=1 (normally a line in the game's switches.txt): the first controller port has a multitap, and the host's four
-// controllers fill its slots. Off by default, so a game that does not ask keeps the console's two controller ports.
 void read_switches() {
     const std::string value = os::env("PS2_MULTITAP");
     g_multitap = !value.empty() && value != "0";
@@ -841,13 +772,6 @@ void reset() {
 
 namespace {
 
-// Writes the card to its file so that the file is always a whole card, the old one or the new one: the bytes go to
-// "<file>.tmp", are forced to the disk, and the finished file then replaces the old one in one step (os::replace_file). A crash,
-// a kill, a power cut or a full disk in the middle leaves the old card where it was (and a stray .tmp file that the next write
-// overwrites). Before that, a copy of the file there goes to the card's backups folder (back_up). A card that fails the check (the
-// run ends while the game is in the middle of a save, or something went wrong) is still written, since it is what the game has,
-// but only after the file it replaces was copied, whatever the time since the last copy: so a whole card is never replaced by a
-// broken one without a copy, and the next run finds the file damaged and goes back to that copy.
 bool write_card_file(Card &c, bool hurry) {
     const std::string problem = card_problem(c.data.data(), c.data.size());
     static bool said = false;
@@ -857,13 +781,6 @@ bool write_card_file(Card &c, bool hurry) {
     return os::replace_file(c.file, c.data.data(), c.data.size());
 }
 
-// PS2_TEST_CARD_DIRTY=<frame>[,stop][,hold][,crash] is a switch for scripts/test_memcard.py, not for players. At that frame a marker text is
-// put into page 4000 of the card, which counts as changed as if the game had just written it. With ",stop" the run ends in the same
-// frame, as if the game had quit, so only a write at the end of the run can save the card: the one 50 frames after the last change
-// has not had its time yet. With ",hold" the 50-frame write never comes, so a test can take its time to end the run from outside
-// (close the window, press Ctrl+Break) and the file can only be there if that way of ending wrote it. With ",crash" the program
-// writes to address 0 right after the change (a crash; on Windows the handler in host/main.cpp then writes the card). With ",raw"
-// the page's ECC is left as it was, so the card fails card_problem, as one cut in the middle of a page would.
 void test_hook(Card &c) {
     static const std::string spec = os::env("PS2_TEST_CARD_DIRTY");
     if (spec.empty() || !c.present) return;
@@ -876,7 +793,7 @@ void test_hook(Card &c) {
         std::snprintf(marker, sizeof marker, "ps2-native-recomp card flush test, frame %llu", static_cast<unsigned long long>(ps2::frames_run()));
         std::uint8_t *page = c.data.data() + static_cast<std::size_t>(4000) * kPageBytes;
         std::memcpy(page, marker, std::strlen(marker) + 1);
-        if (spec.find(",raw") == std::string::npos) page_ecc(page, page + 512);  // as mcman writes a page, so the card stays whole
+        if (spec.find(",raw") == std::string::npos) page_ecc(page, page + 512);
         c.dirty = true;
         c.quiet = 0;
     }
@@ -888,9 +805,6 @@ void test_hook(Card &c) {
     }
 }
 
-// Writes the card file if the game changed the card since the last write. In a hurry (Ctrl+C, the console or terminal closing)
-// the card lock is waited for only a moment; a card command that still holds it is in the middle of changing a page, so then
-// the file is not written at all and keeps the last whole card.
 void write_card(bool hurry) {
     Card &c = g_card;
     if (!c.present || !c.dirty || c.file.empty()) return;
@@ -902,7 +816,7 @@ void write_card(bool hurry) {
         std::fprintf(stderr, "[mc] the card is busy, so %s is not written now; it keeps the card written last\n", c.file.c_str());
         return;
     }
-    if (!c.dirty.exchange(false)) return;  // another thread wrote it in the meantime
+    if (!c.dirty.exchange(false)) return;
     c.quiet = 0;
     if (!write_card_file(c, hurry)) {
         static bool complained = false;
@@ -917,7 +831,6 @@ void write_card(bool hurry) {
 
 }
 
-// every frame: the file is written 50 frames after the card was last changed (a game writes it in many small steps)
 void flush_cards() {
     if (snapshot::speculating()) return;
     Card &c = g_card;
@@ -926,27 +839,18 @@ void flush_cards() {
     write_card(false);
 }
 
-// the end of the run (the window was closed, the frame limit was reached, the game stopped, Ctrl+C): the card file is written now
-// if the card changed after the last write
 void flush_cards_now(bool hurry) {
     if (snapshot::speculating()) return;
     write_card(hurry);
     Card &c = g_card;
     const std::uint64_t used = c.reads + c.writes + c.erases;
-    if (!hurry && used != c.reported) {  // what the game did with the card, so a log tells at a glance whether it ever saved
+    if (!hurry && used != c.reported) {
         c.reported = used;
         std::fprintf(stderr, "[mc] card use so far: %llu page reads, %llu page writes, %llu block erases\n", static_cast<unsigned long long>(c.reads),
                      static_cast<unsigned long long>(c.writes), static_cast<unsigned long long>(c.erases));
     }
 }
 
-// After a crash. The card file is written 50 frames (under a second) after the game's last card write, so a card that changed
-// since then may be half of a save, or damaged along with the rest of the program's memory: it never goes over the card file,
-// which keeps the last whole card. It goes to "<name>.crash.ps2" beside it instead, which a player can try (copy it over the
-// card file) if the newest save is missing. The card lock is waited for only a moment (the crashed thread may hold it, in the
-// middle of a page), and nothing is written without it. Nothing is printed here (the crashed thread may hold the lock of stderr):
-// returns 0 when the card had not changed, 1 when the copy was written (`where` is its name), 2 when the card was busy, 3 when
-// the copy could not be written.
 int save_card_after_crash(const char **where) {
     Card &c = g_card;
     if (!c.present || !c.dirty || c.crash_file.empty()) return 0;
@@ -958,8 +862,6 @@ int save_card_after_crash(const char **where) {
     return 1;
 }
 
-// A copy of the card as the game sees it now: the file is written 50 frames after a change, so it can be behind. With wait false the
-// card is given up after a moment when a card command holds it (the report of a hanging game must not hang too).
 bool card_image(std::vector<std::uint8_t> &out, bool wait, bool *dirty) {
     Card &c = g_card;
     if (!c.present) return false;
@@ -1074,7 +976,6 @@ void state(ps2::state::Stream &s) {
         s.pod(g_pads);
         s.pod(g_mtap);
     } else {
-        // A state from before the four host pads: the two pads it had, and no slot selected.
         for (int p = 0; p < 2; ++p) s.pod(g_pads[p]);
         g_pads[2] = Pad{};
         g_pads[3] = Pad{};
@@ -1107,13 +1008,10 @@ void state(ps2::state::Stream &s) {
 
 namespace ps2 {
 
-// Writes the memory card file if the game changed the card since it was last written. The host calls this wherever the game can end
-// (after the emulation returns, when the window is closed, on Ctrl+C or a crash with hurry set) so that a save is never lost.
 void flush_memory_card(bool hurry) { iop::sio2::flush_cards_now(hurry); }
 
 bool memory_card_image(std::vector<std::uint8_t> &out, bool wait) { return iop::sio2::card_image(out, wait); }
 
-// The crash path of the host (host/main.cpp declares it; see save_card_after_crash above for what it does and returns).
 int save_memory_card_after_crash(const char **where) { return iop::sio2::save_card_after_crash(where); }
 
 }

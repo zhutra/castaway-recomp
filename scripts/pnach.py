@@ -12,8 +12,6 @@ USAGE = '''usage: pnach.py crc <elf>
        pnach.py fetch <disc image or elf> [--out DIR] [--json]   download the game's patch file from PCSX2's repository
        pnach.py sections <pnach> [<disc image or elf>] [--json]  list the sections of a patch file
 (--json prints one line of JSON instead of the text, for the Windows app.)'''
-# PS2_PNACH_REPO points the download at another folder of patch files (a mirror, or a local web server in a test); it
-# is the web address of the folder, with the slash at the end.
 REPO_FILES = os.environ.get('PS2_PNACH_REPO') or 'https://raw.githubusercontent.com/PCSX2/pcsx2_patches/main/patches/'
 REPO_LIST = 'https://api.github.com/repos/PCSX2/pcsx2_patches/git/trees/main:patches'
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -31,7 +29,6 @@ def crc(data):
 
 
 def physical(address):
-    # The runtime's mapping: kseg0 and kseg1, and the uncached mirrors at 2xxxxxxx and 3xxxxxxx, all land in RAM.
     if 0x80000000 <= address < 0xC0000000:
         return address & 0x1FFFFFFF
     if address >> 28 in (2, 3):
@@ -49,8 +46,6 @@ def segments(elf):
 
 
 def grow(elf, patches):
-    # Code written into the zero-filled end (bss) of an executable segment must be in the file too, or the translator
-    # sees zeros there. The segment moves to the end of the file with its contents reaching to the last patch.
     phoff, = struct.unpack_from('<I', elf, 28)
     phentsize, phnum = struct.unpack_from('<HH', elf, 42)
     grown = 0
@@ -143,7 +138,6 @@ def parse(path, wanted, sections, skipped, guarded=None):
         except ValueError:
             skipped.append('%s:%d malformed' % (path, number))
             continue
-        # The lines that belong to an extended code left out below are not patches of their own.
         if pointer:
             pointer = False
             skip = (address & 0xFFFF or 1) // 2

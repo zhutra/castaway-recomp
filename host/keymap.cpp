@@ -15,11 +15,10 @@ namespace keymap {
 namespace {
 
 struct Info {
-    const char *name;     // the word in keys.ini
-    const char *comment;  // the line in keys.ini
+    const char *name;
+    const char *comment;
 };
 
-// One row for every Action, in the order of the enum.
 constexpr Info kInfo[ActionCount] = {
     {"dpad_up", "D-pad: choosing an action, and the menus"},
     {"dpad_down", ""},
@@ -67,7 +66,6 @@ std::string trim(const std::string &s) {
     return s.substr(a, b - a);
 }
 
-// every name a key or mouse button may be written with, squashed (lower case, letters and digits only) -> input
 const std::map<std::string, int> &names() {
     static const std::map<std::string, int> table = [] {
         std::map<std::string, int> t;
@@ -102,7 +100,6 @@ bool lookup(const std::string &text, int &input) {
     if (key.empty()) return false;
     const auto it = names().find(key);
     if (it == names().end()) {
-        // "key 123": a key by its SDL scancode number, which is how keys.ini holds a key that has no name (written by the quick menu's Change keys)
         if (key.size() > 3 && key.size() <= 6 && key.compare(0, 3, "key") == 0 && std::all_of(key.begin() + 3, key.end(), [](unsigned char c) { return std::isdigit(c) != 0; })) {
             const int number = std::atoi(key.c_str() + 3);
             if (number > 0 && number < kScancodes) {
@@ -116,7 +113,7 @@ bool lookup(const std::string &text, int &input) {
     return true;
 }
 
-}  // namespace
+}
 
 const char *action_name(int action) { return kInfo[action].name; }
 
@@ -131,8 +128,6 @@ const char *look_word(int look) {
 }
 
 namespace {
-// keys.ini text with its `name` line set to `line` (other lines untouched; the line is added at the end when missing). When the name
-// stands on several lines the last one is replaced, because the reader lets a later line win.
 std::string with_line(const std::string &file_text, const std::string &name, const std::string &line) {
     std::vector<std::string> rows;
     std::size_t pos = 0;
@@ -155,7 +150,7 @@ std::string with_line(const std::string &file_text, const std::string &name, con
     return out;
 }
 
-}  // namespace
+}
 
 std::string with_look(const std::string &file_text, int look) { return with_line(file_text, "look", std::string("look = ") + look_word(look)); }
 
@@ -259,7 +254,7 @@ std::string with_input_mode(const std::string &file_text, InputMode mode) {
 
 std::string with_controller_port1(const std::string &file_text, const std::string &guid, const std::string &name) {
     std::string out = with_line(file_text, "controllerport1guid", "controller_port1_guid = " + guid);
-    std::string label = name;  // the device's own text: a line break in it would start a new line of the file
+    std::string label = name;
     for (char &c : label)
         if (static_cast<unsigned char>(c) < 32 || c == 127) c = ' ';
     out = with_line(out, "controllerport1name", "controller_port1_name = " + trim(label));
@@ -346,7 +341,7 @@ std::string with_pad_input(const std::string &file_text, int action, PadBind bin
 
 namespace {
 bool is_guide(PadBind bind) { return bind.kind == PadBindKind::Button && bind.code == SDL_CONTROLLER_BUTTON_GUIDE; }
-}  // namespace
+}
 
 std::string pad_row_refusal(int action) {
     if (action >= LeftUp && action <= RightRight) return std::string(action_label(action)) + ": the controller's own stick does this.";
@@ -401,7 +396,6 @@ bool is_reserved(int input) {
 Config defaults() {
     Config c;
     const auto set = [&](Action a, std::vector<int> inputs) { c.inputs[a] = std::move(inputs); };
-    // The keys of s2pets-recomp, by what a button does in this game: Triangle goes back, Circle opens the inventory.
     set(DpadUp, {SDL_SCANCODE_T}), set(DpadDown, {SDL_SCANCODE_G}), set(DpadLeft, {SDL_SCANCODE_F}), set(DpadRight, {SDL_SCANCODE_H});
     set(LeftUp, {SDL_SCANCODE_W, SDL_SCANCODE_UP}), set(LeftDown, {SDL_SCANCODE_S, SDL_SCANCODE_DOWN});
     set(LeftLeft, {SDL_SCANCODE_A, SDL_SCANCODE_LEFT}), set(LeftRight, {SDL_SCANCODE_D, SDL_SCANCODE_RIGHT});
@@ -467,7 +461,6 @@ std::string input_name(int input) {
 void parse(const std::string &text, Config &config, std::vector<std::string> &problems) {
     std::map<std::string, int> actions;
     for (int a = 0; a < ActionCount; ++a) actions[kInfo[a].name] = a;
-    // a few spellings people will try
     actions["jump"] = Cross, actions["x"] = Cross, actions["pause"] = Start, actions["keycard"] = Help;
     int number = 0;
     std::size_t pos = 0;
@@ -480,7 +473,6 @@ void parse(const std::string &text, Config &config, std::vector<std::string> &pr
         const auto bad = [&](const std::string &why) { problems.push_back("line " + std::to_string(number) + " (" + line + "): " + why); };
         if (line.empty() || line[0] == '#' || line[0] == ';' || line[0] == '[') continue;
         const std::string whole = line;
-        // a comment after the value: " # ..."
         if (const std::size_t hash = line.find(" #"); hash != std::string::npos) line = trim(line.substr(0, hash));
         const std::size_t eq = line.find('=');
         if (eq == std::string::npos) {
@@ -617,7 +609,7 @@ void parse(const std::string &text, Config &config, std::vector<std::string> &pr
             continue;
         }
         if (name == "sounddevice") {
-            config.sound_device = trim(whole.substr(whole.find('=') + 1));  // the whole line: a device's name may hold " #"
+            config.sound_device = trim(whole.substr(whole.find('=') + 1));
             if (squash(config.sound_device) == "default" || squash(config.sound_device) == "systemdefault") config.sound_device.clear();
             continue;
         }
@@ -675,8 +667,6 @@ void parse(const std::string &text, Config &config, std::vector<std::string> &pr
             continue;
         }
         std::vector<int> inputs;
-        // 'help = H' and 'menu = M' were the keys of earlier versions (H showed the key card and was easy to hit by mistake): files
-        // that still have them from the old default are not honored; any other key written there is
         if (squash(value) == "h" && it->second == Help) continue;
         if (squash(value) == "m" && it->second == Menu) continue;
         const bool none = squash(value) == "none" || value.empty();
@@ -686,7 +676,7 @@ void parse(const std::string &text, Config &config, std::vector<std::string> &pr
             if (comma == std::string::npos) comma = value.size();
             std::string token = trim(value.substr(from, comma - from));
             from = comma + 1;
-            if (token.empty()) continue;  // the comma key itself is written "Comma"
+            if (token.empty()) continue;
             int input = 0;
             if (!lookup(token, input)) {
                 bad("'" + token + "' is not a key or mouse button, that one is ignored");
@@ -712,7 +702,7 @@ std::string list(const Config &c, int action) {
     return out.empty() ? "none" : out;
 }
 
-}  // namespace
+}
 
 std::string default_file_text() {
     const Config c = defaults();
@@ -783,7 +773,7 @@ bool upgrade(std::string &text) {
         if (list(is, a) != kFirst[a]) return false;
     const Config now = defaults();
     for (int a = 0; a < kChangeableCount; ++a) text = with_inputs(text, a, now.inputs[a]);
-    if (is.button_style >= 0) text = with_button_style(text, 0);  // Xbox was that version's default, not a choice
+    if (is.button_style >= 0) text = with_button_style(text, 0);
     return true;
 }
 
@@ -799,7 +789,6 @@ std::string keys_text(const Config &config, int action) { return list(config, ac
 
 namespace {
 
-// the way a key is written in keys.ini: its name when reading that name gives the key back, else "key <scancode number>"
 std::string file_name(int input) {
     const std::string name = input_name(input);
     int back = 0;
@@ -807,7 +796,7 @@ std::string file_name(int input) {
     return "key " + std::to_string(input);
 }
 
-}  // namespace
+}
 
 std::string with_inputs(const std::string &file_text, int action, const std::vector<int> &inputs) {
     std::string keys;
@@ -829,7 +818,6 @@ bool assign_input(Config &config, int action, int input, std::vector<int> &chang
         message = std::string(action_label(action)) + " already has " + input_name(input) + ".";
         return true;
     }
-    // what moves to the other button: the keys this line had (without the one it takes)
     std::vector<int> moved;
     for (int k : old)
         if (k != input) moved.push_back(k);
@@ -841,7 +829,7 @@ bool assign_input(Config &config, int action, int input, std::vector<int> &chang
         std::vector<int> &keys = config.inputs[other];
         if (std::find(keys.begin(), keys.end(), input) == keys.end()) continue;
         keys.erase(std::remove(keys.begin(), keys.end(), input), keys.end());
-        if (other < kChangeableCount)  // (help and menu only lose the key)
+        if (other < kChangeableCount)
             for (int k : moved)
                 if (std::find(keys.begin(), keys.end(), k) == keys.end()) keys.push_back(k);
         changed.push_back(other);
@@ -864,4 +852,4 @@ void restore_default_inputs(Config &config, std::vector<int> &changed) {
     }
 }
 
-}  // namespace keymap
+}

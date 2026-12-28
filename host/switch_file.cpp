@@ -20,20 +20,18 @@ std::string unquote(std::string text) {
     return text;
 }
 
-// The name as it goes into a note: short, so a note never carries a long line (a log is posted in public)
 std::string for_note(const std::string &text) { return text.size() > 40 ? text.substr(0, 40) + "..." : text; }
 
-}  // namespace
+}
 
 Parsed parse(const std::string &input) {
     std::string text = input;
-    // UTF-16 little endian (Notepad's "Unicode"): the switches are ASCII, so every second byte is the letter
     if (text.size() >= 2 && static_cast<unsigned char>(text[0]) == 0xFF && static_cast<unsigned char>(text[1]) == 0xFE) {
         std::string narrow;
         for (std::size_t i = 2; i + 1 < text.size(); i += 2) narrow += text[i + 1] == 0 ? text[i] : '?';
         text = narrow;
     }
-    if (text.rfind("\xEF\xBB\xBF", 0) == 0) text.erase(0, 3);  // UTF-8 byte order mark
+    if (text.rfind("\xEF\xBB\xBF", 0) == 0) text.erase(0, 3);
 
     Parsed out;
     std::size_t at = 0;
@@ -73,4 +71,4 @@ Parsed parse(const std::string &input) {
     return out;
 }
 
-}  // namespace switch_file
+}

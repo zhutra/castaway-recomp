@@ -12,8 +12,6 @@ void machine_state(state::Stream &);
 namespace snapshot {
 namespace {
 
-// Keep the small register / device image allocated across frames. The backing
-// arrays registered by pages() have static lifetimes or stable allocations.
 Pages memory;
 bool active = false;
 std::vector<std::pair<void *, std::size_t>> regions;
@@ -35,8 +33,6 @@ struct Checkpoint final : state::Stream {
     }
 
     void pages(void *data, std::size_t size) override {
-        // A first save rejected halfway through (e.g. inside a guest call)
-        // may already have registered a prefix of the regions.
         if (saving() && index == regions.size()) {
             if (!memory.add(data, size)) throw std::runtime_error("invalid checkpoint memory range");
             regions.emplace_back(data, size);
@@ -55,7 +51,7 @@ struct Checkpoint final : state::Stream {
     std::size_t at = 0, index = 0;
 };
 
-} // namespace
+}
 
 bool save(bool live) {
     if (active) return false;
@@ -94,5 +90,5 @@ void discard() {
 
 std::size_t dirty_pages() { return memory.dirty_pages(); }
 
-} // namespace snapshot
-} // namespace ps2
+}
+}

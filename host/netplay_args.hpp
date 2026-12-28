@@ -4,8 +4,6 @@
 
 namespace ps2::host {
 
-// _wexecv concatenates its arguments. Escape embedded quotes and double
-// backslashes immediately before a quote, including the closing delimiter.
 inline std::wstring quote_windows_arg(std::wstring_view arg) {
     std::wstring out(1, L'"');
     std::size_t slashes = 0;
@@ -23,4 +21,4 @@ inline std::wstring quote_windows_arg(std::wstring_view arg) {
     return out;
 }
 
-} // namespace ps2::host
+}

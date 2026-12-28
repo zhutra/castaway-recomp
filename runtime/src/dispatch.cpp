@@ -23,9 +23,8 @@
 
 namespace ps2 {
 
-// The soft checks of one module, by entry offset (ee_live.hpp, SoftChecks).
 struct SoftIndex {
-    std::unordered_map<std::uint32_t, const std::uint32_t *> groups;   // entry offset -> group in the library
+    std::unordered_map<std::uint32_t, const std::uint32_t *> groups;
 };
 
 bool CoveringModule::soft_entry(std::uint32_t offset) const { return soft && soft->groups.count(offset) != 0; }
@@ -40,7 +39,6 @@ std::set<std::uint32_t> g_misses;
 std::set<std::string> g_module_misses;
 
 constexpr std::uint32_t kModuleMagic = 0x32524E53u;
-// The "xff2" objects of Shadow of the Colossus: same search, the size sits at 0x14
 constexpr std::uint32_t kXffMagic = 0x32666678u;
 
 struct Instance {
@@ -49,14 +47,10 @@ struct Instance {
     std::uint32_t base;
     int rank;
     std::uint64_t verified_epoch;
-    // The words in_place() looks at one by one, beside the rest of what a lookup reads of an instance. Null when it does not do that:
-    // no words to check, or a module that is checked in full every time.
     const std::uint32_t *checks = module->fixed_base && module->check_count ? module->checks : nullptr;
     std::uint32_t check_count = module->check_count;
 };
 
-// Faults that tests/module_lookup.cpp puts into the remembered walks on purpose, one at a time, to see that each is noticed. Only its own
-// copy of this file is built with them.
 #ifdef PS2_DISPATCH_FAULTS
 }
 int g_dispatch_fault = 0;
@@ -66,8 +60,6 @@ bool fault(int n) { return g_dispatch_fault == n; }
 constexpr bool fault(int) { return false; }
 #endif
 
-// The modules found in place so far, the best rank first. Every change of the list gives it a new number, and what dispatch remembers
-// about a walk over it (Route, below) is void when the number is another one: a change that forgets the walks cannot be written.
 class InstanceList {
 public:
     std::size_t size() const { return list_.size(); }
@@ -94,7 +86,6 @@ public:
     }
     void forget_walks() { ++number_; }
 
-    // For PS2_DISPATCH_CHECK, which looks the same thing up twice: the list as it was, with the number it had.
     const std::vector<Instance> &copy() const { return list_; }
     void put_back(const std::vector<Instance> &was, std::uint64_t number) {
         list_ = was;
@@ -106,34 +97,20 @@ private:
     std::uint64_t number_ = 1;
 };
 
-// Every module there is: the ones the build was translated with and the ones translated while the game ran (ee_live.cpp, added by
-// add_modules). A deque, so that an Instance can point at a module while more are added.
 std::deque<ModuleInfo> g_modules;
-// How good each module's code is, in step with g_modules: of two modules of the same content that both have an entry, the higher rank
-// runs (ee_live.cpp translates a window quickly first, with little optimisation, and again with more in the background).
 std::deque<int> g_ranks;
-// The soft checks of each module, in step with g_modules (empty for a module that has none).
 std::deque<SoftIndex> g_soft;
-// What each module is, in step with g_modules: a module of the build or of a live library (kModule), or a view of one that ee_live.cpp made
-// when the memory holds the same code under another image name (kViewCovers, kViewPartial; ee_live.hpp, add_view_module).
 enum ModuleKind : std::uint8_t { kModule, kViewCovers, kViewPartial };
 std::deque<std::uint8_t> g_kinds;
-// Sorted module-relative offsets of standalone executed instructions reached by each view (empty for kModule).
 std::deque<std::vector<std::uint32_t>> g_view_served;
-// Index of the check word that most recently failed loaded_at() for each fixed-base module in g_modules.
-// Checking that word first turns repeated misses against a 4 MiB near-matching overlay (e.g. Ratchet: Deadlocked
-// planet overlays where 800k+ leading words match before a late mismatch) from O(check_count) into O(1) without
-// ever skipping a live RAM check.
 std::deque<std::uint32_t> g_fail_hint;
 int g_max_rank = 0;
-std::uint32_t g_epoch = 0;   // modules_epoch(): counts the modules added while the game runs
-std::uint64_t g_soft_epoch = 1;   // bumped on invalidations/module updates/frame ticks for live soft-check caching
+std::uint32_t g_epoch = 0;
+std::uint64_t g_soft_epoch = 1;
 std::uint32_t g_module_span = 0;
-bool g_relocatable = false;   // some module has no fixed base, so a header may sit anywhere before the pc asked for
+bool g_relocatable = false;
 InstanceList g_instances;
 
-// PS2_DISPATCH_STATS=1: what the module lookup costs, printed with the verbose line of ee_live.cpp every 300 frames.
-// `on` is set by read_dispatch_switches() at the start of main(), after the switch file.
 struct DispatchStats {
     bool on = false;
     std::uint64_t calls = 0, erased = 0, slow = 0, full_checks = 0, words = 0, slow_ns = 0, scanned = 0;
@@ -174,25 +151,18 @@ bool loaded_at(const ModuleInfo &m, std::uint32_t base, std::uint32_t *fail_hint
     return true;
 }
 
-// The word a call checks turns with each call, so every translated code word
-// is proven again within check_count calls: one word per call keeps calls
-// cheap while even a one word change of the image is caught in time.
 std::uint32_t g_spot_cursor = 0;
 
-// PS2_WINDOW_AUDIT=1: the decision stays the spot check's, but the full check runs beside it on every call. A
-// fixed base module that the spot check lets run while the full check refuses it is stale: its memory changed and its code still runs.
-// One record per module and base; its line is printed when the spot check drops the module (or the memory is as translated again), and
-// at the end of the run for one that is still running.
 struct StaleRecord {
     const ModuleInfo *module;
     std::uint32_t base;
-    std::uint64_t audited = 0;        // calls of this module and base that were checked fully
-    std::uint64_t calls = 0;          // calls served stale in the episode that is going on (0: none)
+    std::uint64_t audited = 0;
+    std::uint64_t calls = 0;
     std::uint32_t episodes = 0;
-    std::uint32_t differing = 0;      // check words that differ at the first sight of the episode
-    std::uint32_t zeroed = 0;         // of them, the ones that are zero now
-    std::uint32_t first_word = 0;     // the first of them (an address)
-    std::uint32_t first_pc = 0;       // the pc asked for at that call
+    std::uint32_t differing = 0;
+    std::uint32_t zeroed = 0;
+    std::uint32_t first_word = 0;
+    std::uint32_t first_pc = 0;
 };
 std::deque<StaleRecord> g_stale;
 std::uint64_t g_audit_calls = 0, g_audit_stale_calls = 0;
@@ -221,9 +191,6 @@ StaleRecord &stale_record(const ModuleInfo *m, std::uint32_t base) {
     return g_stale.back();
 }
 
-// PS2_WINDOW_AUDIT=<n>: n is how many calls pass between two full checks (1, or anything that is not a number: every call; a long run
-// of a fight makes tens of thousands of calls a frame, so a bigger n keeps it playable). Zero when the audit is off. The first call
-// (register_modules, at start) hooks the summary line to the end of the run.
 std::uint32_t audit_interval() {
     static const std::uint32_t every = [] {
         const char *text = std::getenv("PS2_WINDOW_AUDIT");
@@ -239,7 +206,6 @@ std::uint32_t audit_interval() {
     static const bool full = std::getenv("PS2_WINDOW_FULL") != nullptr;
     static const std::uint32_t every = audit_interval();
     static std::uint32_t countdown = 0;
-    // A module's first use after its memory may have changed (the epoch moved) is checked in full, later calls spot check.
     if (full || !i.module->fixed_base || i.verified_epoch != g_soft_epoch) {
         if (!loaded_at(*i.module, i.base)) return nullptr;
         i.verified_epoch = g_soft_epoch;
@@ -266,7 +232,7 @@ std::uint32_t audit_interval() {
                 r.zeroed = zeroed;
                 r.first_word = i.base + first;
                 r.first_pc = pc;
-                if (!r.episodes++)   // said at once, so that a run that is cut short still has it
+                if (!r.episodes++)
                     std::fprintf(stderr, "[window] stale: module %s at 0x%08X runs although %u of %u check words changed (first at 0x%08X, %u of them zero now, pc 0x%08X)\n",
                                  r.module->name, r.base, differing, r.module->check_count, r.first_word, zeroed, pc);
             }
@@ -279,23 +245,14 @@ std::uint32_t audit_interval() {
     return spot ? &i : nullptr;
 }
 
-// The boot program's units serve its addresses without looking at memory. Some boot programs are only a packed loader: they unpack the real
-// game over themselves and jump into it, and the units then hold what the file had at those addresses, not what runs there (issue
-// #127, WRC 4: the runner had noted entry points of the unpacked code as the program's own, the next build translated the packed bytes at
-// them, and the game ran that and returned into nowhere). So some words of the functions each unit translates are kept as the file has
-// them, and a unit most of whose words have changed is switched off, and on again when they are back. A game that patches a function or
-// two of its own keeps its units. Looked at when the game says that code changed (FlushCache of the instruction cache), when
-// a module comes into place (add_instance) and before code is translated live (ee_live.cpp).
 struct UnitWords {
     const UnitInfo *unit;
-    std::uint32_t first, count;   // its words in g_unit_words
+    std::uint32_t first, count;
 };
 std::vector<UnitWords> g_unit_groups;
-std::vector<std::pair<std::uint32_t, std::uint32_t>> g_unit_words;   // address and the word the file has there
-constexpr std::uint32_t kUnitSamples = 8, kSampleWords = 4;          // functions looked at per unit, and words of each
+std::vector<std::pair<std::uint32_t, std::uint32_t>> g_unit_words;
+constexpr std::uint32_t kUnitSamples = 8, kSampleWords = 4;
 
-// Adds an instance, keeping g_instances in order of rank (higher first, the earlier one first among equals): the first one in place that
-// has an entry is the one that runs.
 Instance *add_instance(std::uint32_t base, const ModuleInfo *m, int rank, const SoftIndex *soft = nullptr) {
     std::size_t at = 0;
     while (at < g_instances.size() && g_instances[at].rank >= rank) ++at;
@@ -309,12 +266,10 @@ const UnitInfo *module_unit(const ModuleInfo &m, std::uint32_t offset) {
     return nullptr;
 }
 
-// The translated code of a module at pc: its unit and the entry number there, zero when the module does not have that entry.
 std::uint16_t module_entry(const Instance &i, std::uint32_t pc, const UnitInfo *&unit) {
     unit = module_unit(*i.module, pc - i.base);
     const std::uint16_t entry = unit ? unit->entries[(pc - i.base - unit->base) >> 2] : 0;
     if (entry && i.soft) {
-        // Reject the same group as the native guard before entering the unit.
         if (const auto at = i.soft->groups.find(pc - i.base); at != i.soft->groups.end()) {
             if (!soft_ok(i.base, at->second)) return 0;
         }
@@ -331,17 +286,12 @@ struct Resolved {
 Resolved resolve_modules(std::uint32_t pc, bool needs_entry, bool serving);
 Resolved resolve_header(std::uint32_t pc, bool needs_entry);
 
-// An instance whose memory is another now. Nothing that was checked before holds any longer: the epoch moves on.
 void drop_instance(std::size_t k) {
     if (g_stats.on) ++g_stats.erased;
     g_instances.erase(k);
     ++g_soft_epoch;
 }
 
-// The module that serves a window or relocatable module at pc. With `needs_entry` the first module in place that has code for pc
-// itself (returning its validated unit and entry so callers do not check soft_ok() twice): a window can hold several modules of
-// the same content, the ones the build was translated with and the ones added while the game ran, each knowing different entry points.
-// The walk begins at instance k; `serving`: a module in place before it covers pc, but has no code for it.
 Resolved walk_instances(std::uint32_t pc, bool needs_entry, std::size_t k = 0, bool serving = false) {
     const UnitInfo *unit = nullptr;
     while (k < g_instances.size()) {
@@ -362,36 +312,25 @@ Resolved walk_instances(std::uint32_t pc, bool needs_entry, std::size_t k = 0, b
     return resolve_modules(pc, needs_entry, serving);
 }
 
-// The walk for an entry, remembered. A game that runs from code windows looks thousands of targets up in every
-// frame, mostly the same ones, and of the modules that cover one of them most have no code for it: finding that out again (a search
-// through the units of each, a hash table for its soft checks) was 18 % of the main processor's thread in Metal Gear Solid 3's jungle.
-// What does not change as long as the lists of instances and modules are the same is kept per target: which instances cover it, which one of
-// them has code for it, and where. What depends on the memory is asked at every lookup as before: every instance of the walk gets
-// its check (the same word at the same call, or all of them after the epoch moved), and the words of a soft entry are compared.
-//
-// When no instance answers, the modules that cover the target and are none are asked whether they are in place now. While a new window is
-// being translated tier 1 runs its code and asks for every call it makes (25,000 a frame in the same game), so these are kept too.
-struct alignas(64) Route {             // one line of the cache
-    std::uint64_t list = 0;            // g_instances.number() when it was made
+struct alignas(64) Route {
+    std::uint64_t list = 0;
     std::uint32_t pc = 0;
-    std::uint32_t asked = 0, before = 0;   // the instances asked before the one with code for it: their places, from g_asked[asked] on
-    std::uint32_t instance = 0;        // the place of the one that has
-    std::uint32_t entry = 0;           // its entry; zero when none has, and then
-    std::uint32_t modules = 0, later = 0;  // the modules that cover the target and are no instances, from g_asked[modules] on
+    std::uint32_t asked = 0, before = 0;
+    std::uint32_t instance = 0;
+    std::uint32_t entry = 0;
+    std::uint32_t modules = 0, later = 0;
     const UnitInfo *unit = nullptr;
-    const std::uint32_t *group = nullptr;  // the soft checks of the entry, if it has any
+    const std::uint32_t *group = nullptr;
 };
 constexpr std::uint32_t kRouteBits = 12;
 constexpr std::size_t kMaxAsked = 1u << 16, kMaxAskedLists = 64;
 Route g_routes[1u << kRouteBits];
 std::vector<std::uint32_t> g_asked;
-std::vector<std::pair<std::uint32_t, std::uint32_t>> g_asked_lists;   // first and count of those that targets share
-std::uint64_t g_asked_number = 0;      // the list of instances they belong to
+std::vector<std::pair<std::uint32_t, std::uint32_t>> g_asked_lists;
+std::uint64_t g_asked_number = 0;
 
 Route &route_of(std::uint32_t pc) { return g_routes[(pc * 0x9E3779B1u) >> (32 - kRouteBits)]; }
 
-// The targets of one window ask the same instances first: g_asked keeps such a list once, so that it stays in the cache. Hands back
-// where the last `count` numbers of g_asked are now.
 std::uint32_t share_asked(std::uint32_t count) {
     const std::uint32_t first = static_cast<std::uint32_t>(g_asked.size()) - count;
     for (const auto &[at, n] : g_asked_lists)
@@ -403,7 +342,6 @@ std::uint32_t share_asked(std::uint32_t count) {
     return first;
 }
 
-// False when walks cannot be remembered: the debugging switches of in_place() need its every call.
 [[gnu::noinline]] bool make_route(Route &r, std::uint32_t pc) {
     static const bool plain = std::getenv("PS2_WINDOW_FULL") == nullptr && audit_interval() == 0;
     if (!plain) return false;
@@ -438,7 +376,7 @@ std::uint32_t share_asked(std::uint32_t count) {
     r.asked = share_asked(r.before);
     if (r.entry || pc >= kRamSize) return true;
     r.modules = static_cast<std::uint32_t>(g_asked.size());
-    for (int rank = g_max_rank; rank >= 0; --rank)   // the order of resolve_modules()
+    for (int rank = g_max_rank; rank >= 0; --rank)
         for (std::size_t k = 0; k < g_modules.size(); ++k) {
             const ModuleInfo &m = g_modules[k];
             if (g_ranks[k] != rank || !m.fixed_base || pc - m.fixed_base >= m.size) continue;
@@ -451,8 +389,6 @@ std::uint32_t share_asked(std::uint32_t count) {
     return true;
 }
 
-// in_place() without its debugging switches (make_route saw that they are off): the same words, the same cursor. The word this instance
-// will be asked for at the next lookup lies `ahead` checks further on if that one walks as far as this one; its cache lines are fetched now.
 inline bool still_in_place(Instance &i, std::uint32_t pc, std::uint32_t ahead) {
     if (!i.checks || (i.verified_epoch != g_soft_epoch && !fault(7))) [[unlikely]] return in_place(i, pc) != nullptr;
     const std::uint32_t *check = i.checks + 2 * (g_spot_cursor % i.check_count);
@@ -463,7 +399,6 @@ inline bool still_in_place(Instance &i, std::uint32_t pc, std::uint32_t ahead) {
     return ld32(at) == check[1];
 }
 
-// soft_ok() with eight words compared at once.
 bool soft_same(std::uint32_t base, const std::uint32_t *group) {
     for (std::uint32_t r = 0; r < group[1]; ++r) {
         const std::uint32_t *range = group + 2 + 3 * r;
@@ -484,17 +419,14 @@ bool soft_same(std::uint32_t base, const std::uint32_t *group) {
     return true;
 }
 
-// The walk ends at instance k, whose memory is another now, or whose soft entry does not fit: on from there the long way, as if the walk
-// had come this far without help.
 [[gnu::noinline]] Resolved walk_on(std::uint32_t pc, std::size_t k, bool gone, bool serving) {
     if (gone) drop_instance(k);
     return walk_instances(pc, true, k + (gone ? fault(11) : 1), serving);
 }
 
-// No instance has code for the target.
 [[gnu::noinline]] Resolved resolve_later(const Route &r, std::uint32_t pc) {
     const bool serving = r.before != 0 && !fault(12);
-    if (g_stats.on) return resolve_modules(pc, true, serving);   // it counts and takes the time
+    if (g_stats.on) return resolve_modules(pc, true, serving);
     for (std::uint32_t n = 0; n < r.later; ++n) {
         const std::uint32_t k = g_asked[r.modules + n];
         if (loaded_at(g_modules[k], g_modules[k].fixed_base, &g_fail_hint[k])) return resolve_modules(pc, true, serving);
@@ -513,7 +445,7 @@ Resolved resolve_entry(std::uint32_t pc) {
     for (std::uint32_t n = 0; n < walk; ++n) {
         const std::uint32_t k = n < before ? asked[n] : r.instance;
 #ifdef PS2_DISPATCH_FAULTS
-        if (k >= g_instances.size()) return {};   // a fault left the places of a longer list: another answer, not a crash
+        if (k >= g_instances.size()) return {};
 #endif
         if (!still_in_place(g_instances[k], pc, walk)) [[unlikely]] return walk_on(pc, k, true, n != 0);
     }
@@ -523,14 +455,12 @@ Resolved resolve_entry(std::uint32_t pc) {
     return {&i, r.unit, static_cast<std::uint16_t>(r.entry)};
 }
 
-// PS2_DISPATCH_CHECK=1: every lookup of an entry is made twice, the long way and with the remembered walk, from the same state, and the run
-// stops at the first difference in the answer or in what the lookup left behind (the list, the cursor, the epoch).
 struct LookupCheck {
     bool on = false;
     std::uint64_t compared = 0, differences = 0;
 };
 LookupCheck g_lookup_check;
-bool g_lookup_watched = false;   // PS2_DISPATCH_CHECK or PS2_DISPATCH_STATS
+bool g_lookup_watched = false;
 
 void lookup_check_summary() {
     std::fprintf(stderr, "[lookup] %llu lookups made twice, %llu differences\n", static_cast<unsigned long long>(g_lookup_check.compared),
@@ -545,7 +475,7 @@ Resolved resolve_twice(std::uint32_t pc) {
     const auto place = [](const Resolved &r) { return r.instance ? r.instance - &g_instances[0] : -1; };
 
     std::deque<std::uint32_t> hints(g_fail_hint.size(), 0u);
-    hints.swap(g_fail_hint);   // the long way reads every check word again: it does not know which one differed the last time
+    hints.swap(g_fail_hint);
     const Resolved old = walk_instances(pc, true);
     hints.swap(g_fail_hint);
     const auto old_place = place(old);
@@ -598,7 +528,6 @@ Resolved resolve_instance(std::uint32_t pc, bool needs_entry = false) {
     return resolve_entry(pc);
 }
 
-// No instance answered: the modules that are none, and headers in memory.
 Resolved resolve_modules(std::uint32_t pc, bool needs_entry, bool serving) {
     const UnitInfo *unit = nullptr;
     if (g_modules.empty() || pc >= kRamSize) return {};
@@ -614,17 +543,11 @@ Resolved resolve_modules(std::uint32_t pc, bool needs_entry, bool serving) {
             if (g_stats.on) g_stats.slow_ns += static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - began).count());
         }
     } slow_timer;
-    // A code window rewritten by the game holds fixed base modules, each an
-    // image of one content. The ones whose check words are in place serve it,
-    // the best ones first.
     for (int rank = g_max_rank; rank >= 0; --rank) {
         for (std::size_t k = 0; k < g_modules.size(); ++k) {
             const ModuleInfo &m = g_modules[k];
             if (g_ranks[k] != rank) continue;
             if (m.fixed_base && pc - m.fixed_base < m.size) {
-                // A module that already is an instance was found in place by the first loop of this call (its spot check), so the full check
-                // below could only agree with it or send us on to the next module; skipping it first saves one pass over every check word
-                // (tens of thousands) for each call into code the module has no entry for, which the interpreter makes all the time.
                 if (std::any_of(g_instances.begin(), g_instances.end(), [&](const Instance &i) { return i.module == &m; })) continue;
                 if (!loaded_at(m, m.fixed_base, &g_fail_hint[k])) continue;
                 const Instance *added = add_instance(m.fixed_base, &m, rank, &g_soft[k]);
@@ -640,22 +563,16 @@ Resolved resolve_modules(std::uint32_t pc, bool needs_entry, bool serving) {
 
 Resolved resolve_header(std::uint32_t pc, bool needs_entry) {
     const UnitInfo *unit = nullptr;
-    // Only a module without a fixed base is found by its header. With windows alone (loaded_at refuses a fixed base module at any other
-    // base, and the loop above has been through them) the search backwards over up to g_module_span bytes (megabytes) can find nothing, and
-    // the interpreter makes this call at every branch target of code that no module covers (it took 16 s in the first 300 frames of one game).
     if (!g_relocatable) return {};
     for (std::uint32_t at = pc & ~15u; pc - at < g_module_span; at -= 16) {
         if (const std::uint32_t magic = ld32(at); magic == kModuleMagic || magic == kXffMagic) {
             for (const ModuleInfo &m : g_modules)
                 if (pc - at < m.size && loaded_at(m, at)) {
-                    // The same answer as the loops above give a module that is an instance already: it stays registered either way, and
-                    // with needs_entry it serves pc only when it has that entry (a pc inside a function it translated is not an entry).
                     const Instance *added = add_instance(at, &m, 0);
                     if (!needs_entry) return {added, nullptr, 0};
                     const std::uint16_t entry = module_entry(*added, pc, unit);
                     return entry ? Resolved{added, unit, entry} : Resolved{};
                 }
-            // A stray "xff2" word (a string, data) is not a header: look further back
             if (magic == kModuleMagic) return {};
         }
         if (at < 16) break;
@@ -707,7 +624,7 @@ std::string dispatch_stats_line() {
 }
 
 void register_units(const UnitInfo *units, std::uint32_t count) {
-    audit_interval();   // a game without modules says so in the summary line
+    audit_interval();
     g_units.assign(units, units + count);
     if (g_units.empty()) return;
     std::sort(g_units.begin(), g_units.end(), [](const UnitInfo &a, const UnitInfo &b) { return a.base < b.base; });
@@ -739,7 +656,7 @@ void note_program_words() {
 }
 
 void check_program_units() {
-    if (g_index.empty()) return;   // another program runs (set_program_units), or there are no units
+    if (g_index.empty()) return;
     std::uint32_t off = 0, on = 0, low = 0xFFFFFFFFu, high = 0;
     for (const UnitWords &u : g_unit_groups) {
         std::uint32_t changed = 0;
@@ -759,9 +676,6 @@ void check_program_units() {
                      said == 20 ? " (not said again)" : "");
 }
 
-// The units serve the boot program's code without looking at memory. A program the game starts with LoadExecPS2 or ExecPS2 usually sits
-// at the same addresses, and the boot program's code would run in its place: kernel.cpp switches them off then, and on again when the
-// boot program itself runs again. Off, no pc has a unit, and modules, live translation or the interpreter serve it.
 void set_program_units(bool on) {
     static std::vector<const UnitInfo *> parked;
     if (!on && !g_index.empty()) parked.swap(g_index), g_index.clear();
@@ -801,23 +715,17 @@ void invalidate_window_instances() {
     ++g_soft_epoch;
 }
 
-// A speculative FlushCache can evict overlays or hide boot units. Restore
-// the matching epoch too, since the calling unit may still be on the stack.
 void checkpoint_dispatch(bool saving) {
     static std::vector<Instance> instances;
     static decltype(g_index) index;
     static std::uint64_t epoch;
     static std::uint32_t cursor;
-    // Generated units remember successful soft checks in local statics.
-    // Never let a predicted check validate a different real overlay later.
     static std::uint64_t predicted = 1ull << 63;
     if (saving) {
         instances = g_instances.copy();
         index = g_index;
         epoch = g_soft_epoch;
         cursor = g_spot_cursor;
-        // A live checkpoint may be committed. Never reuse its validation
-        // stamps when beginning the next branch.
         if (predicted <= epoch) predicted = epoch + 1;
         g_soft_epoch = predicted;
     } else {
@@ -865,7 +773,6 @@ bool parse_soft_index(const ModuleInfo &m, const SoftChecks &sc, SoftIndex &out)
     return at == groups_end;
 }
 
-// One module more, and what goes with it. The walks remembered so far do not know it.
 void push_module(const ModuleInfo &m, int rank, ModuleKind kind, std::vector<std::uint32_t> &&served, SoftIndex &&soft) {
     g_modules.push_back(m);
     g_ranks.push_back(rank);
@@ -878,7 +785,7 @@ void push_module(const ModuleInfo &m, int rank, ModuleKind kind, std::vector<std
     if (!fault(13)) g_instances.forget_walks();
 }
 
-}  // namespace
+}
 
 bool add_modules_ranked(const ModuleInfo *modules, std::uint32_t count, int rank, const SoftChecks *soft) {
     std::vector<SoftIndex> parsed(count);
@@ -894,8 +801,6 @@ bool add_modules_ranked(const ModuleInfo *modules, std::uint32_t count, int rank
     for (std::uint32_t k = 0; k < count; ++k) push_module(modules[k], rank, kModule, {}, std::move(parsed[k]));
     ++g_epoch;
     ++g_soft_epoch;
-    // A module of a better rank than the ones in use must be looked at first: the instances made so far are made again when they are
-    // needed (they are only a cache of which modules are in place; a function that is running goes on in the code it started in).
     if (rank > g_max_rank) g_max_rank = rank;
     if (rank > 0) g_instances.clear();
     return true;
@@ -948,9 +853,6 @@ int serving_rank(std::uint32_t pc) {
 }
 
 bool window_covered(std::uint32_t base, std::uint32_t size) {
-    // A module that holds the range, whatever base it begins at (windows are steps of 16 KiB in one area, and a window inside a
-    // translated one holds the same code).
-    // A view that serves only part of its module (ee_live.cpp, add_view_module) does not count: the window still wants a translation of its own.
     for (std::size_t k = 0; k < g_modules.size(); ++k) {
         const ModuleInfo &m = g_modules[k];
         if (g_kinds[k] != kViewPartial && m.fixed_base && base >= m.fixed_base && base - m.fixed_base <= m.size && size <= m.size - (base - m.fixed_base) && loaded_at(m, m.fixed_base, &g_fail_hint[k])) return true;
@@ -963,7 +865,7 @@ std::string module_report(std::uint32_t pc) {
     std::string example;
     for (std::size_t i = 0; i < g_modules.size(); ++i) {
         const ModuleInfo &m = g_modules[i];
-        if (g_kinds[i] != kModule || !m.fixed_base || pc - m.fixed_base >= m.size) continue;   // views are said by ee_live.cpp itself
+        if (g_kinds[i] != kModule || !m.fixed_base || pc - m.fixed_base >= m.size) continue;
         ++covering;
         std::uint32_t bad = 0, first = 0;
         for (std::uint32_t k = 0; k < m.check_count; ++k)
@@ -986,14 +888,9 @@ bool has_code(std::uint32_t pc) {
     return instance_for(pc, true) != nullptr;
 }
 
-// Batch equivalent of has_code() for addresses inside [base, base + size).
-// Evaluates each covering fixed-base module's check words at most once instead of
-// once per address (and avoids per-address backward XFF scans), turning 20-45 s
-// quadratic stalls in ee_live::pointers_into() / served_calls() into <5 ms.
 void filter_served_addrs(std::vector<std::uint32_t> &addrs, std::uint32_t base, std::uint32_t size, bool keep_served) {
     if (addrs.empty()) return;
     const std::uint32_t end = base + size;
-    // Validate existing instances overlapping [base, end) once.
     for (std::size_t k = 0; k < g_instances.size(); ++k) {
         Instance &i = g_instances[k];
         if (i.base >= end || i.base + i.module->size <= base) continue;
@@ -1003,7 +900,6 @@ void filter_served_addrs(std::vector<std::uint32_t> &addrs, std::uint32_t base, 
             ++g_soft_epoch;
         }
     }
-    // Check each fixed-base module overlapping [base, end) at most once.
     for (int rank = g_max_rank; rank >= 0; --rank) {
         for (std::size_t k = 0; k < g_modules.size(); ++k) {
             const ModuleInfo &m = g_modules[k];
@@ -1013,7 +909,6 @@ void filter_served_addrs(std::vector<std::uint32_t> &addrs, std::uint32_t base, 
             if (loaded_at(m, m.fixed_base, &g_fail_hint[k])) add_instance(m.fixed_base, &m, rank, &g_soft[k]);
         }
     }
-    // Collect active instances overlapping [base, end).
     std::vector<const Instance *> active;
     for (const Instance &i : g_instances)
         if (i.base < end && i.base + i.module->size > base) active.push_back(&i);
@@ -1035,9 +930,6 @@ void filter_served_addrs(std::vector<std::uint32_t> &addrs, std::uint32_t base, 
             }
         }
     }
-    // A module without a fixed base (relocatable SNR2 / xff2) is only found by its header: ask has_code() for the addresses left, so the
-    // answer stays the per-address one. Games with code windows alone skip this (g_relocatable is false). It runs after the loop above
-    // because instance_for() adds and drops instances, which would leave the pointers in `active` dangling.
     if (g_relocatable)
         for (std::size_t n = 0; n < addrs.size(); ++n)
             if (!served[n]) served[n] = has_code(addrs[n]);
@@ -1047,12 +939,8 @@ void filter_served_addrs(std::vector<std::uint32_t> &addrs, std::uint32_t base, 
     addrs.resize(kept);
 }
 
-// ---------------------------------------------------------------------------------------------------------------- the interpreter (interp.cpp)
-
 namespace {
 
-// PS2_INTERP_RANGE=lo,hi (hex) or "all". A plain struct the dispatcher tests directly, filled by read_dispatch_switches() at the start
-// of main(): a constructor would read the environment when the program loads, before main() puts switches.txt in.
 struct InterpRange {
     bool on = false;
     std::uint32_t lo = 0, hi = 0;
@@ -1093,8 +981,6 @@ bool async_for_misses() {
         const char *s = std::getenv("PS2_EE_INTERP");
         return s && *s && std::string(s) != "0";
     }();
-    // A headless port.sh exploration still needs its missing-code stop. Once live
-    // translation has started, even absence of a compiler must not prevent tier 1.
     return on || (ee::tier1::supported && ee::live::started());
 #endif
 }
@@ -1120,10 +1006,9 @@ void call_quiet(Cpu &c, std::uint32_t target, std::uint32_t depth) {
         if (const std::uint16_t id = u ? u->entries[(target - u->base) >> 2] : 0) [[clang::musttail]] return u->function(c, id, depth);
         if (const Resolved r = resolve_instance(target, true); r.instance) {
             c.base = r.instance->base;
-            hw::g_store_probe.changed = hw::g_store_probe.live = true;  // as in dispatch()
+            hw::g_store_probe.changed = hw::g_store_probe.live = true;
             [[clang::musttail]] return r.unit->function(c, r.entry, depth);
         }
-        // Keep c.pc unchanged on a quiet call, including when a worker starts translating the target.
         if (async_for_misses()) {
 #ifndef __EMSCRIPTEN__
             if (!snapshot::speculating() && ee::live::translate_missing_async(target)) [[clang::musttail]] return call_quiet(c, target, depth);
@@ -1144,7 +1029,7 @@ void interp_note_miss(std::uint32_t pc) {
 #endif
 }
 
-void delay_slot_at(Cpu &c, std::uint32_t to);   // interp.cpp
+void delay_slot_at(Cpu &c, std::uint32_t to);
 
 void missing_code(Cpu &c, std::uint32_t pc) {
     record_miss(pc);
@@ -1158,12 +1043,7 @@ void missing_code(Cpu &c, std::uint32_t pc) {
 }
 
 void dispatch(Cpu &c, std::uint32_t entry, std::uint32_t depth) {
-    // Translated code passes `to | 2` to have the instruction at c.pc run as a delay slot whose address it
-    // only has at run time (a jr in a chain of branches in delay slots, codegen.cpp runtime_slot): no new function for the code to call,
-    // so the headers it is built against and the builds of every game stay as they are.
     if (entry & 2u) [[unlikely]] return delay_slot_at(c, entry & ~3u);
-    // `pending << 2 | 1`: translated code whose words changed under a synchronous handler goes on at c.pc in the interpreter, with the
-    // plain instructions it ran in that block still to be charged (interp.hpp, interpret_from).
     if (entry & 1u) [[unlikely]] [[clang::musttail]] return interpret_from(c, entry, depth);
     const std::uint32_t pc = c.pc;
     if (pc & kUnwind) return;
@@ -1175,31 +1055,22 @@ void dispatch(Cpu &c, std::uint32_t entry, std::uint32_t depth) {
         for (bool translated = false;; translated = true) {
             if (const Resolved r = resolve_instance(pc, true); r.instance) {
                 c.base = r.instance->base;
-                hw::g_store_probe.changed = hw::g_store_probe.live = true;  // its stores may not be seen (memory.hpp)
-                // A tail call, as for the program's own units below: translated code comes here for every jump its unit does not serve, and
-                // a plain call would keep this frame (224 bytes) until the game's function returns. A loop that jumps between a code window and
-                // other code then grows the stack by that much a round and overflowed even the emulation thread's 64 MB (issue #114,
-                // Medal of Honor: Vanguard's loader window; tests/dispatch_stack.cpp). module_entry() takes mu by reference, so the
-                // compiler did not make this a tail call by itself.
+                hw::g_store_probe.changed = hw::g_store_probe.live = true;
                 [[clang::musttail]] return r.unit->function(c, r.entry, depth);
             }
 #ifndef __EMSCRIPTEN__
             if (snapshot::speculating()) [[clang::musttail]] return interpret(c, 0u, depth);
-            // Run tier 1 (or the interpreter) while tier 2 builds on a worker thread.
-            // The call looks at what finished; when it brought code for pc, look again.
             if (async_for_misses()) {
                 if (!translated && ee::live::translate_missing_async(pc)) continue;
                 [[clang::musttail]] return interpret(c, 0u, depth);
             }
 #endif
-            // Only platforms without a first tier retain synchronous compilation.
             if constexpr (ee::tier1::supported) break;
             if (translated || !ee::live::translate_missing(pc)) break;
         }
         missing_code(c, pc);
         return;
     }
-    // A tail call in every build (an optimised one made it one by itself, a debug build would not)
     [[clang::musttail]] return u->function(c, id, depth);
 }
 
@@ -1227,10 +1098,6 @@ void probe(Cpu &c, std::uint32_t pc) {
 }
 
 void breakpoint(Cpu &c, std::uint32_t pc) {
-    // Sony ERX import stubs lie in the program's text as `break 1; addiu $0, $0, <index>` and the loader turns them into `j <target>;
-    // addiu $v1, $0, <index>` in memory (issue #314, Mana Khemia 2), where this unit does not look. When the word in memory is no break
-    // any more, c.pc goes to it, and the translated code, which passed c.pc = pc + 4, goes on there in the interpreter (codegen.cpp). A
-    // break in a delay slot (the compilers' check for a division by zero) does not pass that and stays as it was.
     if (c.pc == pc + 4u && (pc & 3u) == 0 && pc < kRamSize) {
         const std::uint32_t insn = ld32(pc);
         if ((insn >> 26) != 0u || (insn & 0x3Fu) != 0x0Du) {

@@ -39,33 +39,16 @@ constexpr std::uint32_t kBase[10] = {0x10008000u, 0x10009000u, 0x1000A000u, 0x10
 std::uint64_t g_starts[10];
 bool g_mfifo_waiting = false;
 
-// D_ENABLEW bit 16 (CPND) holds every channel. A channel whose STR bit is set while the hold is on does not begin: it begins when
-// the hold ends, with the registers as they are then. Games hold the DMAC while they set up a transfer (Crash of the Titans
-// writes CHCR first and the new TADR after it, inside a hold; starting at the CHCR write ran the old chain a second time).
-// Not part of the save state: a state saved inside a hold is a few instructions long.
 constexpr std::uint32_t kHold = 0x10000u;
 std::uint32_t g_start_pending = 0;
 
-// Deferred to-VIF1 (ch1) transfer: on real PS2 hardware, VIF1 DMA + VU1 execution runs asynchronously
-// while the EE continues and may kick concurrent GIF PATH3 (ch2) transfers before calling sceGsSyncPath
-// or polling D1_CHCR / VIF1_STAT. Executing ch1 synchronously inside the CHCR write causes PATH1 to finish
-// before PATH3 even starts, inverting register-state ordering (e.g. PaRappa the Rapper 2 kicks VU1 to render
-// into the Z-buffer with XYOFFSET_1=0,0 while kicking PATH3 to set XYOFFSET_1=1728,1936 and draw the
-// background, then syncs with sceGsSyncPath and clears the Z-buffer expecting XYOFFSET_1=0,0).
-// Narrowed to polled ch1 transfers (D_STAT.CIM1 clear, no MFIFO/stall/MSKPATH3) so games that rely on
-// ch1 DMA completion interrupts keep identical interrupt timing.
 bool g_vif1_deferred = false;
 constexpr std::uint64_t kVif1DeferCycles = 16'000;
-// Off unless the switch PS2_VIF1_DEFER is set (not "0"; read on first use, so switches.txt can set it): the delay moves the timing of
-// every game that does not enable the channel 1 interrupt (God of War II among them), so only a game that needs it turns it on.
 bool vif1_defer_on() {
     static const bool on = [] { const char *e = std::getenv("PS2_VIF1_DEFER"); return e && *e && *e != '0'; }();
     return on;
 }
 
-// MFIFO: with D_CTRL.MFD set to 2 (VIF1) or 3 (GIF), fromSPR fills a ring buffer in main
-// memory (D_RBOR, D_RBSR) and the chosen drain channel runs a chain out of it, stalling
-// while its tag address has caught up with fromSPR's write address.
 int mfifo_channel() {
     const std::uint32_t mfd = (g_ctrl >> 2) & 3u;
     return mfd == 2u ? 1 : mfd == 3u ? 2 : -1;
@@ -76,14 +59,10 @@ bool tag_data_in_ring(std::uint32_t chcr) {
     return id == 1 || id == 7;
 }
 
-// The vector units' memories sit on the bus at 0x11000000..0x1100FFFF (EE memory map: VU0 code 0x11000000, VU0 data
-// 0x11004000, VU1 code 0x11008000, VU1 data 0x1100C000), and a DMA address there reaches them like one in main memory.
-// Silent Hill 2 copies what VU0 leaves in its data memory to the scratchpad with toSPR from 0x11004000 (the face morphs);
-// read as main memory that was 0x01004000, all zeros. Other addresses of the window fall through to main memory, as before.
 std::uint8_t *vu_window(std::uint32_t address, bool write) {
     if ((address & 0x7FFF0000u) != 0x11000000u) return nullptr;
     const std::uint32_t area = (address >> 12) & 0xFu;
-    if (area >= 0x8u) drain_vu_thread();  // VU1 runs on its own thread: what it was sent must have landed (memory.cpp does the same)
+    if (area >= 0x8u) drain_vu_thread();
     switch (area) {
     case 0x0: if (write) vu::code_changed(0); return g_vu0_code + (address & 0xFF0u);
     case 0x4: return g_vu0_mem + (address & 0xFF0u);
@@ -111,7 +90,7 @@ void deliver(int ch, std::uint32_t address, std::uint32_t qwc) {
     const std::size_t bytes = static_cast<std::size_t>(qwc) * 16;
     const std::size_t room = (address & 0x80000000u) ? kScratchpadSize - (address & (kScratchpadSize - 1)) : kRamSize - (address & (kRamSize - 16));
     const std::uint8_t *data = source(address);
-    if (bytes > room || ch == 9 || ((address & 0x80000000u) == 0 && (address & 0x7FFF0000u) == 0x11000000u)) {  // a VU memory is small: copy by quadword
+    if (bytes > room || ch == 9 || ((address & 0x80000000u) == 0 && (address & 0x7FFF0000u) == 0x11000000u)) {
         buffer.resize(bytes);
         for (std::uint32_t i = 0; i < qwc; ++i) std::memcpy(buffer.data() + i * 16, source(address + i * 16), 16);
         data = buffer.data();
@@ -151,20 +130,6 @@ void pause(int ch, bool end) {
 void run_chain(int ch);
 void run_normal(int ch);
 
-// Stall control (EE User's Manual, DMAC: D_CTRL.STS bits 4-5, D_CTRL.STD bits 6-7, D_STADR, D_STAT.SIS bit 13). The stall source channel
-// (STS: 1 SIF0, 2 fromSPR, 3 fromIPU) writes memory and copies its MADR into D_STADR as it goes; the stall drain channel (STD: 1 VIF1,
-// 2 GIF, 3 SIF1) reads memory and, in normal mode and on a refs tag (ID 4) of a chain, does not read at or past D_STADR: it stops there,
-// sets SIS, and goes on by itself once the source has written further. So a program can start the drain behind the source and let it
-// follow. Harry Potter and the Prisoner of Azkaban (#146) streams its start-up logo that way (D_CTRL 0xB3: fromIPU into memory, a
-// GIF chain of refs tags behind it) and turns the fromIPU interrupt off as soon as that GIF chain has ended; when the chain ended at its
-// start here, the end of the logo's second half never reached the game's fromIPU handler, and the film after it waited for it for good.
-// Followed here: fromSPR and fromIPU as sources, VIF1 and GIF as drains. SIF0 and SIF1 carry the IOP's data without going through these
-// channels here, so a drain behind SIF0 would wait for ever: with either of them named nothing stalls, as before. D_STADR is compared as a
-// main-memory address: after a source wrote to the scratchpad (its MADR has the SPR bit) it is no main-memory address and nothing stalls,
-// and a drain reading the scratchpad or a vector unit's memory is not held either. Nothing of this is in the save state: a waiting drain
-// is a running channel with quadwords left whose next read is at D_STADR, found again from its registers. PS2_DMA_STALL=0 turns it off
-// (the old way: the drain reads everything at once).
-// With STS = 0 (no source named) nothing but the program's own writes moves D_STADR: the game moves it itself, and the drain waits for that.
 const char *const kStallSourceName[4] = {"none", "SIF0", "fromSPR", "fromIPU"};
 const char *const kStallDrainName[4] = {"none", "VIF1", "GIF", "SIF1"};
 
@@ -188,11 +153,7 @@ bool stall_active() {
     return (g_ctrl & 0xF0u) && sts != 1u && stall_drain() >= 0 && stall_switch();
 }
 
-// Whether the next read of this channel is held at D_STADR: the drain, in normal mode reading memory or on a refs tag of a chain (the tag
-// ID is in CHCR's upper half). VIF1 as the MFIFO's drain is held by the ring instead.
 bool chain_mode(const Channel &c) {
-    // EE DMAC hardware treats CHCR.MOD == 3 (reserved) as chain mode, identical to MOD == 1
-    // (used by e.g. Final Fantasy XII's VIF1 MFIFO setup, D1_CHCR = 0x14D).
     const std::uint32_t m = (c.chcr >> 2) & 3u;
     return m == 1u || m == 3u;
 }
@@ -206,7 +167,6 @@ bool stall_checked(int ch, const Channel &c) {
 
 bool stall_ram(std::uint32_t a) { return !(a & 0x80000000u) && (a & 0x7FFF0000u) != 0x11000000u; }
 
-// How many of `qwc` quadwords at `address` the drain may read now: the ones below D_STADR.
 std::uint32_t stall_room(std::uint32_t address, std::uint32_t qwc) {
     if (!stall_ram(address) || !stall_ram(g_stadr)) return qwc;
     const std::uint32_t a = address & (kRamSize - 16), s = g_stadr & (kRamSize - 16);
@@ -218,14 +178,12 @@ bool trace_dma() {
     return trace;
 }
 
-// The drain has read up to D_STADR and waits there for the source.
 void stall_wait(int ch) {
     const Channel &c = g_ch[ch];
     if (trace_dma()) std::fprintf(stderr, "[dma] ch%d waits at 0x%08X for the stall source (D_STADR 0x%08X), %u qwords left\n", ch, c.madr, g_stadr, c.qwc);
-    hw::dmac_raise(13);  // D_STAT.SIS
+    hw::dmac_raise(13);
 }
 
-// A drain waiting at D_STADR, under the stall setting `ctrl`.
 bool stall_waiting(int ch, std::uint32_t ctrl) {
     if (ch < 0) return false;
     const Channel &c = g_ch[ch];
@@ -237,7 +195,6 @@ bool stall_waiting(int ch, std::uint32_t ctrl) {
     return held;
 }
 
-// Lets a waiting drain go on, as far as D_STADR allows now.
 void stall_go(int ch) {
     Channel &c = g_ch[ch];
     if (trace_dma()) std::fprintf(stderr, "[dma] ch%d goes on at 0x%08X (D_STADR 0x%08X)\n", ch, c.madr, g_stadr);
@@ -245,21 +202,18 @@ void stall_go(int ch) {
     else run_normal(ch);
 }
 
-// D_STADR moved (the source wrote, or the program wrote the register): a drain waiting below it goes on.
 void stall_moved() {
     const int d = stall_drain();
     if (!stall_waiting(d, g_ctrl) || !stall_room(g_ch[d].madr, g_ch[d].qwc)) return;
     stall_go(d);
 }
 
-// The source channel `ch` has written memory up to its MADR.
 void stall_source_wrote(int ch) {
     if (!(g_ctrl & 0xF0u) || ch != stall_source() || !stall_active()) return;
     g_stadr = g_ch[ch].madr;
     stall_moved();
 }
 
-// A D_CTRL write changed STS or STD: say so (the first few times), and let a drain that waited under the old setting go on under the new one.
 void stall_ctrl_changed(std::uint32_t was) {
     static int told = 0;
     if ((g_ctrl & 0xF0u) && told < 4) {
@@ -311,7 +265,6 @@ void run_from_spr_chain() {
     Channel &c = g_ch[8];
     const bool tie = c.chcr & 0x80u;
     bool end = false;
-    // Stall control: as a source in chain mode, fromSPR moves D_STADR on a cnts tag (destination chain ID 0) only.
     std::uint32_t stall_at = 0;
     bool stall_moves = false;
     if (c.qwc) {
@@ -343,10 +296,6 @@ void run_from_spr_chain() {
     }
 }
 
-// Interleave mode (CHCR.MOD == 2) on the scratchpad channels: D_SQWC.TQWC quadwords go through, then
-// D_SQWC.SQWC quadwords of main memory are skipped. The scratchpad side stays contiguous (SADR only
-// counts the transferred quadwords) and MADR also steps over the skip after the last block. A TQWC of
-// 0 transfers everything in one block.
 bool interleaved(const Channel &c) { return ((c.chcr >> 2) & 3u) == 2u; }
 
 template <class Block>
@@ -382,7 +331,6 @@ void run_normal(int ch) {
         return;
     } else if ((c.chcr & 1u) || ch == 2 || ch == 0 || ch == 9) {
         if (stall_checked(ch, c)) [[unlikely]] {
-            // Stall control: the drain reads only what the source has written; the rest goes when D_STADR moves on.
             const std::uint32_t n = stall_room(c.madr, c.qwc);
             if (n < c.qwc) {
                 deliver(ch, c.madr, n);
@@ -407,8 +355,6 @@ void run_normal(int ch) {
     c.madr += c.qwc * 16;
     c.qwc = 0;
     if (read_qwc) {
-        // A GS readback takes bus time. An immediate completion can merge with a pending
-        // VIF1 upload interrupt before the game has a chance to enable the channel IRQ.
         schedule(hw::kEventVif1Read, now() + 2ull * read_qwc, finish_vif1_read);
         return;
     }
@@ -434,7 +380,6 @@ void run_chain(int ch) {
             c.madr = ring(c.madr + c.qwc * 16);
             c.qwc = 0;
         } else {
-            // A refs tag under stall control reads only what the source has written (the rest of a tag it stopped in, here too).
             const std::uint32_t n = stall_checked(ch, c) ? stall_room(c.madr, c.qwc) : c.qwc;
             deliver(ch, c.madr, n);
             c.madr += n * 16;
@@ -471,15 +416,10 @@ void run_chain(int ch) {
         const std::uint32_t addr = static_cast<std::uint32_t>(tag >> 32) & 0x7FFFFFF0u;
         const std::uint32_t addr_full = addr | (static_cast<std::uint32_t>(tag >> 63) << 31);
         if (tte && (ch == 0 || ch == 1)) {
-            // The upper 64 bits of the tag go to the unit as two words, nothing else. (Padding them to a quadword with two zero words
-            // looked harmless, since a zero word is a NOP, but a command still waiting for its data takes those words as data:
-            // Tekken 5 sends an UNPACK across a tag, and the two extra words pushed its last two data words out as commands.)
             std::uint32_t q[2];
             std::memcpy(q, tagp + 8, 8);
             vif::transfer_words(ch, q, 2);
         } else if (tte && ch == 9) {
-            // toSPR with the tag transfer enabled copies the whole 16-byte tag into the scratchpad ahead of its data (the game
-            // reads its list at SADR+16). The tag goes to the SPR address the transfer is at, which then moves on by one quadword.
             std::memcpy(g_spr + (c.sadr & (kScratchpadSize - 1)), tagp, 16);
             c.sadr = (c.sadr + 16) & (kScratchpadSize - 1);
         }
@@ -521,7 +461,7 @@ void run_chain(int ch) {
         if (ch == 2 && g_starts[2] <= 2) std::fprintf(stderr, "[dma] gif tag id %u qwc %u addr 0x%08X data 0x%08X\n", id, qwc, addr_full, data);
         static const bool trace_tags = std::getenv("PS2_TRACE_DMA1") != nullptr;
         if (trace_tags && ch == 1) std::fprintf(stderr, "[dma] ch1 tag at 0x%08X id %u qwc %u irq %d addr 0x%08X next 0x%08X\n", tag_at, id, qwc, irq ? 1 : 0, addr_full, c.tadr);
-        if (trace_tags && ch == 1 && qwc <= 12 && std::getenv("PS2_TRACE_DMA1")[0] == '2')  // PS2_TRACE_DMA1=2: the words of short packets too
+        if (trace_tags && ch == 1 && qwc <= 12 && std::getenv("PS2_TRACE_DMA1")[0] == '2')
             for (std::uint32_t i = 0; i < qwc; ++i) {
                 float f[4];
                 std::uint32_t w[4];
@@ -534,7 +474,6 @@ void run_chain(int ch) {
             c.madr = ring(data + qwc * 16);
         } else {
             if (id == 4 && stall_checked(ch, c)) [[unlikely]] {
-                // A refs tag under stall control: only what the source has written goes now; the channel waits with the rest.
                 const std::uint32_t n = stall_room(data, qwc);
                 if (n < qwc) {
                     deliver(ch, data, n);
@@ -545,9 +484,6 @@ void run_chain(int ch) {
                     return;
                 }
             }
-            // The depth round trip (issue #122): a REF to exactly a depth download's bytes that are still missing
-            // from main memory, sent as VIF1 DIRECT data (Digital Devil Saga loads its depth back so), goes as a ticket instead of a copy.
-            // A GIF channel chain needs nothing here: its data reach gif::out in place, which asks the same.
             const std::uint8_t *ram = ch == 1 && (id == 3 || id == 4) && qwc && !(data & 0x80000000u) && (data & 0x7FFF0000u) != 0x11000000u ? g_ram + (data & (kRamSize - 16)) : nullptr;
             gs::TripTicket ticket;
             if (!(ram && gs::trip_match(ram, qwc, ticket) && vif::transfer_trip(1, ram, qwc, ticket))) deliver(ch, data, qwc);
@@ -573,8 +509,6 @@ bool words_mask_path3(const std::uint8_t *p, std::uint32_t words) {
     return false;
 }
 
-// A ch1 transfer that starts with VIF1 MSKPATH3(1) intends to block concurrent PATH3 (ch2) traffic
-// immediately, so it must not be deferred past a subsequent ch2 start.
 bool vif1_starts_with_mskpath3(const Channel &c) {
     if (chain_mode(c)) {
         if (c.qwc) {
@@ -619,7 +553,7 @@ void start(int ch) {
     }
     if (ch == 1 && (c.chcr & 1u) && !g_vif1_deferred && vif1_defer_on() && mfifo_channel() != 1
         && (!(g_ctrl & 0xF0u) || stall_drain() != 1)
-        && !(hw::read32(0x1000E010u) & (1u << 17))  // do not delay games waiting on ch1 DMA completion IRQ (D_STAT.CIM1)
+        && !(hw::read32(0x1000E010u) & (1u << 17))
         && !gif::path3_masked() && !vif1_starts_with_mskpath3(c)) {
         g_vif1_deferred = true;
         schedule(hw::kEventVif1Read, now() + kVif1DeferCycles, finish_vif1_read);
@@ -657,7 +591,7 @@ void resume(int ch) {
     Channel &c = g_ch[ch];
     if (!c.paused) return;
     c.paused = false;
-    if (!c.pause_end && c.qwc && ((c.chcr >> 2) & 3u) == 0) {  // a normal transfer that stall control cut short reads on
+    if (!c.pause_end && c.qwc && ((c.chcr >> 2) & 3u) == 0) {
         run_normal(ch);
         return;
     }
@@ -711,8 +645,6 @@ bool ipu_pull(std::uint8_t *qword) {
 
 namespace {
 
-// `qwc` quadwords from `address` on that lie in one piece of main memory or of the scratchpad: where, or null (a vector unit's window, the end
-// of either memory, a mirror of main memory).
 std::uint8_t *one_piece(std::uint32_t address, std::size_t qwc) {
     if (address & 0x80000000u) {
         const std::uint32_t at = address & (kScratchpadSize - 1);
@@ -723,8 +655,6 @@ std::uint8_t *one_piece(std::uint32_t address, std::size_t qwc) {
 
 }
 
-// Up to `count` quadwords in a row, the same as that many ipu_pull calls: returns how many came before one would return false. What is left of
-// the current piece of the list is copied at once; the rest (the next tag, the end of the channel) goes through ipu_pull.
 std::size_t ipu_pull_many(std::uint8_t *qwords, std::size_t count) {
     Channel &c = g_ch[4];
     std::size_t done = 0;
@@ -760,9 +690,6 @@ bool ipu_push_one(const std::uint8_t *qword) {
 
 }
 
-// fromIPU as the stall source moves D_STADR after it wrote (and after its end was raised, so the drain's end comes behind it).
-// The store to IPU_CMD that brought the data here left the game's float settings on (memory.cpp, ipu_store32: the decoder needs the normal ones
-// only for its transform), but the drain that goes on now is VIF1 or the GIF: it may run VU1 or draw.
 void ipu_wrote() {
     const fp::HostFloats host;
     stall_source_wrote(3);
@@ -774,9 +701,6 @@ bool ipu_push(const std::uint8_t *qword) {
     return pushed;
 }
 
-// Up to `count` quadwords in a row, the same as that many ipu_push calls (it stops where one would return false). A run that lies
-// whole in the first 32 MB of main memory or in the scratchpad (where God of War II has its macroblocks written) is copied in one piece;
-// anything else (a vector unit window, a wrap-around of the address, a watched range) goes one quadword at a time.
 std::size_t ipu_push_many(const std::uint8_t *qwords, std::size_t count) {
     Channel &c = g_ch[3];
     std::size_t done = 0;
@@ -814,15 +738,12 @@ void stats() {
     std::fprintf(stderr, "\n");
 }
 
-// CPCOND0, the condition COP0 branches (bc0t, bc0f) test: true while every channel selected in
-// D_PCR.CPC has its D_STAT.CIS bit set (so it is true for an empty selection).
 bool cpcond0() {
     const std::uint32_t cpc = g_pcr & 0x3FFu;
     if (g_vif1_deferred && (cpc & (1u << 1))) flush_vif1();
     return (hw::read32(0x1000E010u) & cpc) == cpc;
 }
 
-// A write to D_ENABLEW (0x1000F590). Ending the hold (bit 16 back to 0) begins the channels that were started during it, lowest first.
 void enable_write(std::uint32_t v) {
     if (g_vif1_deferred && (v & kHold)) flush_vif1();
     const bool was_held = g_enable & kHold;
@@ -896,11 +817,6 @@ void write(std::uint32_t a, std::uint32_t v) {
             const bool was = c.chcr & 0x100u;
             if (was && !(v & 0x100u) && trace_dma())
                 std::fprintf(stderr, "[dma] ch%d stopped by the program (chcr 0x%08X) at madr 0x%08X with %u qwords left\n", ch, v, c.madr, c.qwc);
-            // A write that stops a running channel changes only STR: the mode, the tag bits and the rest stay, so a program can
-            // read CHCR back, keep it and later start the channel again where it stopped with the same value plus STR. Sony's
-            // libmpeg suspends toIPU this way (holds the DMAC, writes 1, reads MADR, TADR, QWC and CHCR) around each colour
-            // conversion; clearing the mode there turned a chain into a normal transfer, which ended at the first tag's
-            // last quadword. Baldur's Gate: Dark Alliance feeds its films as such a chain of two tags and stopped in the first film.
             c.chcr = was && !(v & 0x100u) ? c.chcr & ~0x100u : v;
             if (!(v & 0x100u)) {
                 c.paused = false;
@@ -918,7 +834,6 @@ void write(std::uint32_t a, std::uint32_t v) {
             }
             break;
         }
-        // The scratchpad channels have no SPR bit in MADR: it does not read back and the transfer uses main memory.
         case 0x10: c.madr = ch == 8 || ch == 9 ? v & 0x7FFFFFFFu : v; break;
         case 0x20: c.qwc = v & 0xFFFFu; break;
         case 0x30: c.tadr = v; break;

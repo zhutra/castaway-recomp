@@ -146,8 +146,6 @@ private:
 
     Insn at(std::uint32_t a) const { return decode(*image_.word(a), a); }
 
-    // The instruction at a that is executed there even if analysis never walked it: a branch in a delay slot sends
-    // the fetch to the target of the branch before it, which can be the first instruction of unwalked code.
     Insn fetch(std::uint32_t a) const {
         if (p_.is_code(a)) return at(a);
         if ((a & 3u) == 0 && a >= p_.base && a < p_.end)
@@ -163,7 +161,6 @@ public:
             const Flow fl = flow(i.op);
             if (has_direct_target(fl) && !dynamic_jump(a)) {
                 const std::uint32_t t = i.branch_target_of();
-                // A call first marked as a delay slot may also be emitted independently.
                 if (p_.is_code(t) && (fl == Flow::Call || layout_.unit_of(t) != layout_.unit_of(a))) p_.entries.insert(t);
             }
             const std::uint32_t next = a + 4;
@@ -216,8 +213,6 @@ private:
 
     bool in_unit(std::uint32_t a) const { return a >= base_ && a < base_ + layout_.size(); }
 
-    // Calls, cross-unit transfers, resumes and local indirect jumps all use the same
-    // entry number. Share their check and the cold path of local guards at the switch.
     void entry_switch(std::uint32_t u) {
         const auto &ids = ids_[u];
         inline_slots_.clear();
@@ -277,7 +272,6 @@ private:
                 unit_soft_vals_.push_back(*image_.word(a));
             }
         }
-        // Words outside the unit that its code can run: fetches of complex slots and the delay slot of a transfer in its last word.
         for (const auto &[pc_slot, edges] : unit_slots_)
             for (const std::uint32_t fw : edges.fetched)
                 if (!in_unit(fw) && p_.is_soft(fw)) extra_soft_index(fw);
@@ -326,8 +320,6 @@ private:
         for (const auto &[a, id] : ids_[u]) dense[(a - base_) >> 2] = id;
         for (std::size_t k = 0; k < dense.size(); ++k) head << (k % 32 ? " " : "\n    ") << dense[k] << ",";
         head << "\n};\n\n";
-        // Apple Clang 17 at -O1 can split a musttail call out of a live unit into a helper with a different signature.
-        // noinline keeps the cold path in the unit, which already has its own source file.
         if (live_window()) head << "#ifdef __APPLE__\n__attribute__((noinline))\n#endif\n";
         head << "void " << unit_name(u) << "(Cpu &c, std::uint32_t entry, std::uint32_t depth) {\n";
         if (relocatable_) head << "    [[maybe_unused]] const std::uint32_t B = c.base;\n";
@@ -356,14 +348,10 @@ private:
                 if (p_.inline_guards.count(a)) {
                     emit_inline_guard(a, 0u);
                 } else if (p_.local_checks.count(a)) {
-                    // Tail-enter the same unit on a cold check, without adding a loop through
-                    // the switch to every local edge in the compiler's control-flow graph.
                     line(std::format("if (checked[{0}u] != *epoch) [[unlikely]] {{ [[clang::musttail]] return {1}(c, {0}u, depth); }}", id_of(a), unit_name(u)));
                     out_ << "checked_" << label(a) << ":\n";
                 }
             } else if (p_.inline_guards.count(a)) {
-                // Pure straight-line transition (e.g. hard word 16 -> soft word 17): keep pending_
-                // intact so mfc0 $9 (Count) matches interp.cpp, charging pending_ only if soft_ok fails.
                 block_start_ = UINT32_MAX;
                 emit_inline_guard(a, pending_);
             }
@@ -408,7 +396,6 @@ private:
         }
         if (falls) exit_to(end);
         out_ << "}\n\n}\n";
-        // A store that changes the epoch needs the same module and view checks as every other store in this unit.
         if (used_hard_ok_)
             head << "    const auto hard_ok = [](std::uint32_t at) __attribute__((noinline, cold)) { return "
                  << hard_checks() << " || view_in_place(at, &" << unit_name(u) << "); };\n";
@@ -423,10 +410,6 @@ private:
         write_if_changed(ps2::os::path(options_.output) / std::format("{}.cpp", unit_name(u)), head.str());
     }
 
-    // A labelled delay slot is something the code can be entered at, so the branch in front of it skips it with a goto to the
-    // instruction after it (see write_unit). That instruction needs its label even when the slot only got its label later in the
-    // scan, from a branch further down that goes back to the slot: the first pass over the unit has passed the branch by then.
-    // A label that is new here can be the label of another delay slot, so the pass runs until nothing is added.
     void label_after_slots() {
         const std::uint32_t end = base_ + layout_.size();
         for (bool added = true; added;) {
@@ -442,38 +425,29 @@ private:
         }
     }
 
-    // The switch for the instruction at a. A relocatable module's own addresses start at 0 and are not places in memory.
     const Toggle *switched(std::uint32_t a) const {
         if (relocatable_) return nullptr;
         const auto it = options_.toggles.find(a);
         return it == options_.toggles.end() ? nullptr : &it->second;
     }
 
-    // Why the instruction i cannot be written in both its versions here; nullptr when it can (or is not switched).
     const char *refusal(const Insn &i, bool in_slot) const {
         const Toggle *t = switched(i.pc);
         if (!t) return nullptr;
         const Insn alt = decode(t->word, i.pc);
         if (has_delay_slot(i.op) || has_delay_slot(alt.op)) return "one of its versions is a branch, jump or call";
         if (flow(i.op) != Flow::None || flow(alt.op) != Flow::None) return "one of its versions is no plain instruction";
-        // The code around a system call in a delay slot has another shape (slot_flow), so it cannot be one of two versions there.
         if (in_slot && (i.op == Syscall || alt.op == Syscall)) return "one of its versions is a system call in a delay slot";
-        // The operand is read from memory, where the game's linker put it, and would be the same for both versions.
         if (link_at(i.pc)) return "the game links it while it runs";
         return nullptr;
     }
 
-    // Remembers a switched instruction that keeps only the version in the ELF; generate() names it. True when it is one.
     bool refuse(const Insn &i, bool in_slot) {
         const char *reason = refusal(i, in_slot);
         if (reason && !collecting_) toggles_refused_.emplace(i.pc, reason);
         return reason != nullptr;
     }
 
-    // A plain instruction in its place or in a delay slot. A switched one gets both versions, chosen by the game variable when
-    // it runs. In a delay slot the text goes where the one instruction would: after the branch condition, the jump target and
-    // the return address are taken, and inside the taken path of a likely branch; the budget was charged before the branch, so
-    // nothing is flushed there.
     void plain(const Insn &i, bool in_slot) {
         const Toggle *t = switched(i.pc);
         if (!t || refuse(i, in_slot)) {
@@ -511,9 +485,6 @@ private:
         }
     }
 
-    // The last line of defence against a goto to a label that the unit does not have, which the C++ compiler rejects and so
-    // stops the build of the whole game (issue #55): code of this unit that no scan of write_unit labelled leaves through the
-    // dispatcher, like any address the translation does not serve. Which one does shows in the note generate() prints.
     bool have_label(std::uint32_t a) const { return labels_.count(a) != 0; }
 
     std::string unserved(std::uint32_t t) {
@@ -538,8 +509,6 @@ private:
                 check = std::format("if (c.budget < 0 && preempt_at(c, {0})) {{ c.pc = {0} | kUnwind; return; }} ", pc(t));
         }
         if (in_unit(t) && p_.is_code(t)) {
-            // A single straight-line block can repeat without checking its head again.
-            // Taking preempt() may run a frame, so that path still goes through the guard.
             if (t == block_start_ && p_.local_checks.count(t) && !p_.inline_guards.count(t))
                 check = "if (c.budget >= 0) goto checked_" + label(t) + "; " + check;
             if (have_label(t)) return check + "goto " + label(t) + ";";
@@ -547,8 +516,6 @@ private:
         }
         if (p_.is_code(t))
             return check + std::format("{}[[clang::musttail]] return {}(c, {}u, depth);", rebase(), unit_name(layout_.unit_of(t)), id_of(t));
-        // A transfer outside the image goes straight to dispatch. Adding a scheduling point
-        // here changes the timing of the MGS3 intro.
         return std::format("c.pc = {}; [[clang::musttail]] return dispatch(c, 0u, depth);", pc(t));
     }
 
@@ -556,7 +523,6 @@ private:
 
     static bool may_interrupt(const Insn &i) { return i.op == Ei || (i.op == Mtc0 && i.rd() == 12); }
 
-    // Stores that can reach hw::write32(D_STAT), which synchronously calls kernel::take_pending().
     static bool may_mmio_interrupt(const Insn &i) {
         switch (i.op) {
         case Sb: case Sh: case Sw: case Sd: case Swc1:
@@ -582,14 +548,12 @@ private:
         spans.resize(out);
     }
 
-    // The index in soft_vals[] of a soft word outside the unit, added on first use (the table is written after the unit's code).
     std::uint32_t extra_soft_index(std::uint32_t a) {
         const auto [it, added] = extra_soft_idx_.emplace(a, static_cast<std::uint32_t>(unit_soft_vals_.size()));
         if (added) unit_soft_vals_.push_back(*image_.word(a));
         return it->second;
     }
 
-    // One span_ok() per run of soft words: a run inside the unit is one call, a word outside it one call each.
     std::string span_checks(const std::vector<Span> &spans) {
         std::string cond;
         const std::uint32_t uend = base_ + layout_.size();
@@ -611,7 +575,6 @@ private:
         return cond;
     }
 
-    // Every soft word the unit's code can run, as one expression (soft_all_ok in the unit; the fallback of a walk that is too long).
     std::string soft_all_expr() {
         std::vector<Span> spans;
         const std::uint32_t n = layout_.size() / 4u;
@@ -631,13 +594,8 @@ private:
         return cond.empty() ? "true" : "!(" + cond + ")";
     }
 
-    // A walk that visits more terminators than this checks every soft word of the unit instead (soft_all_ok), so the work and
-    // the code written per guard stay bounded whatever the shape of the code.
     static constexpr std::size_t kSpanWalkLimit = 256;
 
-    // Contiguous soft-checked spans [lo, hi) reachable from `start` without passing a local_checks guard,
-    // a cross-unit entry_switch, or dispatch(). Straight-line Flow::None runs skip in O(1) via straight_end_[],
-    // terminators are memoized in tail_spans_[], and a walk longer than kSpanWalkLimit returns false.
     bool unguarded_soft_spans(std::uint32_t start, std::vector<Span> &out) {
         out.clear();
         if (p_.soft_code.empty() || !in_unit(start) || !p_.is_code(start) || p_.local_checks.count(start)) return true;
@@ -705,11 +663,6 @@ private:
         return std::format("checks_ok({}, {}checks, {}u)", hex(fixed_base_), prefix_, check_count_);
     }
 
-    // Cold revalidation body for an epoch-changed MMIO store or EI/MTC0 Status. Revalidates the module's hard
-    // checks (falling back to view_in_place() when running inside a reused partial view) plus any unguarded soft
-    // spans reachable from `target` via the shared per-unit soft_vals[] table.
-    // `own_flow`: execution goes on along at_pc's own successors, so a reused view that runs at_pc itself vouches for them; not so for an
-    // instruction run as a complex delay slot, which goes on to a transfer the view need not serve.
     std::string intact_guard(std::uint32_t at_pc, std::optional<std::uint32_t> target, const std::string &on_fail, bool own_flow = true) {
         if (check_count_ == 0 && p_.soft_code.empty()) return on_fail;
         std::vector<Span> spans;
@@ -759,8 +712,6 @@ private:
         return live_window() && p_.is_code(ret) && (p_.hard_reachable.empty() ? !p_.local_checks.count(ret) : p_.reaches_hard(ret));
     }
 
-    // `pending`: plain instructions of this block not charged yet. They are left to the interpreter, which goes on at dst and charges them
-    // where it would have charged them itself (dispatch with pending << 2 | 1, interp.hpp interpret_from).
     std::string epoch_exit(const std::string &dst, const std::string &back_cond, std::uint32_t pending = 0u) const {
         if (pending) return std::format("c.pc = {}; [[clang::musttail]] return dispatch(c, {}u, depth);", dst, (pending << 2) | 1u);
         std::string pre;
@@ -821,29 +772,23 @@ private:
         return text;
     }
 
-    // A branch or a syscall in a delay slot. The slot is not one instruction that can be pasted before the transfer
-    // any more: what follows depends on the branch outcome, so slot_flow() writes the code of every path.
     static bool complex_slot(const Insn &ds) { return has_delay_slot(ds.op) || ds.op == Syscall; }
 
-    // A delay slot past the bytes this translation has: the jump is the last word of a code window the game put in memory and its slot is
-    // the first word after it (Tourist Trophy at 0x00500000). The instruction is read from memory when it runs.
     bool slot_outside(std::uint32_t a) const {
         return (a & 3u) == 0 && !p_.is_code(a) && !(a >= p_.base && a < p_.end && image_.word(a));
     }
 
-    // Where the flow of control goes once the instruction in hand has run.
     struct Next {
         enum Kind { Jump, Call, Return, Indirect, IndirectCall };
         Kind kind;
-        std::uint32_t pc;   // Jump, Call: the target. Indirect: the address of the jr.
-        std::uint32_t ret;  // Call, IndirectCall: where the callee returns to
-        std::string var;    // Return, Indirect, IndirectCall: the variable that holds the target
+        std::uint32_t pc;
+        std::uint32_t ret;
+        std::string var;
         bool known() const { return kind == Jump || kind == Call; }
     };
 
     std::string where(const Next &n) const { return n.known() ? pc(n.pc) : n.var; }
 
-    // Collects the addresses slot_flow() reaches from a branch with a complex slot: labels and entries to provide.
     void reach_of(const Insn &branch) {
         collecting_ = true;
         fetched_.clear();
@@ -894,13 +839,6 @@ private:
         }
     }
 
-    // Runs the instruction at p as the delay slot of the pending transfer `next`, then makes the transfer. A branch
-    // there does what ps2autotests recorded on a console: the first branch has already sent the fetch to its target,
-    // so the instruction at that target becomes the delay slot of the second branch, which then goes to its own
-    // target ("beq: delay branch"). A branch-likely that is not taken drops that instruction instead. BC1T and BC1F
-    // are the exception in the recording ("bc1t: delay branch"): the result is that of the last branch of the chain,
-    // as if each one replaced the earlier target and took the instruction after it in memory as its delay slot.
-    // A syscall in a delay slot resumes at the destination of the branch.
     void slot_flow(std::uint32_t p, const Next &next, unsigned depth) {
         const std::string unsupported = std::format("stop(c, {}, \"unsupported delay slot\"); return;", pc(p));
         const Insn x = fetch(p);
@@ -1014,10 +952,6 @@ private:
         line("}");
     }
 
-    // The delay slot of `to` lies where a register points: the pending transfer was a jr or jalr whose slot held a branch (WRC 4: blez,
-    // blez in its slot, both to a jr ra; that jr ra then has the caller's instruction after the call as its slot).
-    // The instruction is not known here, so the dispatcher runs it (dispatch.cpp: an entry with bit 1 set) and the transfer follows; a
-    // c.pc other than the destination afterwards means the game was stopped or a syscall there went elsewhere.
     void runtime_slot(const std::string &at, const Next &to, std::uint32_t p) {
         if (collecting_) {
             if (live_window() && to.known()) resumes_.insert(to.pc);
@@ -1040,11 +974,7 @@ private:
         transfer(to, p);
     }
 
-    // A delay loop: the branch at i goes back to t over nothing but one `addiu rX, rX, -1` and nops, its delay slot is a nop,
-    // and it loops while rX is not zero. Returns X, or 0 when the branch is anything else. Such a loop only counts down and
-    // uses up cycles; games wait in them (God of War: 2000 turns between two looks at a counter that an interrupt raises).
     std::uint32_t countdown_register(const Insn &i, const Insn &ds) {
-        // An unread slot (slot_outside) has word 0 too, but what runs there is not known to be a nop.
         if (countdown_off_ || i.op != Bne || ds.word != 0u || ds.op == Invalid || have_label(i.pc)) return 0;
         const std::uint32_t x = i.rt() == 0 ? i.rs() : i.rs() == 0 ? i.rt() : 0u;
         const std::uint32_t t = i.branch_target(), a = i.pc;
@@ -1065,10 +995,6 @@ private:
         const std::uint32_t a = i.pc, ret = a + 8;
         const std::uint32_t cost = pending_ + 2;
         line(std::format("c.budget -= {};", cost));
-        // Turns of a delay loop (countdown_register) that end before the budget runs out are done at once: the loop takes
-        // rX down by one and the budget by `cost` every turn and asks preempt() only once the budget is below zero, so
-        // running s turns here, as long as rX does not reach zero and the budget stays at zero or above, leaves rX and the
-        // budget as the turns would, and the loop goes on from there as before (the last turn, or the one that preempts).
         if (const std::uint32_t x = countdown_register(i, ds))
             line(std::format("{{ const std::uint32_t n = c.r[{0}].w[0]; if (n > 1u && c.budget >= {1}) {{ const std::uint32_t q = static_cast<std::uint32_t>(c.budget) / {1}u, "
                              "s = n - 1u < q ? n - 1u : q; set32(c.r[{0}], n - s); c.budget -= static_cast<std::int32_t>(s * {1}u); }} }}",
@@ -1207,15 +1133,9 @@ private:
 
     std::string dest_reg(const Insn &i) { return i.rd() ? reg(i.rd()) : "scratch"; }
 
-    // True when nothing can see the MAC register and the low status bits that this instruction of the first vector unit
-    // sets: on the straight line after it, inside this unit, another instruction sets them again before anything that
-    // could read them (recomp::vu0_flags_dead). The line ends at everything the code can be entered at or leaves through,
-    // at a probe and at a switched instruction. Only write_unit asks, for an instruction it writes in its place: a delay
-    // slot keeps its flags, the branch it belongs to comes between it and whatever follows.
     bool vu0_flags_unseen(const Insn &i) {
         if (vu0_old_ || vu0_flag_effect(i) != Vu0Flags::Sets) return false;
         return vu0_flags_dead(i.pc, [&](std::uint32_t a, Insn &next) {
-            // An inline guard can leave through the dispatcher before the instruction that sets the flags again.
             if (!in_unit(a) || !p_.is_code(a) || labels_.count(a) || p_.inline_guards.count(a) || options_.probes.count(a) || options_.toggles.count(a))
                 return false;
             next = at(a);
@@ -1223,21 +1143,16 @@ private:
         });
     }
 
-    // "Known flushed" (recomp::vu0_known_flushed, vu.hpp fl<K>): the lanes `lanes` (dest bits, x = 8) of vf[reg] (reg 32:
-    // ACC), as the instruction at `pc` reads them, are results of the unit's own arithmetic. The straight line ends, here,
-    // at anything the code can be entered at (a label, a probe, a switched instruction), at the start of the unit, and at
-    // a branch, jump or call or the delay slot of one. PS2_VU0_KNOWN=0 in the environment writes every call without it.
     bool vu0_known_flushed(std::uint32_t pc, unsigned reg, unsigned lanes) const {
         if (vu0_old_ || known_off_) return false;
         return recomp::vu0_known_flushed(pc, reg, lanes, [&](std::uint32_t a, Insn &prev) {
             if (labels_.count(a) || options_.probes.count(a) || options_.toggles.count(a)) return false;
             if (a < base_ + 8u || !in_unit(a - 4u) || !p_.is_code(a - 4u) || !p_.is_code(a - 8u)) return false;
             prev = at(a - 4u);
-            if (flow(prev.op) != Flow::None || flow(at(a - 8u).op) != Flow::None) return false;  // a jump, or the delay slot of one
+            if (flow(prev.op) != Flow::None || flow(at(a - 8u).op) != Flow::None) return false;
             return !options_.probes.count(a - 4u) && !options_.toggles.count(a - 4u);
         });
     }
-    // The K arguments for a call: "<F, KS, KT, KA>" when any is known, else "" (the call stays as it was).
     std::string known_args(const char *name, const Insn &i, bool flagged, unsigned fs, unsigned fs_lanes, int ft, unsigned ft_lanes, unsigned acc_lanes) const {
         const bool ks = vu0_known_flushed(i.pc, fs, fs_lanes), kt = ft >= 0 && vu0_known_flushed(i.pc, static_cast<unsigned>(ft), ft_lanes),
                    ka = acc_lanes && vu0_known_flushed(i.pc, 32u, acc_lanes);
@@ -1246,9 +1161,6 @@ private:
         return std::format("<{}, {}, {}, {}>", flagged ? (flags_dead_ ? 0 : 1) : 1, ks, kt, ka);
     }
 
-    // The name of a helper of the first vector unit (runtime/include/ps2/vu.hpp). The four-lane forms end in 4; the ones
-    // that set flags take whether the flags are wanted as a template argument. PS2_VU0_HELPERS=old in the environment
-    // writes the calls of the one-lane helpers as before (to compare the two, or to rule the new ones out).
     std::string vu_name(const char *op, bool sets_flags = true) const {
         if (vu0_old_) return op;
         const std::string_view o = op;
@@ -1260,7 +1172,6 @@ private:
         return !o.starts_with("max") && !o.starts_with("mini");
     }
 
-    // The name with its K arguments (known_args) for a flag-setting four-lane helper; reads_acc: madd/msub forms.
     std::string vu_name_k(const char *op, const Insn &i, int ft, unsigned ft_lanes) const {
         if (vu0_old_ || !vu_sets_flags(op)) return vu_name(op, vu_sets_flags(op));
         const std::string_view o = op;
@@ -1318,9 +1229,6 @@ private:
                 line(std::format("breakpoint(c, {});", pc(i.pc)));
                 break;
             }
-            // breakpoint() leaves c.pc at the break when memory holds another instruction there by now. The interpreter goes on from it and
-            // charges this block's instructions so far; one more, given back here, because it looks for translated code again at the next
-            // branch only when it takes over a block that has begun (interp.hpp, interpret_from).
             line(std::format("c.pc = {0}; breakpoint(c, {1}); if (c.pc != {0}) [[unlikely]] {{ ++c.budget; [[clang::musttail]] return dispatch(c, {2}u, depth); }}",
                              pc(i.pc + 4), pc(i.pc), ((pending_ + 1u) << 2) | 1u));
             break;
@@ -1670,7 +1578,7 @@ private:
         case Vmsuba: vacc("msuba", i); break;
         case Vopmula: {
             std::string k = vu0_old_ ? "" : known_args("opmula", i, true, i.fs(), 14u, static_cast<int>(i.ft()), 14u, 0u);
-            if (!k.empty()) k = k.substr(0, k.rfind(',')) + ">";  // opmula4 has no accumulator argument: <F, KS, KT>
+            if (!k.empty()) k = k.substr(0, k.rfind(',')) + ">";
             line(std::format("vu::{}(c.vu0, {}u, {}u);", k.empty() ? vu_name("opmula") : "opmula4" + k, i.fs(), i.ft()));
             break;
         }
@@ -1740,13 +1648,13 @@ private:
     std::map<std::uint32_t, std::uint32_t> extra_soft_idx_;
     std::map<std::uint32_t, std::optional<std::vector<Span>>> tail_spans_;
     bool used_soft_vals_{}, used_soft_all_{}, used_hard_ok_{};
-    bool flags_dead_{};  // the instruction simple() is writing sets vector-unit flags that nothing can see (vu0_flags_unseen)
+    bool flags_dead_{};
     const bool vu0_old_ = [] { const char *e = std::getenv("PS2_VU0_HELPERS"); return e && std::string_view(e) == "old"; }();
     const bool known_off_ = [] { const char *e = std::getenv("PS2_VU0_KNOWN"); return e && std::string_view(e) == "0"; }();
     const bool countdown_off_ = [] { const char *e = std::getenv("PS2_EE_COUNTDOWN"); return e && std::string_view(e) == "0"; }();
-    std::size_t unserved_{};  // branch targets without a label that left through the dispatcher (see unserved())
-    std::set<std::uint32_t> toggles_used_;  // switched instructions written in both versions
-    std::map<std::uint32_t, const char *> toggles_refused_;  // and those that keep one version somewhere: why
+    std::size_t unserved_{};
+    std::set<std::uint32_t> toggles_used_;
+    std::map<std::uint32_t, const char *> toggles_refused_;
     std::string *capture_{};
     bool collecting_{};
     bool indirect_jump_{};
@@ -1766,8 +1674,6 @@ Slots prepare_entries(const Translation &t, const CodegenOptions &options) {
 void generate(const std::vector<Translation> &translations, const CodegenOptions &options) {
     fs::create_directories(ps2::os::path(options.output));
     std::ostringstream header, table, modules, soft_cases;
-    // A live library (options.live_stamp, runtime/src/ee_live.cpp) is compiled against the live variant of the runtime headers: the
-    // runner's functions are reached through a table (ps2/ee_live_abi.hpp), defined once in table.cpp.
     const bool live = options.live_stamp != 0;
     header << "#pragma once\n\n" << (live ? "#define PS2_LIVE_EE 1\n" : "") << "#include \"ps2/generated.hpp\"\n\nnamespace gen {\n";
     if (live) table << "#define PS2_LIVE_EE 1\n#define PS2_LIVE_EE_DEFINE 1\n#include \"ps2/ee_live_abi.hpp\"\n";
@@ -1839,8 +1745,6 @@ void generate(const std::vector<Translation> &translations, const CodegenOptions
     }
     write_if_changed(ps2::os::path(options.output) / "units.hpp", header.str());
     write_if_changed(ps2::os::path(options.output) / "table.cpp", table.str());
-    // Units of an earlier translation that this one no longer has (a module
-    // regrouped under a new name, a smaller image) would still be built.
     std::set<std::string> kept;
     for (const std::string &name : unit_names) kept.insert(name + ".cpp");
     static const std::regex unit_file("(m_.*_)?unit_[0-9A-F]{4}\\.cpp");
@@ -1848,7 +1752,6 @@ void generate(const std::vector<Translation> &translations, const CodegenOptions
         const std::string file = entry.path().filename().string();
         if (std::regex_match(file, unit_file) && !kept.contains(file)) fs::remove(entry.path());
     }
-    // A switched instruction that did not get both its versions is named: the patch it belongs to works only in part.
     for (const auto &[a, toggle] : options.toggles)
         if (!toggles_used.count(a)) toggles_refused.emplace(a, "it is not in the translated code (data, or code that was not found)");
     std::string summary;

@@ -549,9 +549,6 @@ private:
         c_.simd(kVBitselect);
     }
 
-    // The order key of MAX and MINI (the order of fp::max and of `vmax` in vu_ops.hpp): sign and magnitude, a negative number as ~magnitude, so
-    // -0 is below +0; denormals NOT flushed (Tekken 5 builds its GIF tags with `MAXi vf1, vf00, I` after a LOI of a small integer, which has
-    // to come out unchanged).
     void vorder_of(std::uint32_t local) {
         c_.get(local);
         c_.vsplatc(0x7FFFFFFFu);
@@ -962,8 +959,6 @@ private:
         c_.store8(kOffQPending);
     }
 
-    // Updates STATUS.I/D (bits 4/5) and sticky IS/DS (bits 10/11) for Q-unit ops,
-    // matching vu::div / vu::sqrt / vu::rsqrt in vu.hpp.
     void write_q_status(auto emit_flag) {
         c_.get(kR);
         c_.get(kR);
@@ -977,7 +972,6 @@ private:
 
     void divide_status(std::uint32_t numerator, std::uint32_t divisor, bool check_neg) {
         write_q_status([&] {
-            // When divisor is non-zero (exp != 0): check_neg ? (sign ? I|IS : 0) : 0.
             if (check_neg) {
                 c_.i32c(0x410u);
                 c_.i32c(0);
@@ -988,14 +982,12 @@ private:
             } else {
                 c_.i32c(0);
             }
-            // When divisor is zero (exp == 0): (numerator exp != 0) ? D|DS : I|IS.
             c_.i32c(0x820u);
             c_.i32c(0x410u);
             c_.get(numerator);
             c_.i32c(0x7F800000u);
             c_.op(kOpAnd);
             c_.op(kOpSelect);
-            // Pick based on divisor exponent != 0.
             c_.get(divisor);
             c_.i32c(0x7F800000u);
             c_.op(kOpAnd);
@@ -1005,7 +997,6 @@ private:
 
     void sqrt_status(std::uint32_t operand) {
         write_q_status([&] {
-            // Negative non-zero operand (sign bit set and exponent != 0) sets I|IS.
             c_.i32c(0x410u);
             c_.i32c(0);
             c_.get(operand);
@@ -1718,7 +1709,7 @@ bool Translator::lower(std::uint32_t w, std::uint32_t pc) {
             c_.op(kOpEq);
         });
         break;
-    case 0x15: break; // fsset(), after the upper instruction
+    case 0x15: break;
     case 0x16:
         set_vi(it, [&] {
             status();
@@ -1809,8 +1800,6 @@ bool Translator::lower(std::uint32_t w, std::uint32_t pc) {
     return true;
 }
 
-// FSSET waits for the upper instruction of its pair, whose status it replaces the sticky flags of (as in the
-// interpreters). Follows upstream b7371e8.
 void Translator::fsset(std::uint32_t w) {
     const std::uint32_t imm12 = ((w >> 10) & 0x800u) | (w & 0x7FFu);
     c_.get(kR);
@@ -1837,8 +1826,6 @@ void Translator::instruction(std::uint32_t pc, std::uint32_t following) {
     const bool flags_live = any_status_ ? true : (any_flags_ && out_live(pc));
     const LowerInfo &li = lowers_[pc];
 
-    // Snapshot any pending transfer from `prev` before `pc` executes so a direct branch into `pc`
-    // (a split delay slot) cannot cause `pc`'s own E-bit, branch, or jump to trigger `prev`'s transfer.
     const std::uint32_t prev = (pc - 8u) & kMask;
     const bool has_prev = in_.count(prev) != 0;
     const bool prev_e = has_prev && (word(prev + 4) & 0x40000000u) != 0u;
@@ -1885,7 +1872,6 @@ void Translator::instruction(std::uint32_t pc, std::uint32_t following) {
     delay_reg_ = delay_mode_ == 1 ? vi_def_[(pc - 8u) & kMask] : 0;
     bool fsset_after = false;
     if (hi & 0x80000000u) {
-        // the constant as it stands in the code memory now: the key of the program does not hold it (program_key_moved)
         c_.get(kR);
         c_.i32c(layout_.entry);
         c_.load(offsetof(Entry, code));
@@ -2061,7 +2047,6 @@ bool Translator::run(std::vector<std::uint8_t> &out) {
     for (std::uint32_t pc : pcs_)
         if (handoff[pc >> 3]) e_handoff_.insert(pc);
     if (hops_interp(entry_)) return false;
-    // Stalls that depend on the path taken are left to the interpreter, which counts them as they happen.
     plan_ = stall_plan(code_, kMask, pcs_, entry_, nullptr, e_handoff_);
     if (!plan_.ok || plan_.any_tracked) return false;
     for (std::uint32_t pc : pcs_) live_in_[pc] = false;

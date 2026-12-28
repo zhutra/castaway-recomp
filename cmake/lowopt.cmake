@@ -1,8 +1,3 @@
-# Lower optimisation for generated sources whose compile crashed the compiler (public issue 50: clang-23 died on one unit of
-# Chronicles of Narnia). scripts/build_units.sh writes <build folder>/lowopt.txt when a unit crashes the compiler, one line
-# per source file:  <file name> <compiler flags>   e.g.  unit_0096.cpp -O1
-# These flags go behind the usual ones (-O3 ...) for that one file; every other file is compiled exactly as before. The
-# file is a configure dependency: ninja runs CMake again on its own when scripts/build_units.sh changes it.
 function(ps2_lowopt_apply target)
     set(list_file "${CMAKE_BINARY_DIR}/lowopt.txt")
     if(NOT EXISTS "${list_file}")

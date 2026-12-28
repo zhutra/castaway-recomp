@@ -1,4 +1,3 @@
-// macOS hides the ucontext routines (the crash report reads the registers from them) unless _XOPEN_SOURCE is defined; _DARWIN_C_SOURCE keeps the rest visible.
 #if defined(__APPLE__)
 #define _XOPEN_SOURCE 600
 #define _DARWIN_C_SOURCE
@@ -38,50 +37,43 @@ extern "C" char __executable_start, _end;
 #include <dlfcn.h>
 #endif
 
-// The crash report: what it writes, and why it is built the way it is (see the notes below and in the functions).
-//
-// Rules for everything below: it runs in a process that has just crashed, so it takes no lock, uses no heap on the way (static buffers,
-// one write per line), and does nothing that costs time before the crash. The names of functions come from the program's own symbol
-// table, read from the program file on disk only now (a stripped program just shows module + offset).
 namespace {
 
-constexpr int kMaxFrames = 8;  // the log stays short: the place itself and seven callers
+constexpr int kMaxFrames = 8;
 constexpr std::size_t kNameMax = 160;
 
 struct Frame {
     std::uint64_t pc;
-    std::uint64_t offset;      // pc minus the start of its module
-    bool exe;                  // in the program itself (names are looked up for these)
+    std::uint64_t offset;
+    bool exe;
     char module[48];
-    char name[kNameMax + 1];   // empty when unknown
-    std::uint64_t name_at;     // address of the function the name belongs to
-    std::uint64_t base;        // load address of its module (0 when unknown)
-    const char *live;          // "live EE code" / "live VU code" when the module is a library the live compilers made, else null
+    char name[kNameMax + 1];
+    std::uint64_t name_at;
+    std::uint64_t base;
+    const char *live;
 };
 
 struct State {
     volatile long running;
-    char what[400];            // the exception in words
+    char what[400];
     char thread[40];
     unsigned long tid;
     ps2::crash::Where where;
     Frame frames[kMaxFrames];
     int count;
     crash::After after;
-    bool stopped;              // abort(), an exception nobody caught, a refused argument (not a fault at one instruction)
-    char report[8192];         // every line written, for `after` (it may have to put them into the log file itself)
+    bool stopped;
+    char report[8192];
     std::size_t report_size;
 #ifdef _WIN32
     CONTEXT context;
-    int skip;                  // frames of the handler itself at the top of a captured context
+    int skip;
     const char *head;
-    HANDLE ask, done;          // the helper thread that writes the report (it has a stack of its own)
+    HANDLE ask, done;
     volatile DWORD reporter;
 #endif
 };
 State s;
-
-// ------------------------------------------------------------------------------------------------------------------------ output
 
 #ifdef _WIN32
 void emit(const char *text, std::size_t length) {
@@ -95,8 +87,6 @@ void emit(const char *text, std::size_t length) {
 }
 #endif
 
-// A line of text built in place and written with one call (another thread may hold the lock of the C stream, and a half line is worse
-// than none).
 struct Line {
     char b[1024];
     std::size_t n = 0;
@@ -162,8 +152,6 @@ void append_hex(char *to, std::size_t size, std::uint64_t v, int digits) {
     append_text(to, size, t);
 }
 
-// ------------------------------------------------------------------------------------------------------------------------ files
-
 struct File {
 #ifdef _WIN32
     HANDLE h = INVALID_HANDLE_VALUE;
@@ -184,16 +172,13 @@ struct File {
 #endif
 };
 
-// ------------------------------------------------------------------------------------------------------------------------ names
-
-// Looks for the function every frame of the program itself is in: the nearest symbol at or below its address, in a code section.
 struct Query {
     Frame *frame;
-    std::uint64_t rva;         // address inside the file's own numbering (no load offset)
+    std::uint64_t rva;
     std::uint64_t best;
     bool found;
-    std::uint32_t name_offset; // into the string table
-    char short_name[9];        // COFF keeps names of up to 8 characters in the symbol itself
+    std::uint32_t name_offset;
+    char short_name[9];
     bool is_short;
 };
 Query queries[kMaxFrames];
@@ -214,34 +199,31 @@ void consider(std::uint64_t address, std::uint32_t name_offset, const char *shor
     }
 }
 
-// Turns a C++ symbol into the name of its function ("_ZN3ps22vu9interpretEv" -> "ps2::vu::interpret"), without the parameter types.
-// Written here because the library demangler allocates (and may realloc a buffer): a crash inside the allocator would hang it. Names it
-// cannot read (templates, operators, lambdas) end where it stops, followed by "...", or stay as they are.
 void demangle(char *name) {
     const char *p = name;
-    if (p[0] == '_' && p[1] == '_' && p[2] == 'Z') ++p;  // macOS puts one more underscore in front
+    if (p[0] == '_' && p[1] == '_' && p[2] == 'Z') ++p;
     if (p[0] != '_' || p[1] != 'Z') return;
     p += 2;
     char out[kNameMax + 1];
     std::size_t n = 0;
     bool nested = false, stopped = false, local = false;
-    if (*p == 'Z') {  // a local entity (a lambda, a static) of a function: that function's name and "{local}"
+    if (*p == 'Z') {
         local = true;
         ++p;
     }
-    if (*p == 'L') ++p;  // internal linkage
+    if (*p == 'L') ++p;
     if (*p == 'N') {
         nested = true;
         ++p;
-        while (*p == 'K' || *p == 'V' || *p == 'r' || *p == 'R' || *p == 'O') ++p;  // qualifiers of a member function
+        while (*p == 'K' || *p == 'V' || *p == 'r' || *p == 'R' || *p == 'O') ++p;
     }
     for (int parts = 0; *p; ++parts) {
-        if (p[0] == 'S' && p[1] == 't') {  // std::
+        if (p[0] == 'S' && p[1] == 't') {
             p += 2;
             for (const char *t = "std::"; *t && n < kNameMax; ++t) out[n++] = *t;
             continue;
         }
-        if (*p == 'C' && (p[1] >= '1' && p[1] <= '5')) {  // a constructor: the class name again
+        if (*p == 'C' && (p[1] >= '1' && p[1] <= '5')) {
             p += 2;
             for (const char *t = "{constructor}"; *t && n < kNameMax; ++t) out[n++] = *t;
             break;
@@ -257,7 +239,7 @@ void demangle(char *name) {
         }
         std::size_t length = 0;
         while (*p >= '0' && *p <= '9') length = length * 10 + static_cast<std::size_t>(*p++ - '0');
-        if (length > std::strlen(p)) return;  // not a name after all
+        if (length > std::strlen(p)) return;
         if (n && n + 2 < kNameMax && out[n - 1] != ':') {
             out[n++] = ':';
             out[n++] = ':';
@@ -269,7 +251,7 @@ void demangle(char *name) {
         }
         p += length;
         if (!nested) break;
-        if (*p == 'B') break;  // an ABI tag
+        if (*p == 'B') break;
     }
     if (n >= 2 && out[n - 1] == ':' && out[n - 2] == ':') n -= 2;
     if (local)
@@ -300,8 +282,6 @@ void finish_queries(const File &file, std::uint64_t string_table) {
 
 std::uint64_t module_base_of(const void *address);
 
-// Marks a frame whose module is one of the libraries the live compilers made (ps2::crash::note_live_library): game code compiled while
-// the game ran, not part of the program.
 void mark_live(Frame &f) {
     f.live = nullptr;
     if (f.exe || !f.base) return;
@@ -324,9 +304,6 @@ std::uint64_t module_base_of(const void *address) {
     return reinterpret_cast<std::uint64_t>(info.AllocationBase);
 }
 
-// The program's symbol table is the COFF one the linker leaves in the .exe (llvm-mingw's lld keeps it unless the program is stripped):
-// 18 bytes a symbol, names longer than 8 characters in a string table behind it. Nothing is built for this and nothing is read before
-// a crash. The scan goes over the whole table once for all frames, in 64 KB pieces.
 bool resolve_program(const wchar_t *path, std::uint64_t base) {
     File file;
     file.h = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
@@ -353,7 +330,7 @@ bool resolve_program(const wchar_t *path, std::uint64_t base) {
                     break;
                 }
                 section_address[i] = *reinterpret_cast<std::uint32_t *>(sh + 12);
-                section_code[i] = (*reinterpret_cast<std::uint32_t *>(sh + 36) & 0x20000020u) != 0;  // code, or executable
+                section_code[i] = (*reinterpret_cast<std::uint32_t *>(sh + 36) & 0x20000020u) != 0;
             }
             if (headers) {
                 constexpr std::size_t kEntries = 3640;
@@ -387,7 +364,7 @@ bool resolve_program(const wchar_t *path, std::uint64_t base) {
     return done;
 }
 
-struct LoaderEntry {  // the part of the loader's module record that is the same on every Windows since XP
+struct LoaderEntry {
     LIST_ENTRY in_load_order;
     LIST_ENTRY in_memory_order;
     LIST_ENTRY in_init_order;
@@ -398,7 +375,6 @@ struct LoaderEntry {  // the part of the loader's module record that is the same
     UNICODE_STRING base_name;
 };
 
-// Walks the loader's list of modules without taking its lock (GetModuleFileName would).
 const LoaderEntry *find_module(std::uint64_t base) {
     PEB *peb = NtCurrentTeb()->ProcessEnvironmentBlock;
     if (!peb || !peb->Ldr) return nullptr;
@@ -429,7 +405,6 @@ void fill_module(Frame &f) {
         copy_text(f.module, sizeof f.module, info.Type == MEM_IMAGE ? "(image)" : "(no module)");
         return;
     }
-    // the program itself is the first module in the list
     PEB *peb = NtCurrentTeb()->ProcessEnvironmentBlock;
     f.exe = CONTAINING_RECORD(peb->Ldr->InMemoryOrderModuleList.Flink, LoaderEntry, in_memory_order) == entry;
     const wchar_t *name = entry->base_name.Buffer;
@@ -445,8 +420,6 @@ void resolve_names() {
         Frame &f = s.frames[i];
         f.name[0] = 0;
         if (!f.exe) continue;
-        // a frame that is a return address points after its call: look one byte back so a call at the very end of a function is not
-        // taken for the next function
         queries[query_count++] = Query{&f, f.offset - (i ? 1 : 0), 0, false, 0, {}, false};
     }
     if (!query_count) return;
@@ -473,7 +446,7 @@ int capture_stack(CONTEXT *context, int skip) {
         }
         DWORD64 base = 0;
         PRUNTIME_FUNCTION function = RtlLookupFunctionEntry(pc, &base, nullptr);
-        if (!function) {  // a function without unwind data (a leaf that keeps nothing on the stack): the return address is on top
+        if (!function) {
             if (!context->Rsp) break;
             context->Rip = *reinterpret_cast<DWORD64 *>(context->Rsp);
             context->Rsp += 8;
@@ -513,7 +486,7 @@ void describe(const EXCEPTION_RECORD *r) {
     case 0xC0000374: append_text(s.what, sizeof s.what, "heap corruption detected by the system"); break;
     case 0xC0000409: append_text(s.what, sizeof s.what, "the program stopped itself (a failed safety check, or abort)"); break;
     case 0xE06D7363:
-    case 0x20474343: append_text(s.what, sizeof s.what, "a C++ exception nobody caught"); break;  // MSVC's code, and libc++/libunwind's ("GCC ")
+    case 0x20474343: append_text(s.what, sizeof s.what, "a C++ exception nobody caught"); break;
     default: append_text(s.what, sizeof s.what, "unknown exception"); break;
     }
     append_text(s.what, sizeof s.what, " [exception code ");
@@ -521,12 +494,10 @@ void describe(const EXCEPTION_RECORD *r) {
     append_text(s.what, sizeof s.what, "]");
 }
 
-#elif defined(__linux__)  // ---------------------------------------------------------------------------------------------- Linux
+#elif defined(__linux__)
 
-// Linux: the base comes from dladdr when the library is noted, so this is not needed in the report.
 std::uint64_t module_base_of(const void *) { return 0; }
 
-// The same on Linux, with the ELF symbol table (.symtab) of /proc/self/exe.
 bool resolve_program(std::uint64_t exe_start) {
     File file;
     file.fd = open("/proc/self/exe", O_RDONLY);
@@ -538,7 +509,7 @@ bool resolve_program(std::uint64_t exe_start) {
         const std::uint64_t section_table = *reinterpret_cast<std::uint64_t *>(head + 40);
         const std::uint16_t section_size = *reinterpret_cast<std::uint16_t *>(head + 58);
         const std::uint16_t section_count = *reinterpret_cast<std::uint16_t *>(head + 60);
-        const std::uint64_t bias = type == 3 ? exe_start : 0;  // a position independent program is loaded at exe_start, a fixed one at its own addresses
+        const std::uint64_t bias = type == 3 ? exe_start : 0;
         for (int i = 0; i < query_count; ++i) {
             queries[i].rva = queries[i].frame->pc - (i ? 1 : 0) - bias;
             queries[i].frame->offset = queries[i].frame->pc - bias;
@@ -548,7 +519,7 @@ bool resolve_program(std::uint64_t exe_start) {
         if (section_size == 64 && file.read(section_table, sections, count * 64ull) == static_cast<long>(count * 64ull)) {
             for (unsigned i = 0; i < count; ++i) {
                 const unsigned char *h = sections + i * 64;
-                if (*reinterpret_cast<const std::uint32_t *>(h + 4) != 2) continue;  // SHT_SYMTAB
+                if (*reinterpret_cast<const std::uint32_t *>(h + 4) != 2) continue;
                 const std::uint64_t offset = *reinterpret_cast<const std::uint64_t *>(h + 24), size = *reinterpret_cast<const std::uint64_t *>(h + 32);
                 const std::uint32_t link = *reinterpret_cast<const std::uint32_t *>(h + 40);
                 if (link >= count) break;
@@ -562,7 +533,7 @@ bool resolve_program(std::uint64_t exe_start) {
                     for (std::uint64_t k = 0; k < want; ++k) {
                         const unsigned char *e = chunk + k * 24;
                         const unsigned kind = e[4] & 15;
-                        if ((kind != 2 && kind != 10) || *reinterpret_cast<const std::uint16_t *>(e + 6) == 0) continue;  // functions that exist in this file
+                        if ((kind != 2 && kind != 10) || *reinterpret_cast<const std::uint16_t *>(e + 6) == 0) continue;
                         consider(*reinterpret_cast<const std::uint64_t *>(e + 8), *reinterpret_cast<const std::uint32_t *>(e), nullptr);
                     }
                 }
@@ -576,7 +547,6 @@ bool resolve_program(std::uint64_t exe_start) {
     return done;
 }
 
-// The module of an address outside the program: its line in /proc/self/maps (read here, one line at a time, no heap).
 void module_from_maps(Frame &f) {
     copy_text(f.module, sizeof f.module, "?");
     f.offset = f.pc;
@@ -605,10 +575,10 @@ void module_from_maps(Frame &f) {
             };
             const std::uint64_t start = number('-'), end = number(' ');
             if (f.pc < start || f.pc >= end) continue;
-            while (*p && *p != ' ') ++p;  // permissions
+            while (*p && *p != ' ') ++p;
             ++p;
             const std::uint64_t file_offset = number(' ');
-            for (int skip = 0; skip < 2; ++skip) {  // device, inode
+            for (int skip = 0; skip < 2; ++skip) {
                 while (*p && *p != ' ') ++p;
                 while (*p == ' ') ++p;
             }
@@ -617,7 +587,7 @@ void module_from_maps(Frame &f) {
                 if (*p == '/') base = p + 1;
             if (*path) copy_text(f.module, sizeof f.module, base);
             f.offset = f.pc - start + file_offset;
-            f.base = start - file_offset;  // where the file's first byte is: what dladdr calls the library's base
+            f.base = start - file_offset;
             found = true;
         }
         if (found) break;
@@ -635,8 +605,6 @@ void fill_module(Frame &f) {
     if (!f.exe) {
         module_from_maps(f);
         mark_live(f);
-        // a library's exported functions (the live compilers export each translated function): dladdr knows them. It may take the
-        // loader's lock; the alarm set in on_signal ends the program if that ever hangs.
         Dl_info info{};
         if (f.base && dladdr(reinterpret_cast<void *>(f.pc), &info) && info.dli_sname && info.dli_saddr) {
             copy_text(f.name, sizeof f.name, info.dli_sname);
@@ -669,10 +637,8 @@ void resolve_names() {
     if (query_count) resolve_program(reinterpret_cast<std::uint64_t>(&__executable_start));
 }
 
-#else  // --------------------------------------------------------------------------------------------- macOS and other systems
+#else
 
-// macOS: the system's dladdr gives the module and the nearest symbol it knows (exported ones; a stripped program shows module +
-// offset). Not formally safe in a signal handler, but it takes no lock that the game's own code holds.
 std::uint64_t module_base_of(const void *) { return 0; }
 
 void fill_module(Frame &f) {
@@ -703,9 +669,6 @@ void resolve_names() {}
 
 #endif
 
-// ------------------------------------------------------------------------------------------------------------------------ report
-
-// The name of the calling thread: the one the program gave it, else the system's (Linux keeps one for every thread, e.g. SDL's).
 void name_this_thread(char *to, std::size_t size) {
     if (const char *name = ps2::crash::thread_name()) {
         copy_text(to, size, name);
@@ -727,7 +690,7 @@ void put_frame(Line &l, const Frame &f, bool return_address) {
     l.put(f.module).put("+0x").hex(f.offset);
     if (f.name[0]) {
         l.put(" ").put(f.name);
-        const std::uint64_t at = f.offset - (return_address ? 1 : 0);  // a return address points behind its call
+        const std::uint64_t at = f.offset - (return_address ? 1 : 0);
         if (f.name_at && at >= f.name_at) l.put("+0x").hex(f.offset - f.name_at);
     }
     if (f.live) l.put(" [").put(f.live).put("]");
@@ -742,14 +705,6 @@ void print_stack(int from) {
     }
 }
 
-// head: how the first line starts ("the program crashed: "); s.what, s.thread, s.tid, s.where and the frames are filled in. A few lines:
-//   [crash] the program crashed: access violation writing address 0x0 [exception code 0xc0000005]
-//   [crash] thread: vector unit (VU1) (id 1234)
-//   [crash] at: ps2run.exe+0x1a2b3c ps2::vu::interpret+0x4c
-//   [crash] game: frame 56012, EE pc 0x0012a4c0 ra 0x0012a3f8 sp 0x01ffe2c0, game thread 3, last system call 0x3c from 0x00100a20
-//   [crash]   called from ...   (up to seven)
-// After abort() or an exception nobody caught, the innermost frames are the C library's own way to the end (raise, abort, terminate):
-// they are dropped, so "at:" names the code that gave up. Nothing is dropped when every frame is such a frame.
 bool system_module(const char *module) {
     static const char *const kSystem[] = {"libc.so", "libc-", "libstdc++", "libc++", "libgcc", "libsystem_", "ucrtbase", "msvcrt",
                                           "KERNELBASE", "kernelbase", "ntdll", "libunwind"};
@@ -792,7 +747,6 @@ void write_report(const char *head, bool stack) {
     if (stack) print_stack(1);
 }
 
-// A second crash while the report is written: what was found so far, as it is.
 void report_failed() {
     Line l;
     l.put("[crash] the crash report itself failed; what it had found:").end();
@@ -812,9 +766,6 @@ void begin(const char *what) {
 
 #ifdef _WIN32
 
-// The report is written by a helper thread started with the handlers: the crashing thread may have almost no stack left (a stack
-// overflow leaves the few KB SetThreadStackGuarantee keeps), and a fault inside the report must not end the process before the log
-// has anything. The crashing thread fills in what only it knows (its id, name, registers), wakes the helper and waits.
 void write_on_this_thread() {
     s.reporter = GetCurrentThreadId();
     capture_stack(&s.context, s.skip);
@@ -830,8 +781,6 @@ DWORD WINAPI helper(void *) {
     }
 }
 
-// The first failure writes the report; a second thread that fails at the same time waits for it (the process must not end in the middle
-// of the report); a failure inside the report itself (the reporting thread comes back here) only says what was found so far.
 void run(const char *head) {
     s.head = head;
     if (s.ask && s.done) {
@@ -856,19 +805,18 @@ LONG WINAPI on_exception(EXCEPTION_POINTERS *info) {
     if (!enter()) return EXCEPTION_CONTINUE_SEARCH;
     begin(nullptr);
     describe(info->ExceptionRecord);
-    s.stopped = info->ExceptionRecord->ExceptionCode == 0xE06D7363 || info->ExceptionRecord->ExceptionCode == 0x20474343;  // thrown, not faulted
+    s.stopped = info->ExceptionRecord->ExceptionCode == 0xE06D7363 || info->ExceptionRecord->ExceptionCode == 0x20474343;
     s.context = *info->ContextRecord;
     s.skip = 0;
     run(s.stopped ? "the program stopped: " : "the program crashed: ");
     return EXCEPTION_CONTINUE_SEARCH;
 }
 
-// abort(), an exception nobody caught and a refused C runtime argument end the program without an exception the filter sees.
 [[noreturn]] void report_text(const char *what) {
     if (enter()) {
         begin(what);
         RtlCaptureContext(&s.context);
-        s.skip = 2;  // RtlCaptureContext's caller (this function) and the handler that called it
+        s.skip = 2;
         run("the program stopped: ");
     }
     std::_Exit(3);
@@ -900,7 +848,7 @@ void on_invalid_parameter(const wchar_t *, const wchar_t *function, const wchar_
 }
 
 void thread_hook() {
-    ULONG guarantee = 128 * 1024;  // as reserve_crash_stack (host/big_stack_thread.hpp); stack kept in reserve so the exception filter can run after a stack overflow
+    ULONG guarantee = 128 * 1024;
     SetThreadStackGuarantee(&guarantee);
 }
 
@@ -987,25 +935,24 @@ unsigned long this_thread_id() {
 
 [[noreturn]] void end_with(int sig) {
     signal(sig, SIG_DFL);
-    raise(sig);  // what the signal would have done: a core dump, if the system makes one
+    raise(sig);
     sigset_t set;
     sigemptyset(&set);
     sigaddset(&set, sig);
-    pthread_sigmask(SIG_UNBLOCK, &set, nullptr);  // the signal is blocked while its handler runs: let it through now
+    pthread_sigmask(SIG_UNBLOCK, &set, nullptr);
     _exit(128 + sig);
 }
 
 void on_signal(int sig, siginfo_t *info, void *context) {
     if (__sync_lock_test_and_set(&s.running, 1) != 0) {
-        // a second failure: in the report itself (say what was found), or in another thread at the same time (wait for the report)
         if (s.tid == this_thread_id()) {
             report_failed();
             end_with(sig);
         }
-        for (;;) pause();  // the reporting thread ends the process (or the alarm it set)
+        for (;;) pause();
     }
     s.tid = this_thread_id();
-    alarm(10);  // the report never hangs the program: if anything in it waits for good, SIGALRM ends the process in 10 seconds
+    alarm(10);
     begin(nullptr);
     std::uint64_t fault_pc = 0;
     const char *head = "";
@@ -1016,13 +963,13 @@ void on_signal(int sig, siginfo_t *info, void *context) {
     if (crashed) {
         void *pcs[kMaxFrames + 8];
         const int total = backtrace(pcs, kMaxFrames + 8);
-        int first = 0;  // the frames of this handler and the signal return are not interesting: start at the instruction that failed
+        int first = 0;
         for (int i = 0; i < total; ++i)
             if (reinterpret_cast<std::uint64_t>(pcs[i]) == fault_pc) {
                 first = i;
                 break;
             }
-        if (fault_pc && (first == 0 || first >= total)) {  // not found (no unwind data through the signal frame): the place alone
+        if (fault_pc && (first == 0 || first >= total)) {
             s.frames[0].pc = fault_pc;
             fill_module(s.frames[0]);
             s.count = 1;
@@ -1046,10 +993,9 @@ void on_signal(int sig, siginfo_t *info, void *context) {
     end_with(sig);
 }
 
-// Every named thread gets a second stack for the handler, so a stack overflow can still be reported.
 void thread_hook() {
     stack_t current{};
-    if (sigaltstack(nullptr, &current) == 0 && !(current.ss_flags & SS_DISABLE)) return;  // already has one
+    if (sigaltstack(nullptr, &current) == 0 && !(current.ss_flags & SS_DISABLE)) return;
     constexpr std::size_t kSize = 256 * 1024;
     void *memory = mmap(nullptr, kSize, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     if (memory == MAP_FAILED) return;
@@ -1061,14 +1007,14 @@ void thread_hook() {
 
 #endif
 
-}  // namespace
+}
 
 namespace crash {
 
 void install(After after) {
     s.after = after;
     ps2::crash::set_thread_hook(thread_hook);
-    thread_hook();  // the thread that installs (the main thread)
+    thread_hook();
 #ifdef _WIN32
     s.ask = CreateEventW(nullptr, FALSE, FALSE, nullptr);
     s.done = CreateEventW(nullptr, TRUE, FALSE, nullptr);
@@ -1083,16 +1029,15 @@ void install(After after) {
 #else
 #ifdef PS2_CRASH_BACKTRACE
     void *warm[2];
-    backtrace(warm, 2);  // the first call loads the unwinder (and may allocate): not in the handler
+    backtrace(warm, 2);
 #endif
     struct sigaction action{};
     action.sa_sigaction = on_signal;
     action.sa_flags = SA_SIGINFO | SA_ONSTACK;
     sigemptyset(&action.sa_mask);
     for (const int sig : {SIGSEGV, SIGBUS, SIGILL, SIGFPE, SIGTRAP, SIGABRT, SIGHUP}) sigaction(sig, &action, nullptr);
-    std::signal(SIGPIPE, SIG_IGN);  // a log pipe whose reader went away makes a write fail instead of ending the run without a word
+    std::signal(SIGPIPE, SIG_IGN);
     std::set_terminate([] {
-        // say what the exception was before abort() reports the rest (the text goes to the log the usual way: nothing is broken yet)
         try {
             if (const auto current = std::current_exception()) std::rethrow_exception(current);
         } catch (const std::exception &e) {

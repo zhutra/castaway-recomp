@@ -19,9 +19,9 @@ namespace {
 
 struct Mic {
     const char *label;
-    std::string want{};        // empty: this player has no microphone
-    SDL_AudioDeviceID id = 0;  // the window's thread only
-    int channels = 0;          // set before the device starts, read by its thread
+    std::string want{};
+    SDL_AudioDeviceID id = 0;
+    int channels = 0;
     MicRing ring{};
 };
 Mic g_mic[2] = {{"player 1"}, {"player 2"}};
@@ -30,7 +30,6 @@ float g_gain = 1.0f;
 int g_peak[2] = {0, 0};
 unsigned long long g_frames = 0;
 
-// SDL's thread for this device
 void SDLCALL heard(void *user, Uint8 *data, int bytes) {
     Mic &m = *static_cast<Mic *>(user);
     m.ring.push(reinterpret_cast<const std::int16_t *>(data), bytes / (2 * m.channels), m.channels);
@@ -64,11 +63,10 @@ void open_mic(Mic &m, bool say_missing) {
         return;
     }
     m.channels = std::max<int>(have.channels, 1);
-    SDL_PauseAudioDevice(m.id, 0);  // the first call of heard() comes after this
+    SDL_PauseAudioDevice(m.id, 0);
     std::fprintf(stderr, "[mic] %s: %s, %d channel%s, %d Hz\n", m.label, pick.empty() ? "default" : pick.c_str(), m.channels, m.channels == 1 ? "" : "s", have.freq);
 }
 
-// the game's thread, once per millisecond of the game while it listens
 int capture(std::int16_t *dst, int frames) {
     thread_local std::vector<std::int16_t> in[2];
     int channels[2];
@@ -76,7 +74,6 @@ int capture(std::int16_t *dst, int frames) {
         in[m].resize(2 * static_cast<std::size_t>(frames));
         channels[m] = g_mic[m].ring.pull(in[m].data(), frames);
     }
-    // the second channel of player 1's device is player 2, unless there is a microphone of its own for player 2
     const std::int16_t *const one = in[0].data(), *const two = channels[1] ? in[1].data() : in[0].data() + 1;
     const int l = g_swap ? 1 : 0, r = 1 - l;
     for (int i = 0; i < frames; ++i) {
@@ -88,10 +85,9 @@ int capture(std::int16_t *dst, int frames) {
         }
     }
     g_frames += static_cast<unsigned long long>(frames);
-    return frames;  // what a device did not have is silence; the call always fills the whole millisecond
+    return frames;
 }
 
-// a microphone's name, or empty: a switch set to 0 is off
 std::string wanted(const char *name) {
     const std::string v = ps2::os::env(name);
     return v == "0" ? std::string() : v;
@@ -111,17 +107,17 @@ void mic_start() {
     }
     g_mic[0].want = wanted("PS2_MIC1");
     g_mic[1].want = wanted("PS2_MIC2");
-    if (g_mic[0].want.empty() && g_mic[1].want.empty()) return;  // no microphone is opened or looked for
+    if (g_mic[0].want.empty() && g_mic[1].want.empty()) return;
     g_swap = ps2::os::env("PS2_MIC_SWAP") == "1";
     if (const double gain = std::atof(ps2::os::env("PS2_MIC_GAIN").c_str()); gain > 0) g_gain = static_cast<float>(std::min(gain, 100.0));
     for (Mic &m : g_mic) open_mic(m, true);
-    ps2::iop::usb::set_capture(capture);  // also with none open: one can be plugged in later
+    ps2::iop::usb::set_capture(capture);
 }
 
 void mic_stop() {
     ps2::iop::usb::set_capture(nullptr);
     for (Mic &m : g_mic) {
-        if (m.id) SDL_CloseAudioDevice(m.id);  // waits for the device's thread
+        if (m.id) SDL_CloseAudioDevice(m.id);
         m.id = 0;
         m.want.clear();
         m.ring.clear();
@@ -137,7 +133,7 @@ void mic_device_event(bool added, std::uint32_t which) {
             std::fprintf(stderr, "[mic] %s: the microphone is gone (unplugged?)\n", m.label);
             SDL_CloseAudioDevice(m.id);
             m.id = 0;
-            m.ring.clear();  // silence; and player 2 is the second channel of player 1's device again, if there is one
+            m.ring.clear();
         }
     }
 }

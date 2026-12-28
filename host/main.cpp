@@ -76,7 +76,7 @@
 #endif
 
 #ifndef _WIN32
-extern char **environ;  // the process's environment, read once for the log head (log_start_lines)
+extern char **environ;
 #endif
 
 void register_generated_code();
@@ -84,9 +84,6 @@ void register_generated_vu();
 
 namespace {
 
-// The game folder port.sh made (games/<name>): --game-dir when given, else the first of the program's folder, its parent and the
-// disc image's folder that holds vu1/ or entries.txt. Empty when none does. The log starts before the arguments are read in full
-// and needs the answer too, so this is one function used in both places.
 std::filesystem::path find_game_dir(const std::string &program_location, const std::string &disc_path, const std::string &explicit_dir) {
     std::error_code error;
     if (!explicit_dir.empty()) return std::filesystem::absolute(ps2::os::path(explicit_dir), error);
@@ -101,7 +98,6 @@ std::filesystem::path find_game_dir(const std::string &program_location, const s
     return {};
 }
 
-// --language: a two-letter code or the console's own number (1 to 7); 0 for anything else
 unsigned language_number(const std::string &text) {
     static const char *const kCodes[] = {"ja", "en", "fr", "es", "de", "it", "nl", "pt"};
     for (unsigned n = 1; n < 8; ++n)
@@ -110,7 +106,6 @@ unsigned language_number(const std::string &text) {
     return n >= 1 && n <= 7 ? n : 0;
 }
 
-// The disc's serial from the name of its boot program (SCES_536.88 -> SCES-53688), or "" when the name is not one.
 std::string disc_serial(const std::string &path) {
     std::string name = path.substr(path.find_last_of("/\\:") + 1);
     name = name.substr(0, name.find(';'));
@@ -139,18 +134,12 @@ int usage() {
 }
 
 #ifdef _WIN32
-// On Windows ps2run is a window (GUI) program, so a double-click or a shortcut opens no console window. Such a program starts
-// with no stdout or stderr unless its parent handed it a pipe or a file. This gives the output back where there is one:
-//   - a stream the parent passed (a pipe, a file, NUL: port.sh, report.py, autotests.py, `> log.txt`) is used as it is;
-//   - otherwise the program joins the console of its parent (cmd, PowerShell, Windows Terminal), so the log shows there;
-//   - with no console either (double-click, shortcut, the app) the stream goes to NUL, so a write is harmless.
 bool has_std_handle(DWORD which) {
     const HANDLE h = GetStdHandle(which);
     return h && h != INVALID_HANDLE_VALUE && GetFileType(h) != FILE_TYPE_UNKNOWN;
 }
 
 void connect_stream(std::FILE *stream, DWORD which, bool console) {
-    // the C stream (printf, std::cerr) and the Windows handle (code that writes to it directly, like wgpu-native) both move
     const char *target = console ? "CONOUT$" : "NUL";
     if (!std::freopen(target, "wb", stream)) std::freopen("NUL", "wb", stream);
     const wchar_t *wide_target = console ? L"CONOUT$" : L"NUL";
@@ -161,13 +150,10 @@ void connect_stream(std::FILE *stream, DWORD which, bool console) {
 void connect_output() {
     const bool need_out = !has_std_handle(STD_OUTPUT_HANDLE), need_err = !has_std_handle(STD_ERROR_HANDLE);
     if (need_out || need_err) {
-        // joins the console of the parent; "access denied" means this process has a console already. No console at all
-        // (double-click, shortcut, a program without a window) fails here, and the missing streams go to NUL.
         const bool console = AttachConsole(ATTACH_PARENT_PROCESS) || GetLastError() == ERROR_ACCESS_DENIED;
         if (need_out) connect_stream(stdout, STD_OUTPUT_HANDLE, console);
         if (need_err) connect_stream(stderr, STD_ERROR_HANDLE, console);
     }
-    // binary, so a log line ends in LF like on Linux (a stream without a descriptor has none to set)
     for (std::FILE *stream : {stdout, stderr}) {
         const int fd = _fileno(stream);
         if (fd >= 0) _setmode(fd, _O_BINARY);
@@ -176,17 +162,10 @@ void connect_output() {
 #endif
 
 #ifdef PS2_WINDOW
-// While a window is open the runner's log (stderr) is kept in two more places: in memory (the last lines go into an F9 report) and
-// in a file, logs\ps2run_<date>_<time>.log next to the memory card (the newest 10 are kept). A program started by a double-click or a
-// shortcut has no console, so without the file nobody could read what it said before it crashed. The log still reaches the
-// original stderr (the console, a pipe, a file the parent passed, or nothing) as before and in the same order: stderr is pointed at
-// a pipe, and a thread passes what comes out of it on.
 class LogTee {
 public:
     ~LogTee() { stop(); }
 
-    // The log goes into `folder`; if no file can be made there (a folder that cannot be created or written), into a folder of the
-    // system's temporary files instead, and the first lines say so. The pipe and the thread start either way.
     bool start(const std::filesystem::path &folder) {
         if (active_) return true;
         std::error_code error;
@@ -213,19 +192,13 @@ public:
 #endif
             char stamp[32];
             std::strftime(stamp, sizeof stamp, "%Y-%m-%d_%H-%M-%S", &local);
-            // two runs that start in the same second must not share a file
             std::filesystem::path file = place / (std::string("ps2run_") + stamp + ".log");
             for (int n = 2; std::filesystem::exists(file, error) && n < 100; ++n) file = place / (std::string("ps2run_") + stamp + "_" + std::to_string(n) + ".log");
             path_ = ps2::os::utf8(file);
-            // "ab": every write goes to the end of the file, so a line written beside the copy thread (write_direct) is never written over
             file_ = ps2::os::open(path_, "ab");
         }
         int fds[2];
 #ifdef _WIN32
-        // The descriptor the stderr stream really writes to. It is 2 when the parent passed a stderr, but not when the program
-        // started with no standard handles: connect_output() then reopened the stream onto NUL, and the C runtime gave it a new
-        // descriptor (4, 5, ...) while 2 stayed unusable. Pointing only 2 at the pipe left fprintf(stderr) writing to NUL, so
-        // the log file stayed empty for every shortcut, app and double-click start.
         err_fd_ = _fileno(stderr);
         if (err_fd_ < 0) {
             std::freopen("NUL", "wb", stderr);
@@ -237,7 +210,7 @@ public:
         if (saved_ < 0) saved_ = _open("NUL", _O_WRONLY | _O_BINARY);
         if (_dup2(fds[1], err_fd_) != 0) return false;
         _setmode(err_fd_, _O_BINARY);
-        SetStdHandle(STD_ERROR_HANDLE, reinterpret_cast<HANDLE>(_get_osfhandle(err_fd_)));  // code that writes to the handle (wgpu-native) too
+        SetStdHandle(STD_ERROR_HANDLE, reinterpret_cast<HANDLE>(_get_osfhandle(err_fd_)));
 #else
         if (pipe(fds) != 0) return false;
         saved_ = dup(2);
@@ -246,7 +219,7 @@ public:
 #endif
         read_fd_ = fds[0];
         write_fd_ = fds[1];
-        homes_ = &ps2::os::home_names();  // read now, before a crash handler may need it (it must not allocate)
+        homes_ = &ps2::os::home_names();
         active_ = true;
         thread_ = std::thread([this] { pump(); });
         if (!file_) std::fprintf(stderr, "[log] no log file could be made in %s or in the temporary folder: this log is not written to disk\n", ps2::os::utf8(folder).c_str());
@@ -255,9 +228,6 @@ public:
         return true;
     }
 
-    // Like flush(), and when the copy thread has not got to the line in time (it is slow or stuck, for example while a virus scanner
-    // holds the file), `last` is appended to the log file from here, so a crash line is in the file even then. Used by the crash handlers.
-    // `last` is changed: the home folder in it becomes "~", as in the rest of the log.
     void flush_or_write(int wait_ms, char *last, std::size_t size) {
         if (!active_) return;
         if (flush(wait_ms)) return;
@@ -279,8 +249,6 @@ public:
 #endif
     }
 
-    // Everything written so far has been passed on and recorded when this returns (or wait_ms has passed). It takes no lock, so it
-    // is safe in a crash handler even when the thread that crashed was holding one.
     bool flush(int wait_ms) {
         if (!active_) return true;
         const std::uint64_t want = ++sent_;
@@ -289,7 +257,6 @@ public:
         return seen_.load() >= want;
     }
 
-    // stderr goes straight to where it went before; the file is closed. Safe to call twice.
     void stop() {
         if (!active_) return;
         flush(500);
@@ -330,7 +297,6 @@ public:
     }
 
 private:
-    // a line of its own that the reader takes out of the stream: it tells flush() that everything before it was handled
     static constexpr char kMarker[] = "\x1e<ps2run-log-flush>\x1e\n";
     static constexpr std::size_t kRingLines = 600, kHeadLines = 100;
     static constexpr std::size_t kFileLimit = 64u << 20;
@@ -369,16 +335,12 @@ private:
                 if (!part.empty()) take(part, false);
                 if (at == std::string_view::npos) break;
                 chunk.remove_prefix(at + sizeof kMarker - 1);
-                take({}, true);  // everything written before the flush is out, also an end held back by take()
+                take({}, true);
                 ++seen_;
             }
         }
     }
 
-    // The player's home folder becomes "~" in everything the copy passes on, writes to the file and keeps in memory (the F9 report
-    // takes its log from there): a log is posted in public, and C:\Users\<name>\... names the player (ps2/hide_home.hpp).
-    // The pipe may cut a home folder in two, so an end of a piece that may still become one is held back until
-    // the next piece decides it, or until a flush or the end of the pipe (`final`). A plain search, no regex: this runs for every piece.
     void take(std::string_view part, bool final) {
         if (held_.empty() && (!homes_ || homes_->count == 0)) {
             if (!part.empty()) record(part);
@@ -418,8 +380,8 @@ private:
     std::FILE *file_ = nullptr;
     std::string path_;
     const ps2::os::HomeNames *homes_ = nullptr;
-    std::string held_;  // the end of the last piece, held back by take()
-    char prev_ = 0;     // the last character take() looked at
+    std::string held_;
+    char prev_ = 0;
     std::thread thread_;
     std::mutex m_;
     std::atomic<std::uint64_t> sent_{0}, seen_{0};
@@ -432,9 +394,6 @@ private:
 LogTee g_log;
 #endif
 
-// After a crash the card is never written over the card file (the card in memory may be half of a save, or damaged): the newest
-// card, if it changed since the file was last written, goes to "<card>.crash.ps2" beside it. This saves it and puts the line about
-// it into `line` (snprintf only: no allocation, no stream lock), returning the line's length, 0 for none.
 int crash_card_line(char *line, std::size_t size) {
     const char *where = nullptr;
     int length = 0;
@@ -450,27 +409,13 @@ int crash_card_line(char *line, std::size_t size) {
 }
 
 #ifdef _WIN32
-// The memory card file is written when the game saves (50 frames after its last write) and again whenever the game ends. These
-// two cover the ways a Windows program can be ended from outside while it is running:
-//   - Ctrl+C, Ctrl+Break or closing the console window the program was started from (it is told, then given a few seconds):
-//     the card file is written, as when the window is closed (unless a card command is in the middle of a page right then);
-//   - a crash (an unhandled exception in the program itself): the newest card goes beside the card file, never over it
-//     (crash_card_line, from after_crash).
-// Both then let the system do what it would have done anyway: the program ends.
 BOOL WINAPI on_console_event(DWORD) {
     ps2::flush_memory_card(true);
     return FALSE;
 }
 #else
-// Linux and macOS: the memory card is not written inside the signal handler: almost nothing is safe there (an abort from a damaged heap
-// comes while the allocator's lock is held, and the first allocation would hang the program instead of ending it). A helper thread,
-// started with the handlers, waits on a pipe; after_crash wakes it with one byte (write() is safe in a handler) and waits up to two
-// seconds for it. After SIGHUP (the terminal was closed, as Ctrl+C) the helper writes the card file as usual; after a crash or an abort
-// it puts the newest card beside the card file, never over it (crash_card_line). SIGINT and SIGTERM are SDL's: it turns them into
-// "window closed". SIGKILL (the compositor's "not responding" window, `hyprctl kill`) cannot be caught; a run that ends with neither
-// "[ee] stopped after ..." nor a [crash] line has had one.
 int g_card_wake[2] = {-1, -1};
-std::atomic<int> g_card_done{0};  // lock-free, so the handler may read it
+std::atomic<int> g_card_done{0};
 
 void card_helper() {
     char what = 0;
@@ -498,9 +443,6 @@ void start_card_helper() {
 }
 #endif
 
-// What a crash does after host/crash.cpp has written its lines: the newest memory card is kept beside the card file
-// (a closed terminal writes the card file as usual), and the log copy gets everything; if the copy thread is stuck (or is the thread
-// that crashed), the report's lines go into the log file from here. Only file handles and fixed buffers: another thread may hold a lock.
 void after_crash([[maybe_unused]] bool crashed, [[maybe_unused]] const char *report, [[maybe_unused]] std::size_t size) {
     static char all[8192 + 640];
     std::size_t length = 0;
@@ -518,7 +460,7 @@ void after_crash([[maybe_unused]] bool crashed, [[maybe_unused]] const char *rep
             struct timespec pause = {0, 10 * 1000 * 1000};
             nanosleep(&pause, nullptr);
         }
-    const int card_length = 0;  // the helper wrote its line itself
+    const int card_length = 0;
     const char *card = "";
 #endif
 #ifdef PS2_WINDOW
@@ -536,8 +478,6 @@ void after_crash([[maybe_unused]] bool crashed, [[maybe_unused]] const char *rep
 
 }
 
-// Work done after the window opened and before the game runs: with a window it runs while the window goes on answering (window.cpp,
-// while_window_answers), else here as it is.
 static void while_window_open([[maybe_unused]] bool window, const std::function<void()> &work) {
 #ifdef PS2_WINDOW
     if (window) return while_window_answers(work);
@@ -545,9 +485,6 @@ static void while_window_open([[maybe_unused]] bool window, const std::function<
     work();
 }
 
-// One line about the machine for the log, next to the [gpu] lines: a tester's log then says which processor (and how many cores) the speed
-// was seen on. The name comes from CPUID on x86 (any system); the core count and the split into fast and small cores (an "efficiency
-// class" of Windows) from Windows' own list; elsewhere only the number of logical processors is known.
 static void log_machine() {
     std::string name = "unknown processor";
 #if defined(__x86_64__) || defined(__i386__)
@@ -592,22 +529,18 @@ static void log_machine() {
     std::fprintf(stderr, "[cpu] %s: %s\n", name.c_str(), detail);
 }
 
-// The log head says how the runner was started (log_start_lines below): the arguments and the PS2_* switches. A log is posted in public
-// by testers, and a path in it holds their folder names (C:\Users\<name>\...), so a path, or a value that holds one, is shortened to its
-// last part: `C:\Users\bob\games\gow2\disc.iso` is `disc.iso`, `games/gow2/` is `gow2`. A leading frame number stays
-// (`--save-state 100:C:\x\a.state` is `100:a.state`), and a last part that is the user's own account name is shown as `<user>`.
 static std::string short_path(const std::string &text) {
     const auto separator = [](char c) { return c == '/' || c == '\\'; };
     const auto first_separator = std::find_if(text.begin(), text.end(), separator);
-    if (first_separator == text.end()) return text;  // not a path: --frames, --widescreen, a number
-    std::size_t keep = 0;  // "100:" before a path
+    if (first_separator == text.end()) return text;
+    std::size_t keep = 0;
     while (keep < text.size() && text[keep] >= '0' && text[keep] <= '9') ++keep;
     keep = keep && keep < text.size() && text[keep] == ':' ? keep + 1 : 0;
     std::string rest = text.substr(keep);
-    while (rest.size() > 1 && separator(rest.back())) rest.pop_back();  // a folder written with a closing slash
+    while (rest.size() > 1 && separator(rest.back())) rest.pop_back();
     const auto cut = std::find_if(rest.rbegin(), rest.rend(), separator);
     std::string last = cut == rest.rend() ? rest : std::string(cut.base(), rest.end());
-    if (last.empty()) last = rest;  // "/" alone
+    if (last.empty()) last = rest;
     std::string user = ps2::os::env("USERNAME");
     if (user.empty()) user = ps2::os::env("USER");
     if (!user.empty() && user.size() == last.size() &&
@@ -616,14 +549,11 @@ static std::string short_path(const std::string &text) {
     return text.substr(0, keep) + last;
 }
 
-// Text for a log line: in quotes when it holds a blank or nothing at all, cut at 100 characters.
 static std::string for_log(std::string text) {
     if (text.size() > 100) text = text.substr(0, 100) + "...";
     return text.empty() || text.find_first_of(" \t") != std::string::npos ? "\"" + text + "\"" : text;
 }
 
-// The PS2_* variables that are set, by name, read from the environment in one pass (Windows: the block of the process, UTF-16 made UTF-8;
-// there the names are not case sensitive, so ps2_vu_check counts as it does for the code that reads it).
 static std::vector<std::pair<std::string, std::string>> ps2_environment() {
     std::vector<std::pair<std::string, std::string>> found;
     const auto add = [&found](const std::string &entry) {
@@ -651,20 +581,14 @@ static std::vector<std::pair<std::string, std::string>> ps2_environment() {
     return found;
 }
 
-// The switch file: switches.txt in the game's folder, next to keys.ini and the quick saves, holds PS2_* switches,
-// one `PS2_NAME=value` per line (host/switch_file.cpp reads it). A tester who types `set PS2_...` in a Command Prompt and then starts the
-// game from its shortcut never hands the switch over; a line in this file always reaches the runner. Applied once, before the log starts
-// and before anything reads a switch; a switch already set in the real environment wins over the file. What it did is said in the log
-// head (log_start_lines), from these lines.
 static std::vector<std::string> g_switch_lines;
 
 [[maybe_unused]] static void apply_switch_file() {
     std::filesystem::path file = ps2::os::path(ps2::quick_folder(switch_file::kName));
-    if (file.empty()) return;  // a runner without the quick keys has no game folder for it
+    if (file.empty()) return;
     std::string shown = switch_file::kName;
     std::error_code error;
     if (!std::filesystem::is_regular_file(file, error)) {
-        // Windows hides known extensions: a file Notepad saved as "switches.txt" with "Text documents" picked is switches.txt.txt
         std::filesystem::path doubled = file;
         doubled += ".txt";
         if (!std::filesystem::is_regular_file(doubled, error)) return;
@@ -693,10 +617,6 @@ static std::vector<std::string> g_switch_lines;
     if (!ignored.empty()) g_switch_lines.push_back("[switches] ignored in " + shown + ": " + ignored);
 }
 
-// The first lines of every log (window or headless) say how the runner was started: the arguments, which show the extras (--widescreen,
-// --patches <file>) and the disc, and the PS2_* switches that change what it does. Both are read once, here, before anything changes
-// the environment (the runner sets PS2_VU_RECORD and PS2_WINDOW_TITLE itself later; those are not the user's). Paths are shortened
-// (short_path) so the lines can be posted as they are. Nothing here runs per frame.
 static void log_start_lines(int argc, char **argv) {
     std::string line;
     for (int i = 0; i < argc; ++i) line += (i ? " " : "") + for_log(short_path(argv[i]));
@@ -708,15 +628,11 @@ static void log_start_lines(int argc, char **argv) {
     else std::fprintf(stderr, "[env] PS2_ variables set: %s\n", line.c_str());
 }
 
-// The window run's threads without a window (PS2_THREADS=1): this thread draws, one runs the vector units, one is the emulation.
-// The emulation waits for the drawing as in a window (post_present lets it run two pictures ahead), nothing is shown.
-// --frames-dir works too: the pictures are read back here, on the drawing side, at the same frames as in a run with one thread, under the
-// same names (a picture that cannot be shown, such as one while the display is off, is skipped).
 static int run_threads_headless(const std::function<int()> &emulate) {
     ps2::init_graphics();
     ps2::g_options.on_vblank = [] { ps2::post_present(); };
     const std::string pictures = ps2::g_options.frames_dir;
-    ps2::g_options.frames_dir.clear();  // the emulation thread must not read the picture back itself
+    ps2::g_options.frames_dir.clear();
     ps2::g_options.sync_pictures = true;
     ps2::start_render_thread();
     if (!std::getenv("PS2_NO_VU_THREAD")) {
@@ -753,7 +669,6 @@ static int run_threads_headless(const std::function<int()> &emulate) {
     std::_Exit(result);
 }
 
-// What this program was compiled for, read by host/cpu_check.cpp before anything else runs. Plain constants: nothing to execute.
 extern "C" const int ps2run_compiled_for_avx2, ps2run_compiled_for_fma;
 #ifdef __AVX2__
 const int ps2run_compiled_for_avx2 = 1;
@@ -767,7 +682,6 @@ const int ps2run_compiled_for_fma = 0;
 #endif
 
 int main(int argc, char **argv) {
-    // first: what can go wrong from here on is reported (crash::install), and this thread keeps stack for the report
 #ifdef _WIN32
     ps2::host::reserve_crash_stack();
 #endif
@@ -777,13 +691,11 @@ int main(int argc, char **argv) {
 #endif
     ps2::crash::enter_thread(ps2::crash::Thread::Main);
 #ifdef PS2_GS_PCSX2
-    ps2::gs::offer(ps2::gs::pcsx2::backend());  // PS2_GS=pcsx2 takes it
+    ps2::gs::offer(ps2::gs::pcsx2::backend());
 #endif
 #ifdef _WIN32
-    // The runtime uses short SDL/condition-variable waits; request 1 ms timer granularity for Windows pacing.
     timeBeginPeriod(1);
     connect_output();
-    // argv is in the ANSI code page and loses every character outside it: take the UTF-16 command line and use it as UTF-8
     std::vector<std::string> utf8_args;
     std::vector<char *> utf8_argv;
     int wide_argc = 0;
@@ -796,14 +708,10 @@ int main(int argc, char **argv) {
         argv = utf8_argv.data();
     }
 #endif
-    // A game packed into this very file (tools/ps2_disc_toolkit bundle) starts with no program: the disc comes from
-    // the file itself and the saves go beside it. Any option after the name still works (--frames, --window, ...).
     ps2::disc::SelfBundleInfo bundle_info;
     const bool use_self_bundle = (argc < 2 || argv[1][0] == '-') && ps2::disc::detect_self_bundle(&bundle_info);
     if ((argc < 2 || argv[1][0] == '-') && !use_self_bundle && !ps2::disc::bundle_problem().empty()) {
-        // A game too big for one Windows program file comes as the program plus a data file beside it; that file is missing or
-        // damaged. Said in plain words (a box on a double-click, where no console shows).
-        const std::string problem = ps2::disc::bundle_problem();  // already in the log ([disc-bundle] ...)
+        const std::string problem = ps2::disc::bundle_problem();
 #ifdef _WIN32
         if (argc < 2) {
             const std::wstring text = ps2::os::path(problem).wstring();
@@ -825,9 +733,6 @@ int main(int argc, char **argv) {
     }
     std::vector<std::uint8_t> disc_elf;
 #ifdef PS2_WINDOW
-    // The log copy starts before anything else that can fail (the arguments, the window, the translation set-up, the disc), so
-    // whatever ends the run later leaves a log file behind: the app points a player at it ("Logs are not being created", public
-    // issue 42). Only the arguments that say where it goes are read here; main reads them all again below.
     {
         bool window_run = false;
         bool has_max_frames = false;
@@ -841,35 +746,24 @@ int main(int argc, char **argv) {
             else if (a == "--disc" && i + 1 < argc) early_disc = argv[++i];
             else if (a == "--game-dir" && i + 1 < argc) early_game_dir = argv[++i];
         }
-        // A packed game started without --frames plays in a window (below), so it keeps a log file like one: a double-click leaves one
-        // in saves/logs (contributed with the single-file pack)
         if (use_self_bundle && !has_max_frames) window_run = true;
         if (!from_disc) ps2::g_options.program_path = argv[1];
-        // The log goes where the quick saves go (the memory card's folder, else the game folder), so the game folder must be known
-        // by now, as it is later. An image-only start has no program path yet: its folder stands in for it, as below.
         ps2::g_options.game_dir = use_self_bundle ? ps2::g_options.quick_dir
                                                   : ps2::os::utf8(find_game_dir(from_disc ? early_disc : argv[1], early_disc, early_game_dir).lexically_normal());
-        // the switches of switches.txt (that folder is known now), before any switch is read: the log copy's own two come next
         apply_switch_file();
-        // PS2_CRASH_TEST=<thread>:<kind>[:<frame>]: a failure on purpose to look at the crash lines, off unless set (ps2/crash.hpp). Read
-        // after the switch file, so the file can hold it too, and before the log copy starts: its thread ("tee") checks the plan at once.
         ps2::crash::test_parse(ps2::os::env("PS2_CRASH_TEST").c_str());
-        // PS2_LOG_COPY=1 (a test aid): a headless run keeps the log copy too, so the log file can be tested without a window
         if (ps2::os::env("PS2_LOG_COPY") == "1") window_run = true;
-        // PS2_NO_LOG_COPY=1 leaves the log alone (no memory copy, no file): the way back if the pipe is ever in the way
         if (window_run && ps2::os::env("PS2_NO_LOG_COPY").empty() && g_log.start(ps2::os::path(ps2::quick_folder("logs")))) {
             ps2::g_options.recent_log = [](std::size_t lines) { return g_log.tail(lines); };
             ps2::g_options.first_log = [](std::size_t lines) { return g_log.head(lines); };
             ps2::g_options.on_exit = [] { g_log.stop(); };
-            ps2::os::at_exit([] { g_log.stop(); });  // the window run that returns from main
+            ps2::os::at_exit([] { g_log.stop(); });
         }
     }
 #else
-    ps2::crash::test_parse(ps2::os::env("PS2_CRASH_TEST").c_str());  // as in the block above, a runner without a window
+    ps2::crash::test_parse(ps2::os::env("PS2_CRASH_TEST").c_str());
 #endif
-    log_start_lines(argc, argv);  // the first lines of the log: the arguments and the PS2_* switches
-    // the switches the runtime tests as plain flags, now that switches.txt is in the environment (a global filled when the program loads
-    // would miss the file's switches); after the log's first lines, so the [interp] line lands in the log copy too
+    log_start_lines(argc, argv);
     ps2::read_switches();
     ps2::crash::test_here("main");
 #ifdef _WIN32
@@ -889,7 +783,6 @@ int main(int argc, char **argv) {
     std::uint16_t netplay_port = 28960;
     bool netplay_port_set = false;
     std::uint32_t netplay_rollback = 8;
-    // Hosts advertise automatically. This flag only extends the no-player waiting period to three hours.
     bool netplay_lobby_advertise = false;
     std::string netplay_game_id;
     ps2::g_options.disc_program = from_disc;
@@ -917,7 +810,6 @@ int main(int argc, char **argv) {
         else if (a == "--trace-syscalls") ps2::g_options.trace_syscalls = true;
         else if (a == "--widescreen") ps2::g_options.widescreen = true;
         else if (a == "--language" && i + 1 < argc) {
-            // the language the console is set to, which multi-language discs (Urban Reign PAL: en fr de es it) show their text in
             ps2::g_options.language = language_number(argv[++i]);
             if (!ps2::g_options.language) return usage();
         }
@@ -983,7 +875,6 @@ int main(int argc, char **argv) {
         else if (a == "--quick-dir" && i + 1 < argc) ps2::g_options.quick_dir = argv[++i];
         else return usage();
     }
-    // A 16:9 picture that comes with a patch list but with no words of its own to switch is built into the game (Options::widescreen_built).
     if (netplay_host && !netplay_connect.empty()) {
         std::fprintf(stderr, "[netplay] choose either --netplay-host or --netplay-connect, not both\n");
         return usage();
@@ -1013,7 +904,6 @@ int main(int argc, char **argv) {
             std::fprintf(stderr, "[netplay] --record, --replay, scripted input, and --save-state cannot be combined with netplay\n");
             return usage();
         }
-        // --netplay-connect accepts host or host:port; an explicit --netplay-port overrides the address suffix.
         const std::size_t colon = netplay_connect.rfind(':');
         if (colon != std::string::npos && colon + 1 < netplay_connect.size()) {
             const std::string port_text = netplay_connect.substr(colon + 1);
@@ -1033,7 +923,7 @@ int main(int argc, char **argv) {
     ps2::g_options.widescreen_built = ps2::g_options.widescreen && patches_given && ps2::g_options.wide_patches.empty();
     if (ps2::g_options.widescreen_built) std::fprintf(stderr, "[wide] the 16:9 picture comes with this game's patches: the widescreen switch is off\n");
 #ifdef PS2_WINDOW
-    if (use_self_bundle && !window && ps2::g_options.max_frames == 0) window = true;  // a double-click plays
+    if (use_self_bundle && !window && ps2::g_options.max_frames == 0) window = true;
 #endif
     std::sort(ps2::g_options.frame_capture_frames.begin(), ps2::g_options.frame_capture_frames.end());
     ps2::g_options.frame_capture_frames.erase(
@@ -1053,7 +943,6 @@ int main(int argc, char **argv) {
             return 1;
         }
         args[0] = program;
-        // A location anchor for caches/reports; this path is never opened for disc boot.
         std::string name = program;
         std::replace(name.begin(), name.end(), '\\', '/');
         name = name.substr(name.find_last_of("/:") + 1);
@@ -1075,8 +964,6 @@ int main(int argc, char **argv) {
     }
     ps2::g_options.netplay_game_id = netplay_game_id;
 
-    // The image can be on another drive, and a portable runner need not be in the build tree. --game-dir names the folder
-    // port.sh made independently of both paths. Otherwise keep looking around the ELF, then beside the image, as before.
     std::error_code error;
     const std::filesystem::path program_file = std::filesystem::absolute(ps2::os::path(program_location), error);
     std::filesystem::path game_dir;
@@ -1087,7 +974,7 @@ int main(int argc, char **argv) {
             return 1;
         }
     } else if (use_self_bundle) {
-        game_dir = ps2::os::path(ps2::g_options.quick_dir);  // the saves folder beside the packed file, else the user's data folder
+        game_dir = ps2::os::path(ps2::g_options.quick_dir);
     } else {
         game_dir = find_game_dir(program_location, ps2::g_options.disc_path, {});
     }
@@ -1139,12 +1026,8 @@ int main(int argc, char **argv) {
             wide_argv.reserve(wide_storage.size() + 1);
             for (const std::wstring &arg : wide_storage) wide_argv.push_back(arg.c_str());
             wide_argv.push_back(nullptr);
-            // The process image is about to be replaced. Stop the log tee while its pump thread is still
-            // alive so the new runner does not inherit a pipe whose reader thread has disappeared.
             g_log.stop();
             std::fflush(nullptr);
-            // Windows cannot replace a process: _wexecv starts a new one and ends this one, so the process ID
-            // changes, and a launcher that waits for the old one (Steam) sees the game end. It returns only on error.
             _wexecv(executable.c_str(), wide_argv.data());
             why = "Windows could not restart the netplay runner in-place: " + std::string(std::strerror(errno));
             g_log.start(ps2::os::path(ps2::quick_folder("logs")));
@@ -1154,17 +1037,9 @@ int main(int argc, char **argv) {
             native_argv.reserve(child_args.size() + 1);
             for (std::string &arg : child_args) native_argv.push_back(arg.data());
             native_argv.push_back(nullptr);
-            // The process image is about to be replaced. Stop the log tee while its pump thread is still
-            // alive so the new runner does not inherit a pipe whose reader thread has disappeared.
             g_log.stop();
             std::fflush(nullptr);
-            // Steam Deck/Steam tracks the initially launched process. posix_spawn followed by
-            // halting this process makes Steam believe the game has exited, and it can kill the
-            // child runner. execv atomically replaces this process, keeping the same PID and
-            // process group while starting from the original boot arguments.
 #if defined(__linux__)
-            // Resolve the symlink to the real path, rather than exec'ing /proc/self/exe directly:
-            // packaged builds can rely on $ORIGIN for their adjacent shared libraries.
             std::error_code executable_error;
             const std::filesystem::path runner_executable = std::filesystem::read_symlink("/proc/self/exe", executable_error);
             if (!executable_error && !runner_executable.empty())
@@ -1181,11 +1056,6 @@ int main(int argc, char **argv) {
         };
     }
 #endif
-    // Playing records the vector programs that are not compiled into this build into the vu1 and vu0 folders of the game that
-    // port.sh made, games/<name>/{vu1,vu0}, so `port.sh <name> <image> --no-explore` can compile them afterwards (docs/gow2.md,
-    // docs/vu0-native.md). Without that, a game is slow wherever the exploring runs did not go: unknown programs run in the
-    // interpreter. A PS2_VU_RECORD or PS2_VU0_RECORD the user set wins, each on its own. This runs before anything reads the
-    // variables (the vector unit code reads them on its first program, long after main).
     if (window) {
         for (int unit : {1, 0}) {
             const char *setting = unit ? "PS2_VU_RECORD" : "PS2_VU0_RECORD";
@@ -1195,9 +1065,6 @@ int main(int argc, char **argv) {
                 std::fprintf(stderr, "[vu%d] recording vector programs that are not compiled yet into %s\n", unit, ps2::os::env(setting).c_str());
         }
     }
-    // A window run with no --memcard has no card in slot 1, so the game cannot save and says so in its own words. The line
-    // port.sh prints at the end did not name a card, and a tester who started a game that way thought memory cards were
-    // broken (issue #129). Say it once at the start, with the card the app uses for this game (games/<name>/<name>.ps2).
     if (window && ps2::g_options.memcard_path.empty()) {
         if (game_dir.empty())
             std::fprintf(stderr, "[mc] no memory card in slot 1, so the game cannot save: start it with --memcard <file>.ps2 (a new file is made)\n");
@@ -1206,10 +1073,10 @@ int main(int argc, char **argv) {
                          ps2::os::utf8((game_dir / (ps2::os::utf8(game_dir.filename()) + ".ps2")).lexically_normal()).c_str());
     }
 #ifdef PS2_GS_PCSX2
-    {   // PCSX2's renderer looks up the picture fixes for this game by its serial (a game packed into one file: the disc's program has it)
+    {
         std::string serial = disc_serial(program_location);
         if (serial.empty()) serial = disc_serial(program);
-        if (serial.empty()) {  // started with another program of the disc (Gran Turismo 4's core.elf): the disc names its boot program
+        if (serial.empty()) {
             std::string boot, why;
             std::vector<std::uint8_t> elf;
             const bool open = ps2::disc::is_open() || (!ps2::g_options.disc_path.empty() && ps2::disc::open(ps2::g_options.disc_path));
@@ -1218,27 +1085,20 @@ int main(int argc, char **argv) {
         ps2::gs::pcsx2::set_game(serial, 0, "");
     }
 #endif
-    // The window says which game runs: PS2_WINDOW_TITLE when a launcher sets it, else the disc's serial.
     if (window && ps2::os::env("PS2_WINDOW_TITLE").empty())
         if (const std::string serial = disc_serial(program_location); !serial.empty()) ps2::os::set_env("PS2_WINDOW_TITLE", serial);
     if (window && !open_window(fullscreen)) return 1;
-    if (window) ps2::crash::enter_thread(ps2::crash::Thread::Gpu);  // this thread shows the pictures from now on
+    if (window) ps2::crash::enter_thread(ps2::crash::Thread::Gpu);
 #endif
-    // Vector programs the build does not know are compiled in the background while the game runs (docs/vu-live.md). On in a window,
-    // off in headless runs unless PS2_VU_LIVE asks: PS2_VU_LIVE=1 (or a folder for the compiled libraries), PS2_VU_LIVE=0 switches it off.
-    // The libraries go next to the game: the game folder that port.sh made (the one with the vu1 folder), else the program's own folder.
     {
         const std::string setting = ps2::os::env("PS2_VU_LIVE");
         if (setting != "0" && setting != "off" && (window || !setting.empty() || use_self_bundle)) {
             std::string cache = setting == "1" || setting == "on" ? std::string() : setting;
-            if (cache.empty() && use_self_bundle) cache = ps2::disc::ensure_bundle_live_cache("vu1-live");  // libraries packed with the game
+            if (cache.empty() && use_self_bundle) cache = ps2::disc::ensure_bundle_live_cache("vu1-live");
             if (cache.empty()) cache = ps2::os::utf8(data_dir / "vu1-live");
             while_window_open(window, [&] { ps2::vu::live::start(cache); });
         }
     }
-    // Hot IOP blocks (e.g. sound drivers) are compiled to native code in the background while the game runs.
-    // On in a window, off in headless runs unless PS2_IOP_LIVE asks: PS2_IOP_LIVE=1 (or a cache folder), PS2_IOP_LIVE=0 turns it off.
-    // Without a compiler on the PC, and until the blocks are compiled, the interpreter runs them.
     {
         const std::string setting = ps2::os::env("PS2_IOP_LIVE");
         if (setting != "0" && setting != "off" && (window || !setting.empty() || use_self_bundle)) {
@@ -1250,19 +1110,14 @@ int main(int argc, char **argv) {
     }
     register_generated_code();
     register_generated_vu();
-    // Live EE translation runs new x86-64 blocks while a worker compiles the library.
-    // On in a window, off in headless runs unless PS2_EE_LIVE asks (a headless run is how
-    // port.sh explores, and it wants the stop): PS2_EE_LIVE=1 (or a folder for the compiled libraries), PS2_EE_LIVE=0 switches it off.
-    // The libraries go next to the game like the vector programs'; entries.txt and overlays\ of the game folder get what was found.
     {
         const std::string setting = ps2::os::env("PS2_EE_LIVE");
         if (setting != "0" && setting != "off" && (window || !setting.empty() || use_self_bundle)) {
             std::string cache = setting.empty() || setting == "1" || setting == "on" ? ps2::os::utf8(data_dir / "ee-live") : setting;
             if (use_self_bundle && (setting.empty() || setting == "1" || setting == "on")) {
-                const std::string packed = ps2::disc::ensure_bundle_live_cache("ee-live");  // libraries packed with the game
+                const std::string packed = ps2::disc::ensure_bundle_live_cache("ee-live");
                 if (!packed.empty()) cache = packed;
             }
-            // A packed game has no game folder: nothing to write entries.txt and overlays into
             while_window_open(window, [&] {
                 if (use_self_bundle) ps2::ee::live::start(disc_elf, cache, std::string());
                 else if (from_disc) ps2::ee::live::start(disc_elf, cache, ps2::os::utf8(game_dir));
@@ -1271,7 +1126,7 @@ int main(int argc, char **argv) {
         }
     }
     const auto emulate = [&]() -> int {
-        ps2::crash::enter_thread(ps2::crash::Thread::Game);  // the emulation thread (named again in ps2::run, the same name)
+        ps2::crash::enter_thread(ps2::crash::Thread::Game);
         ps2::crash::test_here("emu");
         std::uint32_t entry = 0;
         const bool loaded = from_disc ? ps2::load_elf(disc_elf, entry) : ps2::load_elf(program, entry);
@@ -1279,10 +1134,9 @@ int main(int argc, char **argv) {
             std::fprintf(stderr, "cannot load %s\n", program.c_str());
             return 1;
         }
-        // Segments are in EE RAM and live analysis owns its ELF bytes; release the host boot buffer.
         std::vector<std::uint8_t>().swap(disc_elf);
         ps2::boot(entry, args);
-        if (load_path == "newest") {  // the newest quick save (F5) of this game
+        if (load_path == "newest") {
             load_path = ps2::quick_newest_state();
             if (load_path.empty()) std::fprintf(stderr, "[state] there is no quick save yet: starting from the beginning\n");
         }
@@ -1346,7 +1200,6 @@ int main(int argc, char **argv) {
             std::fprintf(stderr, "[netplay] you are player %d\n", ps2::g_options.netplay_player);
         }
 #endif
-        // Recording and replay are mutually exclusive with rollback netplay: frame input is exchanged live instead.
         const bool replaying = !ps2::g_options.replay_path.empty();
         ps2::g_options.auto_record = !netplay_requested && window && !no_record && !replaying && ps2::os::env("PS2_RECORD") != "0";
         if (replaying) {
@@ -1367,13 +1220,12 @@ int main(int argc, char **argv) {
         if (ps2::replay_active()) return ps2::replay_status();
         return result;
 #else
-        // run() ends however the game ends: the window was closed, --frames was reached, the program quit or stopped (halt)
         const int result = ps2::run();
         ps2::g_options.netplay_frame = {};
         ps2::g_options.netplay_confirm = {};
         ps2::g_options.netplay_check = {};
-        ps2::flush_memory_card();  // a save in the last 50 frames is not written by the usual timer yet
-        if (ps2::replay_active()) return ps2::replay_status();  // 0 same to the end, 3 another way, 4 the game ended early, 5 wrong start
+        ps2::flush_memory_card();
+        if (ps2::replay_active()) return ps2::replay_status();
         return result;
 #endif
     };
@@ -1383,17 +1235,14 @@ int main(int argc, char **argv) {
         return ps2::os::end_of_run(run_window(emulate));
     }
 #endif
-    // PS2_THREADS=1: a headless run with the three threads of a window run (emulation, vector units, drawing) so that replays and
-    // tests can cover the path a player's window takes (docs/sh2.md).
     if (!ps2::g_options.run_ahead && ps2::os::env("PS2_THREADS") == "1") {
         log_machine();
         return run_threads_headless(emulate);
     }
     const int result = emulate();
 #ifdef PS2_GS_PCSX2
-    ps2::gs::close_backend();  // PCSX2's renderer lets go of its device before the live translations are stopped
+    ps2::gs::close_backend();
 #endif
-    // Short, headless cache tests need the completed library on disk after gameplay ends.
     if (ps2::os::env("PS2_EE_LIVE_DRAIN") == "1") ps2::ee::live::drain_misses();
     return ps2::os::end_of_run(result);
 }

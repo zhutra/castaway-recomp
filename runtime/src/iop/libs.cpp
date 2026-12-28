@@ -18,11 +18,8 @@
 #include <set>
 #include <vector>
 
-// Guest pointers and sizes that reach past the end of a memory. Real games never pass such values; a bad call or a damaged module
-// may. These helpers are shared by the IOP's files (sif.cpp, io.cpp, cdvd.cpp, cdvdfsv.cpp, spu2.cpp declare them where they use them).
 namespace ps2::iop {
 
-// The first few are said with what was done about them, so a game that does it in a loop does not flood the log.
 void bad_span(const char *what, std::uint32_t address, std::uint64_t size, const char *outcome) {
     if (snapshot::speculating()) return;
     static std::atomic<unsigned> said{0};
@@ -36,8 +33,6 @@ namespace {
 bool ram_fits(std::uint32_t a, std::uint64_t n) { return (phys(a) & (kRamSize - 1)) + n <= kRamSize; }
 }
 
-// Writes n bytes into IOP memory at the masked address: one memcpy as before when they fit, else byte by byte round the 2 MiB
-// (the RAM is mirrored), so a string or a block near the end never lands past g_ram.
 void put_ram(const char *what, std::uint32_t dst, const void *data, std::size_t n) {
     if (ram_fits(dst, n)) { std::memcpy(ram_ptr(dst), data, n); return; }
     bad_span(what, dst, n, "written round to the start");
@@ -45,7 +40,6 @@ void put_ram(const char *what, std::uint32_t dst, const void *data, std::size_t 
     for (std::size_t i = 0; i < n; ++i) *ram_ptr(dst + static_cast<std::uint32_t>(i)) = bytes[i];
 }
 
-// The same for a fill. More than the whole memory is cut to 2 MiB (after one round every byte has the value anyway).
 void fill_ram(const char *what, std::uint32_t dst, std::uint8_t value, std::uint64_t n) {
     if (ram_fits(dst, n)) { std::memset(ram_ptr(dst), value, static_cast<std::size_t>(n)); return; }
     bad_span(what, dst, n, "written round to the start");
@@ -59,9 +53,6 @@ namespace ps2::iop::kernel {
 
 namespace {
 
-// What the console's kernel spends between a DelayThread's time being up and the thread running again (see DelayThread below):
-// about 40 us of IOP time. An estimate, not a measurement. Suikoden V's wait ends with anything above a few microseconds; the
-// larger the value, the sooner.
 constexpr std::uint64_t kDelayWakeCycles = 1500;
 
 constexpr int kErrorUnknownThread = -407;
@@ -118,7 +109,6 @@ std::string format(Cpu &c, std::uint32_t fmt_address, int first) {
     return out;
 }
 
-// PS2_TTY_FRAME=1 writes the frame number in front of every line the IOP modules print, to find out when in the game they speak.
 void print(const std::string &text) {
     if (snapshot::speculating()) return;
     static std::string line;
@@ -126,7 +116,6 @@ void print(const std::string &text) {
     for (char ch : text) {
         if (ch == '\n') {
             if (with_frame) std::fprintf(stderr, "[iop-tty f%llu] %s\n", static_cast<unsigned long long>(ps2::frames_run()), line.c_str());
-            // a line said over and over is folded; with the frame numbers asked for, every one is printed
             else ps2::iop_tty_fold().line(line, [](const std::string &s) { std::fprintf(stderr, "[iop-tty] %s\n", s.c_str()); });
             line.clear();
         } else if (ch != '\r') {
@@ -271,23 +260,16 @@ std::uint64_t timer_cycles(const HardTimer &t, std::uint32_t ticks) {
 
 void arm_hard_timer(std::uint32_t id);
 
-// A hardware timer a game sets up with the low-level calls (AllocHardTimer, SetTimerCompare, SetTimerMode, then an interrupt handler
-// on the timer's line) counts at once and raises its interrupt when the counter reaches the compare value (mode bit 4), again and
-// again with the repeat bit (bit 6). Lines: the 16-bit timers use 4 to 6, the 32-bit ones 14 to 16 (the IOP's root counters).
-// The call numbers and mode bits are those of ps2sdk's timrman (iop/kernel/include/timrman.h, AFL-2.0); Zone of the Enders' IOP_MAIN.IRX
-// uses a 5 ms timer this way (compare 0x2D000, mode 0x158) to wake its worker thread.
 struct IrqTimer {
     std::uint32_t compare = 0, mode = 0, source = 1, prescale = 1, line = 14;
     std::uint64_t generation = 0;
 };
 std::map<std::uint32_t, IrqTimer> g_irq_timers;
-// The "compare value reached" flag (0x800) of the timers' mode register, which GetTimerStatus returns and clears. Kept apart from
-// IrqTimer so that struct, and with it the save-state layout, stays as it was; a flag that was set at the moment of a save is lost.
 std::map<std::uint32_t, std::uint32_t> g_irq_timer_reached;
 std::uint32_t g_irq_timers_16 = 0, g_irq_timers_32 = 0;
 
 std::uint64_t irq_timer_tick(const IrqTimer &t) { return (t.source & 4u) ? 2343u : std::max<std::uint32_t>(t.prescale, 1u); }
-std::uint64_t irq_timer_range(const IrqTimer &t) { return t.line < 14 ? 1ull << 16 : 1ull << 32; }  // lines 4 to 6: the 16-bit counters
+std::uint64_t irq_timer_range(const IrqTimer &t) { return t.line < 14 ? 1ull << 16 : 1ull << 32; }
 Job irq_timer_job(std::uint32_t id, const IrqTimer &t) {
     return Job{kJobHardTimer, id | 0x80000000u, static_cast<std::uint32_t>(t.generation), static_cast<std::uint32_t>(t.generation >> 32)};
 }
@@ -299,18 +281,15 @@ void arm_irq_timer(std::uint32_t id) {
     schedule(now() + static_cast<std::uint64_t>(t.compare) * irq_timer_tick(t), irq_timer_job(id, t));
 }
 
-// The counter of a timer set up with SetTimerMode: it starts at 0 with the mode, goes back to 0 at the compare value when mode bit 3 is
-// set, else when its 16 or 32 bits are full (ps2sdk timrman.c GetTimerCounter reads the register; PCSX2 IopCounters.cpp).
 std::uint32_t irq_timer_counter(std::uint32_t id, const IrqTimer &t) {
     const std::uint64_t clock = clock_now(), range = irq_timer_range(t), compare = t.compare & (range - 1);
     const std::uint64_t start = g_hard_timer_start.try_emplace(id, clock).first->second;
     return static_cast<std::uint32_t>((clock - start) / irq_timer_tick(t) % ((t.mode & 8u) && compare ? compare : range));
 }
 
-// SetTimerCounter: the counter goes on from `count`, so an interrupt that has not come yet comes when the compare value is reached from there.
 void set_irq_timer_counter(std::uint32_t id, IrqTimer &t, std::uint32_t value) {
     const std::uint64_t range = irq_timer_range(t), count = value & (range - 1);
-    g_hard_timer_start[id] = clock_now() - count * irq_timer_tick(t);  // may lie before 0: the difference is what counts
+    g_hard_timer_start[id] = clock_now() - count * irq_timer_tick(t);
     if (!cancel(irq_timer_job(id, t))) return;
     const std::uint64_t left = t.compare > count ? t.compare - count : range - count + t.compare;
     schedule(now() + left * irq_timer_tick(t), irq_timer_job(id, t));
@@ -320,7 +299,7 @@ void fire_irq_timer(std::uint32_t id, std::uint64_t generation) {
     const auto it = g_irq_timers.find(id);
     if (it == g_irq_timers.end() || it->second.generation != generation) return;
     g_irq_timer_reached[id] |= 0x800u;
-    if ((it->second.mode & 8u) && !g_hard_timers.count(id)) g_hard_timer_start[id] = now();  // back to 0: counter and interrupt stay in step
+    if ((it->second.mode & 8u) && !g_hard_timers.count(id)) g_hard_timer_start[id] = now();
     hw::raise_interrupt(it->second.line);
     if (it->second.mode & 0x40u) arm_irq_timer(id);
 }
@@ -361,8 +340,6 @@ void arm_hard_timer(std::uint32_t id) {
     schedule(now() + timer_cycles(t, t.compare), Job{kJobHardTimer, id, static_cast<std::uint32_t>(generation), static_cast<std::uint32_t>(generation >> 32)});
 }
 
-// The time an alarm is set for travels in its job (c, d), so that the next one can count from it and not from when the handler got its turn
-// (ps2sdk thcommon.c, timer_handler: target += ret, AFL-2.0). A state of an older build has 0 there: that alarm counts from now, once.
 void schedule_alarm(std::uint64_t at, std::uint64_t key) {
     schedule(at, Job{kJobAlarm, static_cast<std::uint32_t>(key), static_cast<std::uint32_t>(key >> 32), static_cast<std::uint32_t>(at), static_cast<std::uint32_t>(at >> 32)});
 }
@@ -409,8 +386,6 @@ void install_loadcore() {
         const std::uint32_t table = arg(c, 0);
         char raw[9] = {};
         std::memcpy(raw, ram_ptr(table + 12), 8);
-        // KE_LIBRARY_FOUND (-200) when the same library (same or newer version) is already resident:
-        // prevents a second LIBSD.IRX from replacing the first and hijacking its DMA4/DMA7 handlers.
         c.r[2] = register_library(raw, table) ? 0u : static_cast<std::uint32_t>(-200);
     });
     def("loadcore", 7, "ReleaseLibraryEntries", [](Cpu &c) {
@@ -454,13 +429,6 @@ void install_intrman() {
     def("intrman", 23, "QueryIntrContext", [](Cpu &c) { c.r[2] = in_interrupt() ? 1u : 0u; });
 }
 
-// thbase, the IOP thread manager. The export numbers and names are those of ps2sdk's thread manager
-// (iop/system/threadman/src/exports.tab, AFL-2.0): 3 GetThreadmanData, 4 CreateThread ... 41 GetSystemStatusFlag, and from export
-// version 1.2 on (iop/system/threadman/include/xthbase.h) 42 GetThreadCurrentPriority, 43 GetSystemTimeLow, 44 ReferSystemStatus,
-// 45 ReferThreadRunStatus, 46 GetThreadStackFreeSize, 47 GetThreadmanIdList. Argument layouts, constants and error codes come from
-// ps2sdk's thbase.h, xthbase.h, kerr.h and thbase.c; where ps2sdk only has a stub or keeps no such statistics, the comment says so.
-
-// The wait types of ps2sdk thbase.h (TSW_*) for the wait kinds of this kernel.
 int sdk_wait_type(WaitKind kind) {
     switch (kind) {
     case kWaitNone: return 0;
@@ -471,12 +439,10 @@ int sdk_wait_type(WaitKind kind) {
     case kWaitMbx: return 5;
     case kWaitVpl: return 6;
     case kWaitFpl: return 7;
-    default: return 1;  // the waits this kernel uses inside its own libraries (vblank, SIF RPC): a sleep as far as a game can tell
+    default: return 1;
     }
 }
 
-// Semaphores, message boxes and pools made with SA_THPRI (bit 0) keep their waiting threads in the order of their priorities, equals as they
-// came; the others in the order they came (ps2sdk threadman, thcommon.c, waitlist_insert, AFL-2.0). Event flags have no such order.
 int waiter_id(int id) { return id; }
 int waiter_id(const VplWaiter &w) { return w.thread; }
 
@@ -491,7 +457,6 @@ void join_waiters(std::deque<Waiter> &waiters, std::uint32_t attr, const Waiter 
     waiters.insert(at, w);
 }
 
-// a waiting thread got another priority: its place in such a list is a new one
 void rejoin_waiters(const Thread &t) {
     const auto move = [&t](auto &objects) {
         const auto it = objects.find(t.wait_id);
@@ -511,9 +476,6 @@ void rejoin_waiters(const Thread &t) {
 
 bool waiting(const Thread &t) { return t.status == kWait || t.status == kWaitSuspend; }
 
-// Takes a thread whose wait is ended from outside (terminated, deleted, released) out of every list it can stand in, and drops the end
-// of its delay: ps2sdk's threadman does the same in TerminateThread and ReleaseWaitThread (thbase.c, AFL-2.0). A thread left in a list got
-// the next signal, message or free block, and the thread that really waited did not.
 void leave_waits(const Thread &t) {
     const auto drop = [&t](auto &list) { list.erase(std::remove(list.begin(), list.end(), t.id), list.end()); };
     for (auto &[id, s] : g_semas) drop(s.waiters);
@@ -536,23 +498,20 @@ void install_thbase() {
     def("thbase", 5, "DeleteThread", [](Cpu &c) {
         Thread *t = thread(static_cast<int>(arg(c, 0)));
         if (!t) { c.r[2] = static_cast<std::uint32_t>(kErrorUnknownThread); return; }
-        if (t->status == kDormant) leave_waits(*t);  // a state saved by an older build can hold a terminated thread in a list
+        if (t->status == kDormant) leave_waits(*t);
         c.r[2] = delete_thread(t->id) ? 0u : static_cast<std::uint32_t>(kErrorNotDormant);
     });
     def("thbase", 6, "StartThread", [](Cpu &c) {
         Thread *t = thread(static_cast<int>(arg(c, 0)));
         if (!t) { c.r[2] = static_cast<std::uint32_t>(kErrorUnknownThread); return; }
-        if (t->status != kDormant) { c.r[2] = static_cast<std::uint32_t>(kErrorNotDormant); return; }  // it goes on as it was (thbase.c)
+        if (t->status != kDormant) { c.r[2] = static_cast<std::uint32_t>(kErrorNotDormant); return; }
         start_thread(t->id, arg(c, 1));
         c.r[2] = 0;
     });
-    // thbase #7 StartThreadArgs(thid, args, argp) (ps2sdk iop/system/threadman/src/thbase.c, AFL-2.0):
-    // copies `args` bytes from `argp` onto the top of the target thread's stack (8-byte aligned) so
-    // the caller can reuse or pop its own buffer before the target thread runs, then passes (args, copy).
     def("thbase", 7, "StartThreadArgs", [](Cpu &c) {
         Thread *t = thread(static_cast<int>(arg(c, 0)));
         if (!t) { c.r[2] = static_cast<std::uint32_t>(kErrorUnknownThread); return; }
-        if (t->status != kDormant) { c.r[2] = static_cast<std::uint32_t>(kErrorNotDormant); return; }  // before the copy: its stack is in use
+        if (t->status != kDormant) { c.r[2] = static_cast<std::uint32_t>(kErrorNotDormant); return; }
         const std::uint32_t args = arg(c, 1);
         const std::uint32_t argp = arg(c, 2);
         std::uint32_t copy = 0;
@@ -594,7 +553,7 @@ void install_thbase() {
             leave_waits(*t);
             t->status = kDormant;
             t->wait = kWaitNone;
-            if (t == current()) drop_current();  // iTerminateThread of the thread the handler interrupted
+            if (t == current()) drop_current();
         }
         c.r[2] = t ? 0u : static_cast<std::uint32_t>(kErrorUnknownThread);
     };
@@ -608,13 +567,10 @@ void install_thbase() {
         Thread *t = thread(id);
         if (!t) { c.r[2] = static_cast<std::uint32_t>(kErrorUnknownThread); return; }
         if (t->status == kDormant) { c.r[2] = static_cast<std::uint32_t>(kErrorDormant); return; }
-        // 0 is the number the running (or interrupted) thread has now, not the one t was made with (ps2sdk threadman, thbase.c, AFL-2.0)
         int prio = static_cast<int>(arg(c, 1));
         if (prio == 0) prio = current() ? current()->priority : 127;
         if (prio < 1 || prio > 126) { c.r[2] = static_cast<std::uint32_t>(kErrorIllegalPriority); return; }
         t->priority = prio;
-        // A ready thread goes to the end of the line of its new number, the running one too, also when the number stays the same
-        // (ps2sdk threadman, thbase.c, AFL-2.0); it used to keep its place.
         if (t->status == kReady || t->status == kRun) to_back(*t);
         else if (waiting(*t)) rejoin_waiters(*t);
         reschedule();
@@ -622,9 +578,6 @@ void install_thbase() {
     };
     def("thbase", 14, "ChangeThreadPriority", [change_priority](Cpu &c) { change_priority(c, false); });
     def("thbase", 15, "iChangeThreadPriority", [change_priority](Cpu &c) { change_priority(c, true); });
-    // The first thread of the line goes to its end (ps2sdk threadman, thbase.c, AFL-2.0). In the running thread's own line that is the
-    // running thread, and only when somebody else stands there. 0 is the running thread's line; from a handler it is the best line that
-    // has a ready thread, or the interrupted thread's if that is better. The two limits differ in ps2sdk too.
     const auto rotate = [](Cpu &c, bool handler) {
         const std::uint32_t wanted = arg(c, 0);
         if (wanted >= (handler ? 126u : 127u)) { c.r[2] = static_cast<std::uint32_t>(kErrorIllegalPriority); return; }
@@ -642,8 +595,6 @@ void install_thbase() {
     };
     def("thbase", 16, "RotateThreadReadyQueue", [rotate](Cpu &c) { rotate(c, false); });
     def("thbase", 17, "iRotateThreadReadyQueue", [rotate](Cpu &c) { rotate(c, true); });
-    // Neither ReleaseWaitThread nor WakeupThread takes 0 or the calling thread; a handler may name the thread it interrupted
-    // (ps2sdk threadman, thbase.c, AFL-2.0). A WakeupThread of the caller used to be counted, and its next SleepThread did not sleep.
     const auto other_thread = [](std::uint32_t id) { return id != 0 && (in_interrupt() || thread(static_cast<int>(id)) != current()); };
     auto release_wait = [other_thread](Cpu &c) {
         if (arg(c, 0) && !thread(static_cast<int>(arg(c, 0)))) { c.r[2] = static_cast<std::uint32_t>(kErrorUnknownThread); return; }
@@ -709,11 +660,6 @@ void install_thbase() {
     };
     def("thbase", 27, "CancelWakeupThread", cancel_wakeup);
     def("thbase", 28, "iCancelWakeupThread", cancel_wakeup);
-    // SuspendThread / ResumeThread (and the i- variants for interrupt handlers). ps2sdk's own thread manager only has stubs that
-    // return KE_ERROR here, so the behaviour is that of the console's thread manager as its documentation describes it: a ready or
-    // running thread becomes SUSPEND, a waiting one WAIT-SUSPEND (it stays suspended when the wait ends); a dormant thread gives
-    // KE_DORMANT, a thread that is suspended already KE_ERROR; thid 0 (TH_SELF) is not allowed (KE_ILLEGAL_THID, as in
-    // StartThread of thbase.c). ResumeThread on a thread that is not suspended gives KE_NOT_SUSPEND.
     auto suspend = [](Cpu &c) {
         const int id = static_cast<int>(arg(c, 0));
         if (id == 0) { c.r[2] = static_cast<std::uint32_t>(-406); return; }
@@ -751,11 +697,6 @@ void install_thbase() {
         if (!t) return;
         const int id = t->id;
         block(c, kWaitDelay, 0);
-        // On the console the thread does not run again the cycle its time is up: the call, the timer interrupt, the alarm list and
-        // the two thread switches take tens of microseconds. Suikoden V's sound driver (SSM) relies on it. Its loop sleeps "a frame"
-        // with DelayThread(16666) and sends a stop for a voice group on every pass; the field-paced sound tick sees the group quiet
-        // only once a pass has slipped past it. Woken on the dot, the loop (16,666 us plus about 15 us of its own work) was shorter
-        // than an NTSC field of 16,683 us, never slipped, and the game waited forever after the throne room.
         schedule(now() + kDelayWakeCycles + std::max<std::uint64_t>(1, usec_to_cycles(arg(c, 0))), Job{kJobDelayWake, static_cast<std::uint32_t>(id)});
     });
     def("thbase", 34, "GetSystemTime", [](Cpu &c) { write_clock(arg(c, 0), clock_now()); c.r[2] = 0; });
@@ -785,17 +726,12 @@ void install_thbase() {
     def("thbase", 41, "GetSystemStatusFlag", [](Cpu &c) { c.r[2] = 0; });
     def("thbase", 43, "GetSystemTimeLow", [](Cpu &c) { c.r[2] = static_cast<std::uint32_t>(clock_now()); });
 
-    // 42 GetThreadCurrentPriority: KE_ILLEGAL_CONTEXT inside an interrupt handler, else the running thread's current priority
-    // (thbase.c). With no thread running the idle thread is meant, whose priority is 127 (CreateThread refuses anything above 126).
     def("thbase", 42, "GetThreadCurrentPriority", [](Cpu &c) {
         if (in_interrupt()) { c.r[2] = static_cast<std::uint32_t>(-100); return; }
         const Thread *t = current();
         c.r[2] = static_cast<std::uint32_t>(t ? t->priority : 127);
     });
 
-    // 44 ReferSystemStatus(info, size): size below sizeof(iop_sys_status_t) (0x40) gives KE_ERROR; else `size` bytes are zeroed and
-    // status (0 in a thread, 3 with interrupts disabled, 4 in an interrupt handler), systemLowTimerWidth (32), idleClocks, kernelClocks,
-    // comesOutOfIdleCount and threadSwitchCount are filled (thbase.c). This kernel keeps no clock statistics, so those stay 0.
     def("thbase", 44, "ReferSystemStatus", [](Cpu &c) {
         const std::uint32_t p = arg(c, 0), size = arg(c, 1);
         if (size < 0x40u) { c.r[2] = static_cast<std::uint32_t>(-1); return; }
@@ -806,10 +742,6 @@ void install_thbase() {
         c.r[2] = 0;
     });
 
-    // 45 ReferThreadRunStatus(thid, stat, size): KE_ILLEGAL_CONTEXT in an interrupt handler, KE_UNKNOWN_THID for a bad id (0 means the
-    // running thread), KE_ILLEGAL_SIZE (-432) when size is below sizeof(iop_thread_run_status_t) (0x2C). Layout (thbase.h):
-    // status, currentPriority, waitType, waitId, wakeupCount, regContext, runClocks (lo, hi), intrPreemptCount, threadPreemptCount,
-    // releaseCount. The register context and the run statistics are not kept here and read 0.
     def("thbase", 45, "ReferThreadRunStatus", [](Cpu &c) {
         if (in_interrupt()) { c.r[2] = static_cast<std::uint32_t>(-100); return; }
         const int id = static_cast<int>(arg(c, 0));
@@ -828,10 +760,6 @@ void install_thbase() {
         c.r[2] = 0;
     });
 
-    // 46 GetThreadStackFreeSize(thid): KE_ILLEGAL_CONTEXT in an interrupt handler, KE_UNKNOWN_THID for a bad id (0 means the running
-    // thread). The console's thread manager fills a new stack with 0xFF and returns how much of it was never touched. This kernel
-    // fills it too (create_thread), but returns the room that is left below the thread's stack pointer: the same figure at the moment
-    // of the call, never smaller than the console's lowest-ever figure.
     def("thbase", 46, "GetThreadStackFreeSize", [](Cpu &c) {
         if (in_interrupt()) { c.r[2] = static_cast<std::uint32_t>(-100); return; }
         const int id = static_cast<int>(arg(c, 0));
@@ -845,11 +773,6 @@ void install_thbase() {
         c.r[2] = free_bytes;
     });
 
-    // 47 GetThreadmanIdList(type, buf, bufsize, *count): writes up to bufsize ids to buf and returns how many it wrote; *count (if
-    // not NULL) gets the number that exist. type 1..9 is TMID_Thread, Semaphore, EventFlag, Mbox, Vpl, Fpl, SleepThread, DelayThread,
-    // DormantThread (xthbase.h); any other value is the id of a semaphore, event flag, mailbox, variable or fixed pool and lists the
-    // threads waiting on it, KE_ILLEGAL_TYPE (-431) when it is none of those (thbase.c). Object ids here are small numbers, so the
-    // first nine objects of a game share their id with a TMID_ type; the type wins, as the ids of the console are far above 9.
     def("thbase", 47, "GetThreadmanIdList", [](Cpu &c) {
         if (in_interrupt()) { c.r[2] = static_cast<std::uint32_t>(-100); return; }
         const int type = static_cast<int>(arg(c, 0));
@@ -1246,8 +1169,6 @@ void install_sysclib() {
         }
         c.r[2] = 0;
     });
-    // The fast path's bounds are worked out in 64 bits (a size near 4 GiB wrapped the 32-bit sum and passed). The byte loop goes
-    // through write8, which stays inside the memory; more than the whole memory is cut to 2 MiB so it cannot run for minutes.
     auto copy = [](std::uint32_t dst, std::uint32_t src, std::uint32_t n) {
         if (std::uint64_t{phys(dst)} + n <= kRamSize && std::uint64_t{phys(src)} + n <= kRamSize) { std::memmove(ram_ptr(dst), ram_ptr(src), n); return; }
         if (n > kRamSize) { bad_span("sysclib memcpy", dst, n, "cut to 2 MiB"); n = kRamSize; }
@@ -1412,7 +1333,6 @@ void install_stdio() {
     def("stdio", 7, "puts", [](Cpu &c) { print(ram_string(arg(c, 0), 4096) + "\n"); c.r[2] = 0; });
 }
 
-// The start arguments a game hands over as (length, pointer); empty when they do not lie inside IOP memory.
 std::string module_args(std::uint32_t length, std::uint32_t at) {
     if (!at || !length || std::uint64_t{phys(at)} + length > kRamSize) return {};
     return std::string(reinterpret_cast<const char *>(ram_ptr(at)), length);
@@ -1420,8 +1340,6 @@ std::string module_args(std::uint32_t length, std::uint32_t at) {
 
 void install_modload() {
     register_hle_library("modload", 0x0102);
-    // LoadStartModule, StartModule and LoadModuleBuffer (follows upstream 5bcd5fe). The calling thread waits until the module's start
-    // routine returns; what it returned goes to *result. Modules handled natively finish at once, before there is anything to wait for.
     def("modload", 7, "LoadStartModule", [](Cpu &c) {
         Thread *caller = current();
         if (!caller) { c.r[2] = static_cast<std::uint32_t>(kErrorUnknownModule); return; }
@@ -1446,7 +1364,7 @@ void install_modload() {
         if (!caller) { c.r[2] = static_cast<std::uint32_t>(kErrorUnknownModule); return; }
         const int id = static_cast<int>(arg(c, 0));
         if (const auto m = modules().find(id); m != modules().end()) {
-            const unsigned state = m->second.flags & kModuleStateMask;  // 0: not known (an older save state)
+            const unsigned state = m->second.flags & kModuleStateMask;
             if (m->second.flags & kModuleLeft) { c.r[2] = static_cast<std::uint32_t>(kErrorUnknownModule); return; }
             if (state && state != kModuleLoaded) { c.r[2] = static_cast<std::uint32_t>(kErrorAlreadyStarted); return; }
         }
@@ -1460,15 +1378,10 @@ void install_modload() {
         if (!started) { c.r[2] = static_cast<std::uint32_t>(kErrorUnknownModule); return; }
         block(c, kWaitHle, 0);
     });
-    // #9 and #10 (rules from ps2sdk's modload, AFL-2.0: iop/system/modload/src/exports.tab and modload.c): LoadModuleBufferAddress(buffer,
-    // addr, offset) links the module image that lies in IOP memory at `buffer` and returns its id; it does not start it (StartModule, #8,
-    // does). LoadModuleBuffer(buffer) is the same call with addr 0 and offset 0. A non-zero `addr` with an offset is a block the caller got
-    // from AllocLoadMemory (#28), and the module goes to that place in it; with offset 0 it is the address of free memory.
     const auto load_buffer = [](Cpu &c, std::uint32_t buffer, const Placement *place) {
         const std::uint32_t at = phys(buffer);
         std::int32_t id = kErrorIllegalObject;
         if (at < kRamSize) id = link_module(std::vector<std::uint8_t>(ram_ptr(at), g_ram + kRamSize), "buffer", place);
-        // Such a call was linked into other memory until 2026-12-24 and went on, so a refusal has to be seen in a player's log.
         if (id < 0 && place) std::fprintf(stderr, "[iop] modload LoadModuleBufferAddress(buffer 0x%08X, address 0x%08X, offset 0x%X) refused: error %d\n", buffer, place->addr, place->offset, id);
         c.r[2] = static_cast<std::uint32_t>(id < 0 && !place ? static_cast<std::int32_t>(kErrorIllegalObject) : id);
     };
@@ -1477,10 +1390,6 @@ void install_modload() {
         load_buffer(c, arg(c, 0), place.addr ? &place : nullptr);
     });
     def("modload", 10, "LoadModuleBuffer", [load_buffer](Cpu &c) { load_buffer(c, arg(c, 0), nullptr); });
-    // #19 LoadModuleWithOption(name, option): LoadModule (no start) with { char position, access; char unused[2]; void *addr; int offset;
-    // file functions; their argument } (ps2sdk iop/system/modload/include/xmodload.h). `access` says how the file is read (1 whole, 2 with
-    // seeks, 4 in a stream), which makes no difference here. Dirge of Cerberus asks for 0x82 and, when that fails, 0x84, and tries for ever
-    // when both do, so the console has to take the 0x80 that ps2sdk does not know. The game's own file functions are not called.
     def("modload", 19, "LoadModuleWithOption", [](Cpu &c) {
         const std::uint32_t option = arg(c, 1);
         const std::uint32_t position = read8(option), access = read8(option + 1) & 0x7Fu;
@@ -1500,8 +1409,6 @@ void install_modload() {
         }
         c.r[2] = static_cast<std::uint32_t>(id);
     });
-    // #20 StopModule(id, length, arguments, result): only for a module whose start routine returned 2 ("may be removed"). Its entry runs
-    // again with the negative number of arguments; the caller waits, and gets the id when the module agreed (it returned 1).
     def("modload", 20, "StopModule", [](Cpu &c) {
         Thread *caller = current();
         if (!caller || in_interrupt()) { c.r[2] = static_cast<std::uint32_t>(kErrorIllegalContext); return; }
@@ -1516,14 +1423,10 @@ void install_modload() {
         if (error) { c.r[2] = static_cast<std::uint32_t>(error); return; }
         block(c, kWaitHle, 0);
     });
-    // #21 UnloadModule(id): a stopped module, or one that was never started, goes
     def("modload", 21, "UnloadModule", [](Cpu &c) { c.r[2] = static_cast<std::uint32_t>(in_interrupt() ? static_cast<std::int32_t>(kErrorIllegalContext) : unload_module(static_cast<int>(arg(c, 0)))); });
-    // #28 AllocLoadMemory(type, size, addr) is AllocSysMemory for a block that modules are placed in (#9, #19); #29 FreeLoadMemory(area)
     def("modload", 28, "AllocLoadMemory", [](Cpu &c) { c.r[2] = alloc_load_memory(arg(c, 1), static_cast<int>(arg(c, 0)), arg(c, 2)); });
     def("modload", 29, "FreeLoadMemory", [](Cpu &c) { c.r[2] = static_cast<std::uint32_t>(free_load_memory(arg(c, 0))); });
     def("modload", 13, "SetCheckKelfPathCallback", [](Cpu &c) { c.r[2] = 0; });
-    // #30 takes a module id (from SearchModuleByName) and a flag word (Tekken 5's module 0x22B00 passes 0x40 for two modules); a call that
-    // changes nothing here: on the console 0x40 only wipes a module's memory when it is unloaded.
     def("modload", 30, "SetModuleFlags", [](Cpu &c) { c.r[2] = 0; });
     def("modload", 16, "GetModuleIdList", [](Cpu &c) {
         std::uint32_t n = 0;
@@ -1630,8 +1533,6 @@ void install_timrman() {
         }
         c.r[2] = 0;
     });
-    // GetTimerStatus: the mode register, with the flag that the counter reached the compare value; reading clears the flag
-    // (follows upstream 309e03f; the mode bits are those of ps2sdk's timrman.h, AFL-2.0)
     def("timrman", 8, "GetTimerStatus", [](Cpu &c) {
         const auto it = g_irq_timers.find(arg(c, 0));
         c.r[2] = it == g_irq_timers.end() ? 0u : it->second.mode | g_irq_timer_reached[arg(c, 0)];
@@ -1751,7 +1652,6 @@ void vblank_edge(bool start) {
     waiters.clear();
     for (const VblankHandler h : std::vector<VblankHandler>(g_vblank_handlers))
         if ((h.edge == 0) == start && call_guest(h.handler, h.arg) == 0) {
-            // a handler that returns 0 wants no more calls (ps2sdk vblank.c, AFL-2.0); it may have released itself already
             const auto it = std::find_if(g_vblank_handlers.begin(), g_vblank_handlers.end(),
                                          [&h](const VblankHandler &o) { return o.edge == h.edge && o.handler == h.handler && o.arg == h.arg; });
             if (it != g_vblank_handlers.end()) g_vblank_handlers.erase(it);
@@ -1848,7 +1748,6 @@ static void disk_pools(ps2::state::Stream &s) {
 void libs_state(ps2::state::Stream &s) {
     s.tag("ioplibs");
     if (s.transient()) {
-        // Avoid allocating a fresh waiter queue per kernel object per frame.
         checkpoint_object<g_semas>(s);
         checkpoint_object<g_events>(s);
         checkpoint_object<g_mbxs>(s);
@@ -1863,23 +1762,17 @@ void libs_state(ps2::state::Stream &s) {
     s.vec(g_vblank_end_waiters);
     s.map(g_alarms);
     s.map(g_hard_timers);
-    // The times the hardware timers were started at are not part of a state (the layout stays as it is), and they count from the
-    // IOP's clock, which a load sets back. A load into a program that has run on leaves the old ones behind: the counter would
-    // read wrong. Cleared, they start again at the first read, as in a program that was started to load the state.
     if (s.transient()) checkpoint_object<g_hard_timer_start>(s);
     else if (s.loading()) g_hard_timer_start.clear();
     s.pod(g_next_alarm);
     s.pod(g_next_object);
-    std::uint64_t old_rotate_order = 1ull << 40;  // older builds counted rotations here; the word stays in the layout
+    std::uint64_t old_rotate_order = 1ull << 40;
     s.pod(old_rotate_order);
     s.pod(g_strtok_next);
     s.pod(g_next_hard_timer);
     s.pod(g_dma_direction);
-    // The low-level hardware timers (state version 8). The job that raises their interrupt is part of the IOP's event queue and names
-    // the timer and its generation, so the generation is kept too. A state older than 8 has no such timers: the game that loads it
-    // sets them up again when it asks for them; a timer already armed in the running program is dropped.
     if (s.transient()) checkpoint_object<g_irq_timer_reached>(s);
-    else if (s.loading()) g_irq_timer_reached.clear();  // the flag is not part of a state
+    else if (s.loading()) g_irq_timer_reached.clear();
     if (s.version() >= 8) {
         s.map(g_irq_timers);
         s.pod(g_irq_timers_16);
@@ -1890,9 +1783,6 @@ void libs_state(ps2::state::Stream &s) {
     }
 }
 
-
-// What an IOP thread is doing, in words (the end-of-run list and the F9 report's thread list share this): for a wait,
-// the object (semaphore with its count, event flag with its bits, ...) or the RPC call.
 std::string wait_words(const Thread &t) {
     char b[200];
     if (t.status == kDormant) return "not started";

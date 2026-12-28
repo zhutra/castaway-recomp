@@ -27,20 +27,16 @@
 
 namespace ps2::kernel {
 
-// PS2_TRACE_INTC=1: the EE interrupt side in the log. Off by default; every place that traces tests this one flag.
-// ps2::read_switches() sets it at the start of main(), after the switches of switches.txt are in the environment.
 bool g_trace_irq = false;
 
 namespace {
 
 enum Status { kRun = 1, kReady = 2, kWait = 4, kSuspend = 8, kWaitSuspend = 12, kDormant = 16 };
-// kWaitPace: held by the picture pace (ps2/pace.hpp) until the vertical blank in wait_id. On a PS2 the thread would still be
-// working, so the game sees it as ready, never as waiting.
 enum WaitType { kWaitNone, kWaitSleep, kWaitSema, kWaitPace };
 
 constexpr std::uint32_t kKernelStackTop = 0x00080000u;
 constexpr std::uint32_t kSyscallTable = 0x00001800u;
-constexpr std::uint32_t kUserMemory = 0x00100000u;  // the kernel owns the first MiB, a program is loaded above it
+constexpr std::uint32_t kUserMemory = 0x00100000u;
 constexpr std::uint32_t kContextReserve = 0x2A0u;
 constexpr int kMaxPriority = 128;
 
@@ -89,9 +85,6 @@ struct Alarm {
 
 std::map<int, Thread> g_threads;
 std::map<int, Semaphore> g_semas;
-// The semaphores with an id below 256 (all that a game can create) by id, so signal and wait need no map lookup. The map's nodes
-// do not move, so the pointers hold until the map changes; every change calls index_semas() (follows upstream e2fdb49). Not part of
-// a save state: it is rebuilt from the map after a load.
 std::array<Semaphore *, 256> g_sema_index{};
 
 void index_semas() {
@@ -110,60 +103,41 @@ std::vector<Handler> g_dmac_handlers;
 std::map<int, Alarm> g_alarms;
 int g_current = 0;
 int g_next_handler = 1;
-// The thread ids nobody has, in the order CreateThread gives them out. The console's kernel keeps its free thread blocks in a line: a new
-// thread gets the one at the front, a deleted thread's goes to the back (_CreateThread, releaseTCB, LL_unlink and LL_add in the kernel source
-// rebuilt by [RO]man and zerofrog, github.com/AKuHAK/fps2bios kernel/eeload/eekernel.c). So an id comes back only after all the others were
-// used. Heroes of Might and Magic (issue #321) asks for the state of a thread that is gone until the answer is 0 (none), and waited
-// for ever when a new thread had got its id at once.
 std::deque<int> g_free_threads;
 std::uint64_t g_order = 0;
 bool g_in_handler = false;
-// The game routines the kernel is running to the end right now (run_guest), innermost last: what each is, where, and since when.
-// A routine that never returns is stuck there with the clock still running (issue #127), so the closing lines and the F9 report name
-// it. Written on entry and on return only, never per instruction.
 enum class Routine : std::uint8_t { kIntc = 1, kDmac, kAlarm, kSyscall };
 struct GuestCall {
     std::uint32_t address;
     Routine kind;
-    std::uint32_t number;  // the INTC cause, DMAC channel, alarm id or system call number
-    std::uint64_t cycles, frame;  // game time and refresh count at entry
+    std::uint32_t number;
+    std::uint64_t cycles, frame;
 };
 std::vector<GuestCall> g_guest_calls;
-// The innermost one again, for the window thread (the F9 report written when the emulation does not answer): kind << 24 | number
-// (0 = none), address, refresh count at entry. Relaxed: a hint read while the emulation runs.
 std::atomic<std::uint32_t> g_live_routine{0}, g_live_address{0};
 std::atomic<std::uint64_t> g_live_frame{0};
-// The routine a halt (the window closed, the frame limit) broke out of after it had run for a while; printed with the closing lines.
 std::string g_stuck_line;
 bool g_reschedule = false;
 std::vector<int> g_pending_alarms;
 std::uint32_t g_vsync_flag = 0, g_vsync_data = 0;
 std::uint32_t g_osd_config = 0;
-// The picture pace (ps2/pace.hpp). A hold that is due is noted here and served at the next safe point (service()), where the
-// thread's place in its code is exact: the thread that changed the shown buffer, or, for a change made in an interrupt handler,
-// the thread that runs after the handler (-1 until then). g_pace_until is 0 when no hold is due.
 pace::Hold g_pace;
-pace::Setting g_pace_set{1};  // how the game is held; its sign is the one that feeds the hold (the counts below keep both)
+pace::Setting g_pace_set{1};
 pace::Count g_pace_count;
-pace::Count g_copy_count;  // refreshes in which the game started drawing into the shown buffer (pace.hpp, into_shown)
+pace::Count g_copy_count;
 std::uint64_t g_pace_until = 0;
 int g_pace_thread = 0;
-std::uint64_t g_pace_decoded = 0;  // the decoder's commands at the last refresh
-int g_film_left = 0;  // refreshes until the last film counts as over (pace::film_active, for the renderer)
-std::uint64_t g_pace_sectors = 0;  // the disc sectors read at the last refresh
-int g_pace_held = 0;  // threads in kWaitPace (a hint for on_vblank_start, counted again there)
-// The copy sign's hold: which thread ran the most lately (for a sign that comes while no thread runs), the refresh
-// whose vertical blank the kernel has seen (a sign in a later refresh comes from the vertical blank's own work: VU1's drawing handed on
-// refreshes late), and for the end line where each counted sign came from and how many holds were asked.
+std::uint64_t g_pace_decoded = 0;
+int g_film_left = 0;
+std::uint64_t g_pace_sectors = 0;
+int g_pace_held = 0;
 pace::Busy g_pace_busy;
 bool g_pace_busy_on = false;
 std::uint64_t g_pace_vblank = 0;
-std::uint64_t g_copy_where[4] = {};  // in the running thread, in an interrupt handler, while no thread ran, at the vertical blank
+std::uint64_t g_copy_where[4] = {};
 std::uint64_t g_pace_asked = 0;
-pace::Count g_vif1_count;  // refreshes in which a VIF1 transfer ended (a drawing list the game sent): the frames the game itself submits, whatever the sign says
+pace::Count g_vif1_count;
 
-// The line after a state was loaded, which does not keep it: the ids behind the highest one in use, then the ones below it. With no thread
-// but the main one that is the order at a program's start.
 void line_up_free_threads() {
     const int last = g_threads.empty() ? 1 : g_threads.rbegin()->first;
     g_free_threads.clear();
@@ -236,8 +210,6 @@ void reschedule(Cpu &c) {
     g_reschedule = false;
     if (g_in_handler) return;
     Thread *cur = current();
-    // A running thread that suspended itself stays suspended only if another thread can take over; with none
-    // ready it keeps the processor and runs again.
     if (cur && cur->status == kSuspend && !best_ready()) cur->status = kRun;
     Thread *best = best_ready();
     if (best == cur && cur && cur->status == kRun) return;
@@ -262,46 +234,27 @@ void release(Thread &t, std::int64_t result) {
 
 const char *irq_name(bool dmac, unsigned n);
 
-// Skipping threads that wait by yielding. Sony's sample film player (its reading, decoding and idle threads share one priority) waits
-// with RotateThreadReadyQueue: while the reading thread waits for the disc or the sound driver, the others only hand the processor to
-// each other. On the console that burns the time; here every hand-over leaves the translated code, looks for events, brings the IOP up
-// to date and swaps two register sets, up to 200,000 times a refresh (Atelier Iris, #296: the waiting cost more than the decoding).
-// When a round is a fixed point (the same threads yield in the same order, each with the registers and after the number of cycles of
-// the round before, and in between there was no other system call, hardware access, interrupt handler or write to main memory from
-// outside) and one round is seen to have the same memory at each of its yields and not to read the clock, every further round would do
-// the same, so the clock moves on from yield to yield without running the threads, as for the waiting loops of hw.cpp. The IOP is still
-// brought up to date at every yield, as the hand-over does, and the skip ends at the first one where anything happened, with the thread
-// running that would run there. The slice never goes past the next event. So the result is the same, cycle for cycle, as without the
-// skip. PS2_NO_SPIN_SKIP=1 switches it off too.
-// Between two yields memory may change and change back: a thread that calls two functions in its waiting loop saves two return addresses
-// in the same place of its stack (Silent Hill 2's film). Only the thread itself could see the values in between, and it sees the same
-// ones in every round: interrupt handlers, events and the IOP run at a yield or when the slice is over, and a skip begins and ends at a
-// yield, so the turn in which the slice ends is really run. It is not enough that memory is back at the end of the round: the IOP and the
-// thread the skip ends with look at it at every yield.
-constexpr std::uint32_t kYieldAfter = 4;  // rounds before the registers are looked at
-constexpr std::size_t kYieldThreads = 8;  // a round of more threads than this is not looked at
+constexpr std::uint32_t kYieldAfter = 4;
+constexpr std::size_t kYieldThreads = 8;
 
 struct YieldWatch {
-    int thread = 0;            // the thread a round begins and ends with; 0: none
-    std::uint32_t streak = 0;  // whole rounds
-    std::size_t place = 0;     // of the last yield in the round
+    int thread = 0;
+    std::uint32_t streak = 0;
+    std::size_t place = 0;
     std::uint64_t seq = 0, span = 0, routines = 0, slice = 0;
     std::int64_t at = 0;
-    std::int64_t turn[kYieldThreads] = {};  // cycles from the yield before to the yield at this place
-    // the round to compare with
+    std::int64_t turn[kYieldThreads] = {};
     std::size_t count = 0;
     std::int64_t old_turn[kYieldThreads] = {};
     int ids[kYieldThreads] = {};
     ThreadContext context[kYieldThreads];
     Vu0Regs vu0;
-    // at the start of the probed round: what else a thread can change without a slow access
     std::uint32_t cop0[32] = {}, pcr[2] = {};
-    std::uint64_t pcr_at = 0;  // moves on with every read of a performance counter
+    std::uint64_t pcr_at = 0;
     std::uint8_t vu0_mem[sizeof g_vu0_mem] = {};
 };
 YieldWatch g_yield;
 
-// At a yield of the probed round: everything but the registers of the threads is as it was at its start
 bool yield_same(const Cpu &c) {
     const YieldWatch &w = g_yield;
     return hw::store_probe_same() && w.pcr_at == c.pcr_at && !std::memcmp(w.pcr, c.pcr, sizeof w.pcr) && !std::memcmp(w.cop0, c.cop0, sizeof w.cop0) &&
@@ -309,9 +262,8 @@ bool yield_same(const Cpu &c) {
 }
 
 std::uint64_t g_yield_skipped = 0;
-std::uint64_t g_routine_runs = 0;  // game routines the kernel has run (run_guest)
+std::uint64_t g_routine_runs = 0;
 
-// The yielding thread `t` and the ready threads of its priority behind it, in the order they run in. 0: more than fit.
 std::size_t yield_queue(Thread &t, Thread *(&queue)[kYieldThreads]) {
     std::size_t count = 0;
     queue[count++] = &t;
@@ -325,14 +277,11 @@ std::size_t yield_queue(Thread &t, Thread *(&queue)[kYieldThreads]) {
     return count;
 }
 
-// The running thread `t` yields to the others of its own priority (before the queue is turned). Returns the thread that yields now:
-// another one when the skip ended at its yield.
 Thread *yield_watch(Cpu &c, Thread *t) {
     static const bool off = std::getenv("PS2_NO_SPIN_SKIP") != nullptr;
     if (off || !interruptible() || g_pace_busy_on) return t;
     YieldWatch &w = g_yield;
     const std::int64_t at = slice_used();
-    // this call itself moved g_slow_seq by one
     const bool quiet = w.thread && hw::g_slow_seq == w.seq + 1 && hw::g_span_seq == w.span && g_routine_runs == w.routines && slice_number() == w.slice;
     const auto start_with = [&w](int id) {
         if (hw::g_store_probe.on) hw::store_probe(false);
@@ -383,9 +332,8 @@ Thread *yield_watch(Cpu &c, Thread *t) {
         w.streak = kYieldAfter;
         return t;
     }
-    if (!hw::g_store_probe.on) {  // two rounds in a row looked the same: look at the stores of the next one
+    if (!hw::g_store_probe.on) {
         hw::store_probe(true);
-        // A thread that yields alone goes on without a turn of the scheduler, so code entered before the probe may still be running
         if (count == 1 && hw::g_store_probe.live) hw::g_store_probe.changed = true;
         std::memcpy(w.cop0, c.cop0, sizeof w.cop0);
         std::memcpy(w.pcr, c.pcr, sizeof w.pcr);
@@ -393,20 +341,20 @@ Thread *yield_watch(Cpu &c, Thread *t) {
         std::memcpy(w.vu0_mem, g_vu0_mem, sizeof w.vu0_mem);
         return t;
     }
-    if (!yield_same(c)) {  // a round that counts in memory, say: not a fixed point
+    if (!yield_same(c)) {
         start_with(t->id);
         return t;
     }
 
-    std::uint64_t passed = 0;  // yields skipped; the one the skip ends at goes the usual way
-    std::size_t place = 0;     // of the thread that yields at this moment
+    std::uint64_t passed = 0;
+    std::size_t place = 0;
     for (;;) {
-        if (count > 1) {  // a hand-over: what step() and service() do before the next thread runs
+        if (count > 1) {
             sync_iop();
             if (event_due() || must_unwind() || g_pace_until || hw::g_span_seq != w.span || slice_number() != w.slice) break;
         }
         const std::size_t next = place + 1 == count ? 0 : place + 1;
-        if (c.budget <= w.turn[next]) break;  // the slice ends in this turn
+        if (c.budget <= w.turn[next]) break;
         c.budget -= static_cast<std::int32_t>(w.turn[next]);
         g_yield_skipped += static_cast<std::uint64_t>(w.turn[next]);
         place = next;
@@ -430,7 +378,6 @@ Thread *yield_watch(Cpu &c, Thread *t) {
     return t;
 }
 
-// "INTC 2 (VBLANK start) handler", "alarm 3 callback", "system call 0x40 (set by the game)"
 std::string routine_words(Routine kind, std::uint32_t number) {
     char b[64];
     switch (kind) {
@@ -476,11 +423,9 @@ std::uint32_t run_guest(Cpu &c, Routine kind, std::uint32_t number, std::uint32_
         c.pc &= ~kUnwind;
         if (c.pc == kHandlerReturn) break;
         if (c.budget <= 0) set_budget(c, 20000);
-        const fp::GuestFloats guest;  // (ps2/fpu.hpp)
+        const fp::GuestFloats guest;
         dispatch(c, 0, 0);
     }
-    // Broken off by a halt after more than a refresh of game time (a routine entered after the halt stops at once and says nothing):
-    // note it for the closing lines, innermost first, with where the code was.
     if ((c.pc & ~kUnwind) != kHandlerReturn && g_stuck_line.empty() && now() - g_guest_calls.back().cycles >= kEeClock / 50) {
         const GuestCall &g = g_guest_calls.back();
         const std::uint64_t cycles = now() - g.cycles;
@@ -537,7 +482,6 @@ bool interrupts_enabled() {
     return (status & 0x10001u) == 0x10001u && !(status & 6u);
 }
 
-// ---- the interrupt trace (PS2_TRACE_INTC) ----
 const char *irq_name(bool dmac, unsigned n) {
     static const char *const intc[] = {"GS", "SBUS", "VBLANK start", "VBLANK end", "VIF0", "VIF1", "VU0", "VU1", "IPU", "TIMER0", "TIMER1",
                                        "TIMER2", "TIMER3", "SFIFO", "VU0 watchdog"};
@@ -557,7 +501,6 @@ std::string irq_bits(bool dmac, std::uint32_t bits) {
     return out.empty() ? "none" : out;
 }
 
-// Said for the first 8 events of a kind, then every 512th: a 20 second run stays a log a tester can attach.
 bool irq_say(std::uint64_t n) { return n <= 8 || n % 512 == 0; }
 
 struct IrqCount {
@@ -569,10 +512,8 @@ struct HandlerStat {
     bool any = false;
 };
 IrqCount g_irq_count[2][16];
-// How often the program called Add (index 0/1: INTC/DMAC), Remove (2) and Enable/Disable (3..6) per cause: these lines are bounded like the
-// rest (a game that switches a channel on and off for every transfer made 5400 lines in 25 seconds of God of War II).
 std::uint64_t g_irq_calls[7][16];
-std::map<int, HandlerStat> g_irq_handler;  // by handler id (one numbering for both lists)
+std::map<int, HandlerStat> g_irq_handler;
 
 unsigned long long irq_frame() { return static_cast<unsigned long long>(frame_count()); }
 
@@ -644,7 +585,6 @@ void trace_remove(const std::vector<Handler> &list, int id, bool found, bool dma
     if (found) std::fprintf(stderr, "[irq]   %s handlers now: %s\n", dmac ? "DMAC" : "INTC", chain_text(list, 0, true).c_str());
 }
 
-// The Enable/Disable system calls of both controllers: the one place that also says what the call did to the mask.
 bool mask_call(bool dmac, unsigned n, bool enable) {
     const bool changed = dmac ? hw::dmac_set_mask(n, enable) : hw::intc_set_mask(n, enable);
     if (g_trace_irq) [[unlikely]] {
@@ -679,8 +619,6 @@ void remove_handler(Cpu &c, std::vector<Handler> &list, bool dmac) {
     const bool found = end != list.end();
     list.erase(end, list.end());
     if (g_trace_irq) [[unlikely]] trace_remove(list, id, found, dmac);
-    // The console returns the handler id when it removed a handler and a negative number when there was none. Silent Hill 2's
-    // film player depends on it: it re-enables the vertical blank interrupt only when the removal returned non-zero.
     ret(c, found ? id : -1);
 }
 
@@ -733,9 +671,6 @@ void reset_thread(Thread &t, std::uint32_t argument) {
     t.context.pc = t.entry;
     t.context.r[4].sd[0] = static_cast<std::int32_t>(argument);
     t.context.r[28].sd[0] = static_cast<std::int32_t>(t.gp);
-    // StartThread begins at the top of the thread's stack (16-byte aligned, minus a 16-byte ABI arg-save frame).
-    // Because Thread::context is saved in host memory rather than on the guest stack, subtracting kContextReserve (0x2A0)
-    // permanently shrinks small stacks (e.g. PaRappa the Rapper 2's 0x800-byte thread stack, issue #196).
     const std::uint32_t top = (t.stack + t.stack_size) & ~0xFu;
     t.context.r[29].sd[0] = static_cast<std::int32_t>(t.stack_size >= 0x10u ? top - 0x10u : top);
     t.context.r[31].sd[0] = static_cast<std::int32_t>(kIdle);
@@ -744,7 +679,6 @@ void reset_thread(Thread &t, std::uint32_t argument) {
     t.wait = kWaitNone;
 }
 
-// A thread that ends, by exit or by termination, goes back to its initial priority.
 void make_dormant(Thread &t) {
     t.status = kDormant;
     t.wait = kWaitNone;
@@ -759,17 +693,11 @@ void exit_current(Cpu &c, bool remove) {
         delete_thread(t->id);
         g_current = 0;
     }
-    // With no thread left that is not dormant, nothing can run again (a handler cannot start a thread), and the
-    // console would idle for good. ps2sdk's startup code ends a program this way: the main thread ends with
-    // ExitDeleteThread and the thread it waited for just returns.
     if (std::all_of(g_threads.begin(), g_threads.end(), [](const auto &entry) { return entry.second.status == kDormant; })) {
         halt("Exit");
         return;
     }
     reschedule(c);
-    // ExitDeleteThread has erased the running thread, so reschedule() finds "no thread" before and after (nothing else is
-    // ready, the others wait for an interrupt handler) and leaves everything as it is: the caller would run on after the call
-    // that must never return. The console idles until a handler wakes a thread.
     if (remove && !g_in_handler && g_current == 0) {
         c.pc = kIdle | kUnwind;
         if (g_options.trace_threads) std::fprintf(stderr, "[thread] -> idle\n");
@@ -779,7 +707,7 @@ void exit_current(Cpu &c, bool remove) {
 void write_thread_status(int id, std::uint32_t p) {
     Thread *t = thread(id);
     if (!t || !p) return;
-    const bool held = t->wait == kWaitPace;  // working on a PS2: ready (or suspended), not waiting
+    const bool held = t->wait == kWaitPace;
     st32(p + 0, static_cast<std::uint32_t>(held ? (t->status == kWaitSuspend ? kSuspend : kReady) : t->status));
     st32(p + 4, t->entry);
     st32(p + 8, t->stack);
@@ -861,12 +789,6 @@ void reset() {
     g_pace_held = 0;
     g_pace_busy = {};
     g_pace_vblank = frame_count();
-    // The console's setup word (the layout of ps2sdk's ConfigParam): screen type in bits 1-2 (2 is 16:9), "the system language is not
-    // Japanese" in bit 4, version in bits 13-15 (2 is a console that knows the Japanese flag), language in bits 16-20. A game that
-    // picks its text from it shows Japanese when it is 0 (Silent Hill 2 does, on its US disc). PS2_LANGUAGE=<n> picks another one (1 English,
-    // 2 French, 3 Spanish, 4 German, 5 Italian, 6 Dutch, 7 Portuguese). It stays 0 by default: with English God of War II takes another way
-    // at the start (an unhandled syscall 0x6F), so the default is not changed until that is understood.
-    // --language (g_options.language) wins over the environment value.
     unsigned language = g_options.language & 31u;
     if (const char *text = std::getenv("PS2_LANGUAGE"); text && !language) language = static_cast<unsigned>(std::strtoul(text, nullptr, 10)) & 31u;
     g_osd_config = (g_options.widescreen ? 2u << 1 : 0u) | (language ? (1u << 4) | (2u << 13) | (language << 16) : 0u);
@@ -908,19 +830,18 @@ bool in_handler() { return g_in_handler; }
 bool interruptible() { return interrupts_enabled() && !g_in_handler; }
 int current_thread() { return g_current; }
 
-// A hold of the picture pace is due: hold the thread it is for, at this safe point, until the refresh in g_pace_until.
 static void pace_serve(Cpu &c) {
-    if (frame_count() >= g_pace_until) {  // that refresh has come already: nothing to hold
+    if (frame_count() >= g_pace_until) {
         g_pace_until = 0;
         return;
     }
-    if (g_pace_thread < 0) {  // the picture was shown by an interrupt handler: the thread that runs after it is held
+    if (g_pace_thread < 0) {
         if (g_reschedule || c.pc == kIdle) reschedule(c);
-        if (!g_current) return;  // none runs yet: the first one that does
+        if (!g_current) return;
         g_pace_thread = g_current;
     }
     Thread *t = current();
-    if (!t || t->id != g_pace_thread || t->status != kRun || c.pc == kIdle) return;  // held when it runs again, or let go at that refresh
+    if (!t || t->id != g_pace_thread || t->status != kRun || c.pc == kIdle) return;
     const std::uint64_t until = g_pace_until;
     g_pace_until = 0;
     ++g_pace_held;
@@ -928,8 +849,6 @@ static void pace_serve(Cpu &c) {
     block_current(c, kWaitPace, static_cast<int>(until));
 }
 
-// At a vertical blank: threads held until this refresh go on. Their registers are untouched (they were stopped between two
-// instructions, not in a system call).
 static void pace_release() {
     const std::uint64_t frame = frame_count();
     int left = 0;
@@ -959,9 +878,6 @@ void service(Cpu &c) {
             else run_intc(c, static_cast<unsigned>(std::countr_zero(pending)));
         }
     }
-    // Threads start with kIdle as their return address, and the idle loop is the only other way to get
-    // there with no thread current. A thread that is still current and running at kIdle has returned from
-    // its entry function, which on the console is ExitThread.
     if (c.pc == kIdle) {
         const Thread *t = current();
         if (t && (t->status == kRun || t->status == kSuspend)) exit_current(c, false);
@@ -971,18 +887,9 @@ void service(Cpu &c) {
     c.pc &= ~kUnwind;
 }
 
-// Interrupts that are pending when the program turns interrupts back on (EI, or MTC0 to Status) are taken right there on the
-// console, before the next instruction. The usual place to take them here is the next preemption point (a backward branch once
-// the slice is used up), which can be many instructions later. A driver that unmasks a channel inside DI ... EI and then reads
-// the state its handler keeps sees it from before the handler ran: GTA Vice City's DMA queue kick calls EnableDmac(1) while a
-// transfer that ended under the mask still has its status bit set, reads "not busy", and only later, in a polling loop, the
-// handler runs, starts and drains the whole queue; the kick then starts the empty slot after it, which nothing ever finishes,
-// and the game waits forever (black screen after the opening films). So the handlers run here, nested like those a system
-// call runs: the caller's registers are saved and restored around them. A thread switch they ask for waits for the next
-// preemption point, as before.
 void take_pending(Cpu &c) {
     if (g_in_handler || !interrupts_enabled()) return;
-    const fp::HostFloats host;  // (ps2/fpu.hpp)
+    const fp::HostFloats host;
     for (unsigned guard = 0; guard < 16; ++guard) {
         const std::uint32_t pending = hw::intc_pending();
         const std::uint32_t dmac = hw::dmac_pending();
@@ -997,9 +904,9 @@ void on_vblank_start() {
     g_pace_vblank = frame_count();
     if (g_pace_busy_on) [[unlikely]] g_pace_busy.refresh();
     static const bool trace_film = std::getenv("PS2_TRACE_DISPLAY") != nullptr;
-    const std::uint64_t decoded = ipu::decode_commands();  // a film is playing while the video decoder is given work
+    const std::uint64_t decoded = ipu::decode_commands();
     if (decoded != g_pace_decoded) {
-        if (g_pace_set.on()) g_pace.decoder(frame_count());  // no hold (pace.hpp, kFilmRefreshes)
+        if (g_pace_set.on()) g_pace.decoder(frame_count());
         g_film_left = static_cast<int>(pace::kFilmRefreshes);
         if (trace_film) std::fprintf(stderr, "[ipu] f%llu %llu decode commands\n", static_cast<unsigned long long>(frame_count()),
                                      static_cast<unsigned long long>(decoded - g_pace_decoded));
@@ -1008,7 +915,7 @@ void on_vblank_start() {
     }
     g_pace_decoded = decoded;
     pace::film_active = g_film_left > 0;
-    if (g_pace.cap || trace_film) [[unlikely]] {  // the game is loading while it reads the disc again and again: no hold (pace.hpp, kLoadRefreshes)
+    if (g_pace.cap || trace_film) [[unlikely]] {
         const std::uint64_t sectors = disc::sectors_read();
         if (sectors != g_pace_sectors) g_pace.disc(frame_count());
         if (sectors != g_pace_sectors && trace_film)
@@ -1039,9 +946,6 @@ void pace_setup(const pace::Setting &set, const char *source) {
 
 pace::Setting pace_setting() { return g_pace_set; }
 
-// A new picture by the sign the setting names (`until` from pace::Hold): the hold of a game with a picture pace.
-// The swap sign is a processor write (DISPFB), so a thread or a handler made it; the copy sign may come while no thread runs (pace.hpp,
-// hold_thread).
 static void pace_hold(std::uint64_t until) {
     if (!until) return;
     ++g_pace_asked;
@@ -1052,20 +956,17 @@ static void pace_hold(std::uint64_t until) {
     } else {
         g_pace_thread = g_in_handler ? -1 : g_current;
     }
-    g_reschedule = true;  // served at the next safe point (service), at most one time slice later
+    g_reschedule = true;
 }
 
 void pace_picture(bool lead) {
     const std::uint64_t frame = frame_count();
     const std::uint64_t again = g_pace_count.again;
     g_pace_count.picture(frame);
-    if (!lead) g_pace_count.again = again;  // the other circuit's change for the same picture
+    if (!lead) g_pace_count.again = again;
     if (g_pace_set.on() && g_pace_set.sign == pace::Sign::flip && (lead || !g_pace.cap)) pace_hold(g_pace.picture(frame));
 }
 
-// A sign in a refresh whose vertical blank the kernel has not seen yet comes from the vertical blank's own work before it (system.cpp
-// vblank: PATH1's FRAME writes of a game that sends no PATH1 SIGNAL are handed on there, refreshes after VU1 drew them). Holding on it
-// cannot keep an even pace (the game has drawn on since: holds at the wrong refreshes, gaps of 1 and 5), so it is counted, not held.
 void pace_copy() {
     const std::uint64_t frame = frame_count();
     const bool late = frame != g_pace_vblank;
@@ -1082,8 +983,6 @@ std::uint64_t pace_pictures() { return g_pace_count.pictures; }
 std::uint64_t pace_refreshes() { return g_pace_count.refreshes; }
 std::uint64_t pace_copies() { return g_copy_count.pictures; }
 
-// The end-of-run line. A game that changes the shown buffer at least once every 8 refreshes swaps buffers: its pictures are those
-// changes (the line as it was before the copy sign). Otherwise, when it drew into the shown buffer, they are those refreshes.
 void pace_report() {
     const pace::Count &n = g_pace_count, &c = g_copy_count;
     if (!n.refreshes) return;
@@ -1109,14 +1008,11 @@ void pace_report() {
         std::snprintf(sign, sizeof sign, ", seen as the game drawing into the shown buffer: it copies its pictures into one buffer, which changed %llu times",
                       static_cast<unsigned long long>(n.pictures));
         line(c, sign);
-        // where the sign came from: what a tester's log needs to tell why a copy game is or is not held
         std::fprintf(stderr, "[pace] the game drew into the shown buffer: in its running thread %llu times, in an interrupt handler %llu, while no thread ran %llu, "
                              "at the vertical blank (VU1's drawing, handed on late, not held) %llu; holds asked %llu, served %llu\n",
                      static_cast<unsigned long long>(g_copy_where[0]), static_cast<unsigned long long>(g_copy_where[1]),
                      static_cast<unsigned long long>(g_copy_where[2]), static_cast<unsigned long long>(g_copy_where[3]),
                      static_cast<unsigned long long>(g_pace_asked), static_cast<unsigned long long>(n.holds));
-        // The sign counts refreshes with a write into the shown buffer, not frames: a frame whose writes fall in two refreshes counts twice.
-        // The refreshes in which a VIF1 transfer ended are the game's own drawing lists (Ghost Recon 2: one per 2 refreshes in gameplay).
         const pace::Count &v = g_vif1_count;
         std::fprintf(stderr, "[pace] VIF1 transfers ended in %llu of %llu refreshes (the game's own frames; one every %.2f); gaps of 1 refresh %llu, 2 %llu, 3 %llu, 4 or more %llu\n",
                      static_cast<unsigned long long>(v.pictures), static_cast<unsigned long long>(n.refreshes),
@@ -1133,9 +1029,6 @@ void pace_report() {
     line(n, "");
 }
 
-// What a thread is doing, in words: the end-of-run list (dump) and the F9 report (thread_report) both use this. Not running: which
-// semaphore (with its count) or sleep it waits on, and for a semaphore the RPC call (server, function) that has no reply yet, if one
-// is known to use it.
 static std::string state_words(const Thread &t) {
     char b[120];
     if (t.status == kDormant) return "not started";
@@ -1162,8 +1055,8 @@ static std::string state_words(const Thread &t) {
 }
 
 void dump() {
-    if (!g_stuck_line.empty()) std::fputs(g_stuck_line.c_str(), stderr);  // a game routine the halt broke out of
-    if (g_trace_irq) std::fputs(interrupt_report("[irq] ").c_str(), stderr);  // PS2_TRACE_INTC: the interrupt side at the end of the run
+    if (!g_stuck_line.empty()) std::fputs(g_stuck_line.c_str(), stderr);
+    if (g_trace_irq) std::fputs(interrupt_report("[irq] ").c_str(), stderr);
     for (const auto &[id, t] : g_threads) {
         std::fprintf(stderr, "[thread] %d status %d prio %d wait %d/%d pc 0x%08X ra 0x%08X (%s)\n", id, t.status, t.priority, t.wait, t.wait_id,
                      id == g_current ? g_cpu.pc : t.context.pc, id == g_current ? g_cpu.r[31].w[0] : t.context.r[31].w[0], state_words(t).c_str());
@@ -1179,8 +1072,6 @@ void dump() {
         if (!s.waiters.empty()) std::fprintf(stderr, "[sema] %d count %d waiters %zu\n", id, s.count, s.waiters.size());
 }
 
-// The F9 report's thread list: one plain line, then a line per thread that has started. Reads only. Called by the
-// emulation thread between two instructions, like a quick save; the window must not call it (the maps are not locked).
 std::string thread_summary() {
     int live = 0, waiting = 0;
     std::string who;
@@ -1193,7 +1084,7 @@ std::string thread_summary() {
         ++waiting;
         if (++shown > 6) continue;
         std::string w = state_words(t);
-        w = w.substr(0, w.find(';'));  // the RPC part belongs to the thread lines, not to this one
+        w = w.substr(0, w.find(';'));
         if (w.rfind("waits on ", 0) == 0) w.replace(0, 9, "on ");
         else if (w.rfind("asleep", 0) == 0) w = "asleep";
         who += (who.empty() ? "" : ", ") + (id == 1 ? std::string("main thread ") : "thread " + std::to_string(id) + " ") + w;
@@ -1203,7 +1094,6 @@ std::string thread_summary() {
     return std::to_string(live - waiting) + " of " + std::to_string(live) + " EE threads run or are ready, " + std::to_string(waiting) + " wait";
 }
 
-// A cause (INTC) or channel (DMAC) fired, called from hw.cpp right after the status bit is set: what becomes of it (PS2_TRACE_INTC).
 void trace_raise(bool dmac, unsigned cause) {
     IrqCount &n = g_irq_count[dmac][cause & 15u];
     ++n.raised;
@@ -1231,7 +1121,6 @@ void trace_raise(bool dmac, unsigned cause) {
                      static_cast<unsigned long long>(n.raised), why, g_cpu.cop0[12], have, have == 1 ? "" : "s");
 }
 
-// A direct write to INTC_STAT (reg 0, ones clear), INTC_MASK (reg 1, ones toggle) or D_STAT (reg 2, low half clears, high half toggles).
 void trace_register_write(int reg, std::uint32_t value, std::uint32_t before, std::uint32_t after) {
     static std::uint64_t seen[3];
     const bool dmac = reg == 2;
@@ -1280,7 +1169,6 @@ std::string routine_report(const char *prefix) {
     const std::uint32_t live = g_live_routine.load(std::memory_order_relaxed);
     if (!live) return {};
     const std::uint64_t since = g_live_frame.load(std::memory_order_relaxed), frames = frame_count();
-    // Read while the emulation may be running: one word each, a hint of where the code is, not an exact place.
     const std::uint32_t pc = std::atomic_ref<std::uint32_t>(g_cpu.pc).load(std::memory_order_relaxed) & ~kUnwind;
     const std::uint32_t ra = std::atomic_ref<std::uint32_t>(g_cpu.r[31].w[0]).load(std::memory_order_relaxed);
     char b[256];
@@ -1344,7 +1232,7 @@ std::string thread_report() {
             ++dormant;
             continue;
         }
-        const std::uint32_t pc = (id == g_current ? g_cpu.pc : t.context.pc) & ~kUnwind;  // bit 0 of the running pc is the dispatcher's flag
+        const std::uint32_t pc = (id == g_current ? g_cpu.pc : t.context.pc) & ~kUnwind;
         std::snprintf(b, sizeof b, "    EE thread %d%s, priority %d: ", id, id == 1 ? " (main)" : "", t.priority);
         out += b;
         out += state_words(t);
@@ -1355,10 +1243,6 @@ std::string thread_report() {
     return out;
 }
 
-// Why the handler a game installed with SetSyscall is not run, or nullptr when it is.
-// Sony's libkernel copies pieces of kernel code below 1 MiB (0x80075000 and up) and installs those too: they work on the tables of the
-// real kernel, which is not there, so the runtime's own calls answer instead. A handler in the game's own memory is plain game code: it
-// runs, translated or not (dispatch() translates or interprets it, or, in a run of port.sh, notes the address for the next build).
 const char *refuse_handler(std::uint32_t handler) {
     const std::uint32_t at = handler & 0x1FFFFFFFu;
     if (has_code(at)) return nullptr;
@@ -1369,7 +1253,6 @@ const char *refuse_handler(std::uint32_t handler) {
     const std::uint32_t segment = handler >> 29;
     if ((segment > 1u && segment != 4u && segment != 5u) || at >= kRamSize) return "the address is not main memory";
     if (at < kUserMemory) return "it lies in kernel memory, and the kernel is the runtime's own";
-    // Data or empty memory is no handler: the words up to the first jump or branch have to be instructions, and not all of them empty.
     bool any = false;
     for (std::uint32_t k = 0; k < 16u && at + 4u * k < kRamSize; ++k) {
         const std::uint32_t word = ld32(at + 4u * k);
@@ -1386,9 +1269,9 @@ void handle_syscall(Cpu &c, std::uint32_t pc) {
     std::uint32_t n = c.r[3].w[0];
     const bool interrupt_variant = (n & 0x80000000u) != 0;
     if (interrupt_variant) n = 0u - n;
-    crash::note_syscall(n, pc);  // a crash report names the game's last system call (one relaxed store)
-    std::uint32_t custom = 0;       // the game's own handler for this number,
-    const char *refused = nullptr;  // and why it is not run
+    crash::note_syscall(n, pc);
+    std::uint32_t custom = 0;
+    const char *refused = nullptr;
     if (n < 0x100u) {
         custom = ld32(kSyscallTable + n * 4u);
         if (custom && !(refused = refuse_handler(custom))) {
@@ -1397,7 +1280,6 @@ void handle_syscall(Cpu &c, std::uint32_t pc) {
             return;
         }
     }
-    // PS2_TRACE_SYS=2B,3C shows only these syscalls in the trace (a hex list), for games that call a few of them millions of times.
     static const char *trace_only = std::getenv("PS2_TRACE_SYS");
     const auto trace_shown = [&] {
         if (!trace_only) return true;
@@ -1417,8 +1299,6 @@ void handle_syscall(Cpu &c, std::uint32_t pc) {
     case 0x02: hw::gs_set_crt(arg(c, 0), arg(c, 1), arg(c, 2)); ret(c, 0); break;
     case 0x04: halt("Exit"); break;
     case 0x06: case 0x07: {
-        // LoadExecPS2(filename, argc, argv) and ExecPS2(entry, gp, argc, argv): the program ends and another starts.
-        // The strings are copied first: LoadExecPS2 clears user memory, and the new program's start-up clears its own.
         const bool load = n == 0x06;
         const std::uint32_t argc = std::min<std::uint32_t>(arg(c, load ? 1 : 2), 16u), argv = arg(c, load ? 2 : 3);
         const auto text = [](std::uint32_t at) {
@@ -1460,7 +1340,6 @@ void handle_syscall(Cpu &c, std::uint32_t pc) {
     case 0x19: case 0x1F: case 0xFD: case 0xFF: g_alarms.erase(static_cast<int>(arg(c, 0))); ret(c, 0); break;
     case 0x20: ret(c, create_thread(c)); break;
     case 0x21: {
-        // Only a dormant thread can be deleted, so never the running one.
         Thread *t = thread(static_cast<int>(arg(c, 0)));
         if (!t || t->status != kDormant) { ret(c, -1); break; }
         ret(c, t->id);
@@ -1479,7 +1358,6 @@ void handle_syscall(Cpu &c, std::uint32_t pc) {
     case 0x23: exit_current(c, false); break;
     case 0x24: exit_current(c, true); break;
     case 0x25: case 0x26: {
-        // The running thread and a dormant one cannot be terminated.
         Thread *t = thread(static_cast<int>(arg(c, 0)));
         if (!t || t == current() || t->status == kDormant) { ret(c, -1); break; }
         for (auto &[id, s] : g_semas) s.waiters.erase(std::remove(s.waiters.begin(), s.waiters.end(), t->id), s.waiters.end());
@@ -1492,8 +1370,6 @@ void handle_syscall(Cpu &c, std::uint32_t pc) {
         if (!t) { ret(c, -1); break; }
         ret(c, t->priority);
         t->priority = static_cast<int>(arg(c, 1)) & (kMaxPriority - 1);
-        // It goes to the end of the line of its new priority, the running thread too and also with the number it had: Rule of Rose's alarm
-        // handler hands the processor over by moving the running thread away and back (issue #320).
         if (t->status == kReady || t->status == kRun) t->order = ++g_order;
         if (n == 0x29) reschedule(c);
         else g_reschedule = true;
@@ -1530,8 +1406,6 @@ void handle_syscall(Cpu &c, std::uint32_t pc) {
     case 0x30: case 0x31: {
         const int id = static_cast<int>(arg(c, 0));
         write_thread_status(id, arg(c, 1));
-        // The kernel returns the status of the thread slot, which is 0 once its thread is gone; a game that waits for a worker
-        // thread to disappear polls for that (follows upstream 507fe38). Ids outside the 256 slots still give -1.
         const Thread *t = thread(id);
         const int status = t && t->wait == kWaitPace ? (t->status == kWaitSuspend ? kSuspend : kReady) : t ? t->status : 0;
         ret(c, t ? status : id >= 0 && id < 256 ? 0 : -1);
@@ -1545,8 +1419,6 @@ void handle_syscall(Cpu &c, std::uint32_t pc) {
         break;
     }
     case 0x33: case 0x34: {
-        // A thread cannot wake itself, and a dormant thread has nothing to wake. The interrupt variant
-        // keeps counting for the thread it interrupted.
         Thread *t = thread(static_cast<int>(arg(c, 0)));
         if (!t || t->status == kDormant || (n == 0x33 && t == current())) { ret(c, -1); break; }
         ret(c, t->id);
@@ -1565,21 +1437,18 @@ void handle_syscall(Cpu &c, std::uint32_t pc) {
         break;
     }
     case 0x37: case 0x38: {
-        // A thread is suspended once: a dormant or already suspended thread fails.
         Thread *t = thread(static_cast<int>(arg(c, 0)));
         if (!t || t->status == kDormant || t->status == kSuspend || t->status == kWaitSuspend) { ret(c, -1); break; }
         ret(c, t->id);
         if (t->status == kWait) t->status = kWaitSuspend;
         else if (t->status == kReady) t->status = kSuspend;
         else if (n == 0x37) {
-            // The running thread shows as suspended at once, but only stops if another thread is ready to run.
             t->status = kSuspend;
             if (best_ready()) reschedule(c);
         }
         break;
     }
     case 0x39: case 0x3A: {
-        // Only a suspended thread can be resumed, so not the running one.
         Thread *t = thread(static_cast<int>(arg(c, 0)));
         if (!t || (t->status != kSuspend && t->status != kWaitSuspend)) { ret(c, -1); break; }
         ret(c, t->id);
@@ -1680,22 +1549,15 @@ void handle_syscall(Cpu &c, std::uint32_t pc) {
     case 0x4A: g_osd_config = ld32(arg(c, 0)); ret(c, 0); break;
     case 0x4B: st32(arg(c, 0), g_osd_config); ret(c, 0); break;
     case 0x63: case 0x67: {
-        // GetCop0 / iGetCop0 use the same register values as MFC0, including the running Count.
         const auto reg = arg(c, 0);
         ret(c, reg < 32 ? static_cast<std::int32_t>(mfc0(c, reg, 0)) : 0);
         break;
     }
     case 0x64: case 0x68:
-        // FlushCache(2) invalidates instructions; (3) invalidates both caches.
-        // A rewritten window must be matched again before its native code runs.
         if (arg(c, 0) == 2 || arg(c, 0) == 3) invalidate_window_instances();
         ret(c, 0);
         break;
-    // KSeg0 (0x60), EnableCache (0x61), DisableCache (0x62): cache and segment controls. The numbers are those of
-    // ps2sdk's syscallnr.h (AFL-2.0); EnableCache/DisableCache take CPU_DATA_CACHE (1) and CPU_INSTRUCTION_CACHE (2) in
-    // their argument (ps2sdk kernel.h). The recompiled code has no caches to switch, so they do nothing and return 0.
     case 0x60: case 0x61: case 0x62: ret(c, 0); break;
-    // SetTLBEntry: ps2sdk's exit code writes all 48 entries back. The memory map is fixed here, so the entry is accepted and dropped.
     case 0x56: ret(c, 0); break;
     case 0x5B: case 0x6B: ret(c, 0); break;
     case 0x70: ret(c, static_cast<std::int64_t>(hw::gs_imr())); break;
@@ -1725,9 +1587,6 @@ void handle_syscall(Cpu &c, std::uint32_t pc) {
     case 0x79: sif::set_reg(arg(c, 0), arg(c, 1)); ret(c, 0); break;
     case 0x7A: ret(c, static_cast<std::int32_t>(sif::get_reg(arg(c, 0)))); break;
     case 0x7C: {
-        // Deci2Call: a retail console has no DECI2 manager, so opening a socket fails. A game
-        // that gets a valid socket sends its TTY output over it and waits forever for the
-        // write-done event that only a debugger would deliver.
         const std::uint32_t fn = arg(c, 0);
         ret(c, fn >= 1 && fn <= 6 ? -1 : 0);
         break;
@@ -1838,22 +1697,16 @@ const char *syscall_name(std::uint32_t n) {
 namespace ps2 {
 
 void syscall(Cpu &c, std::uint32_t pc) {
-    const fp::HostFloats host;  // (ps2/fpu.hpp)
-    ++hw::g_slow_seq;  // a system call is something a waiting loop is not skipped over (hw.cpp, spin_watch)
+    const fp::HostFloats host;
+    ++hw::g_slow_seq;
     kernel::handle_syscall(c, pc);
-    // On the console a system call returns with ERET, and an interrupt that is pending and enabled at that moment is taken at
-    // once, before the next instruction of the caller. That matters when the call itself unmasked it: EnableDmac(1) with the
-    // channel's status bit already set (a transfer that ended while the channel was masked) runs the DMAC handler right on
-    // return. Without this the handler ran only at the next preemption point, some instructions later, after the caller had
-    // already looked at the state the handler changes (GTA Vice City's DMA queue: the kick saw "not busy", the handler then
-    // started and drained the queue, and the kick started an empty slot that nothing ever finished: black screen after the films).
     if (kernel::interruptible() && (hw::intc_pending() || hw::dmac_pending())) c.pc |= kUnwind;
 }
 
 std::uint32_t mfc0(Cpu &c, std::uint32_t reg, std::uint32_t) {
     switch (reg) {
     case 9:
-        hw::g_store_probe.changed = true;  // the time decides what comes next, even when no register keeps it (yield_watch)
+        hw::g_store_probe.changed = true;
         return static_cast<std::uint32_t>(now()) + c.cop0[9];
     case 12: return c.cop0[12];
     case 15: return 0x2E20u;
@@ -1863,8 +1716,6 @@ std::uint32_t mfc0(Cpu &c, std::uint32_t reg, std::uint32_t) {
 
 void mtc0(Cpu &c, std::uint32_t reg, std::uint32_t value) {
     const bool was = kernel::interrupts_enabled();
-    // Count goes on from the value the program writes: cop0[9] holds the distance to our cycle counter (0 until a program writes Count).
-    // Unreal Engine 2 on the PS2 sets it to 0 at every vertical blank and adds up what it read: Ghost Recon 2, public #141.
     c.cop0[reg] = reg == 9 ? value - static_cast<std::uint32_t>(now()) : value;
     if (reg == 12 && !was) kernel::take_pending(c);
 }
@@ -1895,7 +1746,7 @@ std::function<void()> alarm_action(int id) {
 
 void state(ps2::state::Stream &s) {
     s.tag("eekern");
-    g_yield = YieldWatch{};  // not in the file: the run that saves and the run that loads both start to look anew
+    g_yield = YieldWatch{};
     if (s.saving() && (g_in_handler || !g_guest_calls.empty())) throw std::runtime_error("the EE is inside an interrupt handler");
     s.map(g_threads);
     s.map(g_semas, [&s](Semaphore &v) {
@@ -1920,7 +1771,7 @@ void state(ps2::state::Stream &s) {
     s.pod(g_osd_config);
     s.pod(g_boot_argc);
     s.pod(g_boot_argv);
-    if (s.version() >= 10) {  // the picture pace's last picture and a hold that is due (an older state has neither)
+    if (s.version() >= 10) {
         s.pod(g_pace.have_last);
         std::uint64_t last = g_pace.saved();
         s.pod(last);
@@ -1946,7 +1797,7 @@ void state(ps2::state::Stream &s) {
         s.pod(g_pace_decoded);
     } else if (s.loading()) {
         line_up_free_threads();
-        g_pace_busy = {};  // not saved (pace.hpp, Busy): the first copy hold after a load goes to the thread that runs next
+        g_pace_busy = {};
         g_pace_vblank = frame_count();
         g_pace_held = 0;
         for (const auto &[id, t] : g_threads) g_pace_held += t.wait == kWaitPace;

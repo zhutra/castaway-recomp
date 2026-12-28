@@ -1,5 +1,4 @@
 const SHARPNESS: f32 = 0.14;
-// Smooth edges: how slanted an edge must be (smaller direction part / larger one) and how far along it the blend may reach.
 const EDGE_SLANT: f32 = 0.04;
 const EDGE_REACH: f32 = 6.0;
 
@@ -31,11 +30,6 @@ fn vs(@builtin(vertex_index) i: u32) -> VertexOut {
     return o;
 }
 
-// Three ways to enlarge the picture to the window (bit 2 below). Sharp (the default of bit 1 = 0): every PS2 pixel stays a hard square and only
-// its border blends, the way an emulator shows it. Soft (bit 1): a plain smooth blend between neighbouring pixels everywhere,
-// which is closest to what a TV did to the picture. Sharp (bit 2): see sharp_scene.
-// Bits 12-13 are the quick menu's Bilinear filter for the soft and crisp looks: 0 as the look says, 1 off (the nearest pixel),
-// 2 smooth, 3 sharp. blit.blend: 0 the picture alone, 1 averaged with the previous field, 2 the picture blended over three lines of itself.
 fn sample(base: u32, uv: vec2<f32>) -> vec4<f32> {
     let size = vec2<f32>(f32(blit.width), f32(blit.height));
     let t = uv * size;
@@ -62,7 +56,6 @@ fn sample(base: u32, uv: vec2<f32>) -> vec4<f32> {
     let f = p - origin;
     let x = i32(origin.x);
     let y = i32(origin.y);
-    // Precompute the two clamped columns and two clamped row bases once instead of repeating them per tap.
     let max_x = i32(blit.width) - 1;
     let max_y = i32(blit.height) - 1;
     let x0 = u32(clamp(x, 0, max_x));
@@ -87,16 +80,12 @@ fn scene(uv: vec2<f32>) -> vec3<f32> {
     return c;
 }
 
-// Catmull-Rom weights (the cubic that passes through every source pixel and has a little overshoot at edges) for the four source
-// pixels at offsets -1, 0, 1, 2 around a position with fraction f. Published in 1974; this is the textbook polynomial.
 fn catmull_rom(f: f32) -> vec4<f32> {
     let f2 = f * f;
     let f3 = f2 * f;
     return vec4<f32>(-0.5 * f3 + f2 - 0.5 * f, 1.5 * f3 - 2.5 * f2 + 1.0, -1.5 * f3 + 2.0 * f2 + 0.5 * f, 0.5 * f3 - 0.5 * f2);
 }
 
-// Bilinear weights over the four source columns (or rows) -1, 0, 1, 2 around the pixel at floor(p), for a position u (in pixels
-// from floor(p), between -1 and 2).
 fn linear_weights(u: f32) -> vec4<f32> {
     let b = floor(u);
     let t = u - b;
@@ -109,14 +98,6 @@ fn row4(a: vec3<f32>, b: vec3<f32>, c: vec3<f32>, d: vec3<f32>, w: vec4<f32>) ->
     return a * w.x + b * w.y + c * w.z + d * w.w;
 }
 
-// Sharp look: a Catmull-Rom cubic enlargement (text and the health bar keep their edges, unlike a plain blend), then a light
-// contrast-adaptive sharpening: the pixel is pushed away from the average of its four neighbours on the screen, less where the
-// neighbourhood is already near black or white (so that edges do not get halos). Written from the public description of the idea
-// (the amount follows how much room there is to the nearest of 0 and 1), not from any source code.
-// The 4x4 source pixels around the position are read once (16 reads; the soft look reads 4) into named variables (an array that is
-// indexed while running was slower on the Intel chip), and the cubic and the four neighbour blends are all taken from them.
-// With `edges` the edge smoothing follows (edge_aa), and the five source pixels its test reads, which always lie in this 4x4 block,
-// are taken from these reads: the same values, without reading them again.
 fn sharp_scene(uv: vec2<f32>, edges: bool) -> vec3<f32> {
     let size = vec2<f32>(f32(blit.width), f32(blit.height));
     let p = uv * size - 0.5;
@@ -124,9 +105,6 @@ fn sharp_scene(uv: vec2<f32>, edges: bool) -> vec3<f32> {
     let f = p - origin;
     let x = i32(origin.x);
     let y = i32(origin.y);
-    // Precompute the 4 clamped X indices and 4 clamped Y row bases once instead of 16 times, and hoist the
-    // interlace blend branch out of the 16 reads so non-interlaced frames skip 16 uniform branches and
-    // interlaced frames coalesce reads per field buffer.
     let max_x = i32(blit.width) - 1;
     let max_y = i32(blit.height) - 1;
     let x0 = u32(clamp(x - 1, 0, max_x));
@@ -182,7 +160,6 @@ fn sharp_scene(uv: vec2<f32>, edges: bool) -> vec3<f32> {
         t20 = u10 * 0.25 + u20 * 0.5 + u30 * 0.25; t21 = u11 * 0.25 + u21 * 0.5 + u31 * 0.25; t22 = u12 * 0.25 + u22 * 0.5 + u32 * 0.25; t23 = u13 * 0.25 + u23 * 0.5 + u33 * 0.25;
         t30 = u20 * 0.25 + u30 * 0.75; t31 = u21 * 0.25 + u31 * 0.75; t32 = u22 * 0.25 + u32 * 0.75; t33 = u23 * 0.25 + u33 * 0.75;
     }
-    // one screen pixel in source pixels (at most one source pixel, so the neighbours stay inside the 4x4 block)
     let d = clamp(size / vec2<f32>(f32(blit.out_width), f32(blit.out_height)), vec2<f32>(0.0), vec2<f32>(0.99));
     let cx = catmull_rom(f.x);
     let cy = catmull_rom(f.y);
@@ -193,7 +170,6 @@ fn sharp_scene(uv: vec2<f32>, edges: bool) -> vec3<f32> {
     let wyn = linear_weights(f.y - d.y);
     let wys = linear_weights(f.y + d.y);
     let c = row4(t00, t01, t02, t03, cx) * cy.x + row4(t10, t11, t12, t13, cx) * cy.y + row4(t20, t21, t22, t23, cx) * cy.z + row4(t30, t31, t32, t33, cx) * cy.w;
-    // Share the four horizontal linear blends between the north and south neighbours (identical arithmetic, half the row4s).
     let r0_lx = row4(t00, t01, t02, t03, lx);
     let r1_lx = row4(t10, t11, t12, t13, lx);
     let r2_lx = row4(t20, t21, t22, t23, lx);
@@ -208,33 +184,24 @@ fn sharp_scene(uv: vec2<f32>, edges: bool) -> vec3<f32> {
     let k = -amp * SHARPNESS;
     let sharp = (c + (n + s + w + e) * k) / (1.0 + 4.0 * k);
     if (!edges) { return sharp; }
-    // edge_aa's source pixel (the one uv falls in) is the block's (1, 1) or (2, 2) or a mix of the two per axis
     let at = vec2<i32>(floor(uv * size));
     let dx = at.x - x;
     let dy = at.y - y;
     if (dx < 0 || dx > 1 || dy < 0 || dy > 1) { return edge_aa(uv, sharp); }
     let xl = dx == 1;
     let yl = dy == 1;
-    // the corners of the 3x3 around it and its middle: block columns dx, dx + 1, dx + 2 and rows dy, dy + 1, dy + 2
     let nw = luma(select(select(t00, t01, xl), select(t10, t11, xl), yl));
     let ne = luma(select(select(t02, t03, xl), select(t12, t13, xl), yl));
     let sw = luma(select(select(t20, t21, xl), select(t30, t31, xl), yl));
     let se = luma(select(select(t22, t23, xl), select(t32, t33, xl), yl));
     let m = luma(select(select(t11, t12, xl), select(t21, t22, xl), yl));
-    // (edge_tail reads the plain blend scene(uv) again: the same blend from the block's middle four gave a few window pixels one step
-    // apart, PS2_BLIT_CHECK, since the compiler rounds the position's arithmetic differently there)
     return edge_tail(uv, sharp, nw, ne, sw, se, m);
 }
 
 fn luma(c: vec3<f32>) -> f32 { return dot(c, vec3<f32>(0.299, 0.587, 0.114)); }
 
 fn edge_aa(uv: vec2<f32>, center: vec3<f32>) -> vec3<f32> {
-    // Fast approximate edge AA, evaluated in image space. Flat regions return
-    // unchanged, while edge direction controls subpixel reconstruction.
-    // The edge test reads the five source pixels around this one (one read each, instead of a smooth
-    // blend per neighbour): most of the picture is flat and stops here, so this is what the picture costs.
     let c = vec2<i32>(floor(uv * vec2<f32>(f32(blit.width), f32(blit.height))));
-    // Precompute the 3 clamped columns and 3 clamped row bases once, and hoist blit.blend out of the 5 reads.
     let max_x = i32(blit.width) - 1;
     let max_y = i32(blit.height) - 1;
     let xm = u32(clamp(c.x - 1, 0, max_x));
@@ -265,7 +232,6 @@ fn edge_aa(uv: vec2<f32>, center: vec3<f32>) -> vec3<f32> {
     return edge_tail(uv, center, nw, ne, sw, se, m);
 }
 
-// The rest of edge_aa from the brightness of the five source pixels.
 fn edge_tail(uv: vec2<f32>, center: vec3<f32>, nw: f32, ne: f32, sw: f32, se: f32, m: f32) -> vec3<f32> {
     let texel_step = 1.0 / vec2<f32>(f32(blit.width), f32(blit.height));
     let low = min(m, min(min(nw, ne), min(sw, se)));
@@ -273,17 +239,10 @@ fn edge_tail(uv: vec2<f32>, center: vec3<f32>, nw: f32, ne: f32, sw: f32, se: f3
     if (high - low < max(0.0312, high * 0.125)) { return center; }
     var direction = vec2<f32>(-((nw + ne) - (sw + se)), (nw + sw) - (ne + se));
     let reduce = max((nw + ne + sw + se) * 0.03125, 0.0078125);
-    // The dotted noise the first version left along hard edges (health bar ends, text) came from here: an edge that is nearly
-    // straight up/down or left/right got a direction of up to 8 source pixels, so the blend reached far along the edge and pulled in
-    // unrelated dark and bright pixels as dots and ticks. A straight edge has no stairs to smooth, so it is left alone, and the
-    // reach along a slanted one is at most EDGE_REACH source pixels.
     let ax = abs(direction.x);
     let ay = abs(direction.y);
     if (min(ax, ay) < max(max(ax, ay) * EDGE_SLANT, reduce)) { return center; }
     direction = clamp(direction / (min(ax, ay) + reduce), vec2<f32>(-EDGE_REACH), vec2<f32>(EDGE_REACH)) * texel_step;
-    // The blends along the edge are taken from the plain smooth blend (4 reads each; the cubic would cost 16 each), and what they change
-    // against the plain blend at this pixel is added to `center`. For the soft and crisp looks `center` is that blend itself, so the
-    // result is the blend along the edge; for Sharp the cubic and the sharpening stay (text stays crisp) and the stairs are smoothed on top.
     let plain = scene(uv);
     let a = 0.5 * (scene(uv - direction / 6.0) + scene(uv + direction / 6.0));
     let b = a * 0.5 + 0.25 * (scene(uv - direction * 0.5) + scene(uv + direction * 0.5));
@@ -291,13 +250,11 @@ fn edge_tail(uv: vec2<f32>, center: vec3<f32>, nw: f32, ne: f32, sw: f32, se: f3
     return center + (select(b, a, lb < low || lb > high) - plain);
 }
 
-// A plain smooth blend of the four source pixels around p (in source pixels, from the corner of the first).
 fn smooth_at(p: vec2<f32>) -> vec3<f32> {
     let origin = floor(p);
     let f = p - origin;
     let x = i32(origin.x);
     let y = i32(origin.y);
-    // Precompute the two clamped columns and two clamped row bases once, and hoist blit.blend out of the 4 reads.
     let max_x = i32(blit.width) - 1;
     let max_y = i32(blit.height) - 1;
     let x0 = u32(clamp(x, 0, max_x));
@@ -321,9 +278,6 @@ fn smooth_at(p: vec2<f32>) -> vec3<f32> {
     return mix(top, bottom, f.y);
 }
 
-// A picture bigger than the window (an upscaled one in a smaller window): the looks above enlarge, and reading a few source pixels
-// per screen pixel skips the rest, which put jagged steps along thin edges such as text. Here every screen pixel is the average of
-// the source area it covers (2 to 6 smooth reads each way), the clean reduction that upscaling is for; it needs no edge smoothing.
 fn reduced_scene(uv: vec2<f32>) -> vec3<f32> {
     let size = vec2<f32>(f32(blit.width), f32(blit.height));
     let footprint = size / vec2<f32>(f32(blit.out_width), f32(blit.out_height));
@@ -341,8 +295,6 @@ fn reduced_scene(uv: vec2<f32>) -> vec3<f32> {
 
 @fragment
 fn fs(in: VertexOut) -> @location(0) vec4<f32> {
-    // Optional overscan crop (bits 8..10 of blit.options: 0=off, 1=3%, 2=5%, 3=7%, 4=10%)
-    // trims CRT overscan margins so the active picture fills the viewport edge-to-edge.
     let crop_idx = (blit.options >> 8u) & 7u;
     var crop = 0.0;
     if (crop_idx == 1u) { crop = 0.03; }

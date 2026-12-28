@@ -28,9 +28,6 @@ std::uint32_t g_outside_hits[kOutside];
 std::uintptr_t g_base = 0;
 std::uint64_t g_samples = 0, g_lost = 0;
 std::uint64_t g_from = 0;
-// The sampling clock: the CPU time of the thread that arms it (the emulation thread, from the vblank hook), with the signal sent to
-// that thread only, so the samples are the emulation thread's as on Windows (host/profile_win.cpp). ITIMER_PROF, the old clock,
-// counts the whole process and its signal lands on whichever thread is running (vector and drawing threads too): PS2_PROFILE_ALL=1.
 timer_t g_timer{};
 bool g_thread_timer = false;
 

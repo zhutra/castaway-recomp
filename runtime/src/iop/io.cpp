@@ -30,10 +30,6 @@ struct File {
 
 std::map<int, File> g_files;
 
-// The drivers that games' modules add with AddDrv (ioman 1.4, the iomanX layout: an iop_device_t with the name at +0 and the ops table
-// at +16, whose first two entries are init and deinit; 16 places, ps2sdk iomanX.c, AFL-2.0). Only AddDrv and DelDrv use it so far:
-// file calls on such a device are not passed to the driver yet (open says so). Not in save states, whose layout stays: after a state is
-// loaded, a DelDrv of a driver added before it fails, as it did before this table.
 struct Device {
     std::string name;
     std::uint32_t address;
@@ -52,10 +48,6 @@ std::string device_of(const std::string &path) {
     return lower_device(colon == std::string::npos ? "" : path.substr(0, colon));
 }
 
-// The region letter of rom0:ROMVER ("0220EC20060210": version 2.20, region E, retail, built 2006-02-10) follows the disc: the game
-// ID in front of the boot file in SYSTEM.CNF's BOOT2 line says where a disc was sold (SCUS, SLUS, PBPX: America; SLES, SCES, PCPX:
-// Europe; SLPS, SCPS, SLPM, PAPX: Japan; SLKA, SCKA: Korea (K); SLAJ, SCAJ: Asia (H)). A game reads it to pick its language or video mode.
-// Without a disc or a name this tells nothing and the European one stays, as before.
 char disc_region() {
     const auto cnf = disc::find("SYSTEM.CNF");
     if (!cnf || cnf->directory || cnf->size == 0 || cnf->size > 65536) return 'E';
@@ -174,7 +166,6 @@ void reset() {
 }
 
 namespace ps2::iop {
-// libs.cpp: a guest size that reaches past the end of memory is said (rate-limited), and a fill stays inside the IOP's memory.
 void bad_span(const char *what, std::uint32_t address, std::uint64_t size, const char *outcome);
 void fill_ram(const char *what, std::uint32_t dst, std::uint8_t value, std::uint64_t n);
 }
@@ -192,9 +183,6 @@ void def(const char *library, std::uint32_t index, const char *name, std::functi
     });
 }
 
-// A driver's init or deinit runs inside the ioman call, as on the console: the HLE call goes on into the driver's function, with the
-// device as its argument, and that returns to `back`, which finishes the ioman call. The caller's return address and the device wait on
-// the guest stack (above the 16 bytes the callee may use for its arguments), so a state saved while the driver runs keeps them.
 void call_driver(Cpu &c, std::uint32_t function, std::uint32_t device, std::uint32_t back) {
     c.r[29] -= 32;
     write32(c.r[29] + 16, c.r[31]);
@@ -214,8 +202,8 @@ void back_from_driver(Cpu &c, std::uint32_t &device) {
     c.npc = ra + 4;
 }
 
-std::uint32_t g_added_back = 0, g_deleted_back = 0;    // where the two return stubs are now
-std::uint32_t g_added_boot = 0, g_deleted_boot = 0;    // where this boot made them (set by install_io_stubs)
+std::uint32_t g_added_back = 0, g_deleted_back = 0;
+std::uint32_t g_added_boot = 0, g_deleted_boot = 0;
 
 }
 
@@ -225,7 +213,6 @@ void install_io() {
     def("ioman", 4, "open", [](Cpu &c) { c.r[2] = static_cast<std::uint32_t>(io::open(ram_string(arg(c, 0)), arg(c, 1))); });
     def("ioman", 5, "close", [](Cpu &c) { c.r[2] = static_cast<std::uint32_t>(io::close(static_cast<int>(arg(c, 0)))); });
     def("ioman", 6, "read", [](Cpu &c) {
-        // More than the IOP's whole memory cannot land anywhere: cut, so a bad size does not ask the host for up to 4 GiB.
         std::uint32_t size = arg(c, 2);
         if (size > kRamSize) { bad_span("ioman read", arg(c, 1), size, "cut to 2 MiB"); size = kRamSize; }
         std::vector<std::uint8_t> buffer(size);
@@ -252,9 +239,6 @@ void install_io() {
         write32(p + 8, size);
         c.r[2] = 0;
     });
-    // AddDrv(device) and DelDrv(name) as ps2sdk's iomanX does them: a free place (16) or the name, then the driver's init (deinit), whose
-    // result below 0 makes the call fail and keeps the table as it was. Every call is shown: a game adds few drivers, and a driver that is
-    // missing or fails is worth seeing in a tester's log. Their two return stubs come from install_io_stubs, after the rest of the boot.
     def("ioman", 20, "AddDrv", [](Cpu &c) {
         const std::uint32_t device = arg(c, 0), ops = read32(device + 16), init = ops ? read32(ops) : 0;
         const std::string name = ram_string(read32(device));
@@ -274,12 +258,10 @@ void install_io() {
         io::g_devices.erase(it);
         c.r[2] = 0;
     });
-    // The rest is not done: each answers -1 and says so the first time a game calls it, by default, so a tester's normal log shows a
-    // driver or a game that needs it. Names from ps2sdk's ioman 1.4 export table (iomanX exports.tab).
     struct Missing {
         std::uint32_t index;
         const char *name;
-        bool path; // the first argument is a path or a name (else a file or directory descriptor)
+        bool path;
     };
     static const Missing kMissing[] = {{9, "ioctl", false},  {10, "remove", true}, {11, "mkdir", true}, {12, "rmdir", true},
                                        {13, "dopen", true},  {14, "dclose", false}, {15, "dread", false}, {17, "chstat", true},
@@ -296,10 +278,6 @@ void install_io() {
         });
 }
 
-// The return stubs of AddDrv and DelDrv. The boot hands out the kernel area's stubs one after the other, and a saved state keeps
-// their addresses and the words in them in its memory image, so a stub that comes before the others moves all of them: a state
-// saved before these two existed then loaded with the RPC loop's stubs at other addresses and the IOP's sound and disc calls
-// never finished. These come last (after install_sif), so every older address stays where it was.
 void install_io_stubs() {
     g_added_back = hle_stub([](Cpu &c) {
         std::uint32_t device = 0;
@@ -323,8 +301,6 @@ void install_io_stubs() {
     g_deleted_boot = g_deleted_back;
 }
 
-// A state saved when these two stubs came first in the kernel area (before the RPC loop's) keeps them at `first` and `first + 16`; any
-// other state has them where this boot made them (`first` is 0). Adds the moves from where they are now, and notes the new places.
 void plan_io_stubs(std::vector<std::pair<std::uint32_t, std::uint32_t>> &moves, std::uint32_t first) {
     const std::uint32_t added = first ? first : g_added_boot, deleted = first ? first + 16 : g_deleted_boot;
     moves.emplace_back(g_added_back, added);

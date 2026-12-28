@@ -27,12 +27,11 @@ using Options = Pcsx2Config::GSOptions;
 enum class Result
 {
 	set,
-	hint,    // PCSX2 only shows a message for it
-	unknown, // no such fix, or no such function in the renderer
-	value,   // PCSX2 ignores a value out of range too
+	hint,
+	unknown,
+	value,
 };
 
-// PCSX2 takes these back at 1x (GSOptions::MaskUpscalingHacks); here only for the log.
 constexpr std::string_view kAboveNative[] = {"alignSprite", "mergeSprite", "forceEvenSpritePosition", "bilinearUpscale", "nativePaletteDraw", "halfPixelOffset",
 	"roundSprite", "nativeScaling"};
 
@@ -51,10 +50,8 @@ constexpr T before(T count)
 	return static_cast<T>(static_cast<int>(count) - 1);
 }
 
-// own: the player's, not the list's. The list only fills in what is still "automatic" or lowers it; the player's value counts as it is.
 Result set_fix(Options& gs, std::string_view name, std::string_view text, bool own)
 {
-	// Functions of the renderer, by name. By hand, 0 takes the list's one out.
 	const auto function = [&](s16& field, s16 (*lookup)(std::string_view)) {
 		const s16 id = lookup(text);
 		if (id < 0 && !(own && text == "0"))
@@ -160,7 +157,6 @@ Result set_fix(Options& gs, std::string_view name, std::string_view text, bool o
 	}
 	if (name == "gpuPaletteConversion")
 	{
-		// 2: on if whole textures are preloaded, else as it was
 		if (value <= 1)
 			gs.GPUPaletteConversion = value != 0;
 		else if (gs.TexturePreloading == TexturePreloadingLevel::Full)
@@ -208,7 +204,6 @@ std::vector<Fix> split(std::string_view entry)
 
 void add(std::string& list, const std::string& item) { list += (list.empty() ? "" : ", ") + item; }
 
-// The hints PCSX2 shows on the screen: what the list would rather have and the settings do not give.
 std::string hints(const Options& gs, const std::vector<Fix>& fixes)
 {
 	std::string text;
@@ -226,7 +221,7 @@ std::string hints(const Options& gs, const std::vector<Fix>& fixes)
 	return text;
 }
 
-} // namespace
+}
 
 std::string list_serial(std::string_view name)
 {
@@ -284,7 +279,6 @@ std::string apply_fixes(Options& gs, const FixSettings& settings)
 	if (!missing.empty())
 		log += "not possible here, left out of " + serial + "'s fixes: " + missing + "\n";
 
-	// The player's own settings: as they are, at 1x too.
 	std::string own;
 	missing.clear();
 	if (settings.blending >= 0)
@@ -304,4 +298,4 @@ std::string apply_fixes(Options& gs, const FixSettings& settings)
 	return log;
 }
 
-} // namespace ps2::gs::pcsx2
+}

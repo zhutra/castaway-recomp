@@ -19,7 +19,7 @@ std::uint64_t block_hash(std::uint32_t p, const std::uint32_t *words, std::uint1
     for (std::uint16_t i = 0; i < n; ++i) h = (h ^ words[i]) * 0x100000001B3ull;
     return h;
 }
-}  // namespace ps2::iop::live
+}
 
 #else
 
@@ -56,7 +56,7 @@ namespace {
 using Clock = lb::Clock;
 
 constexpr const char *kGeneratorVersion = "iop-live-v1";
-constexpr std::size_t kFew = 8;  // blocks
+constexpr std::size_t kFew = 8;
 
 struct ExportEntry {
     std::uint32_t p;
@@ -69,31 +69,29 @@ struct State {
     std::condition_variable wake;
     std::vector<BlockInput> pending;
     std::vector<CompiledBlock> done;
-    std::unordered_set<std::uint64_t> seen;  // deduplicates queued/compiled (p, hash)
+    std::unordered_set<std::uint64_t> seen;
     fs::path cache;
     fs::path compiler;
     std::uint64_t stamp = 0;
     std::vector<std::string> flags;
-    // The compiler runs beside the game, so it is started seldom and for many blocks at once: a block has to be worth it (`hot` runs
-    // in 4 seconds, about 8 a frame), and the worker waits until `chunk` blocks are there or the oldest one has waited `delay_ms`. Their libraries are in the cache at the next start.
     std::uint32_t hot = 2000;
     int delay_ms = 20000;
     std::size_t chunk = 128;
     bool stopping = false;
-    bool end_asked = false;             // stop_at_run_end was called (the thread that ends the run)
-    std::atomic<bool> working{false};   // the worker makes a library (set under mutex)
+    bool end_asked = false;
+    std::atomic<bool> working{false};
     std::atomic<bool> cancel{false};
     bool worker = false;
     bool active = false;
     bool keep_work = false;
     bool stats = false;
     int failures = 0;
-    int libraries = 0;                  // these three are the worker's, for print_stats
+    int libraries = 0;
     double compiler_seconds = 0, compiler_cpu = 0;
     Clock::time_point began = Clock::now();
 };
 
-State *g = nullptr;  // never freed: background worker may still be running at process exit
+State *g = nullptr;
 
 void say(const char *format, auto... args) {
     const double secs = g ? lb::seconds_since(g->began) : 0.0;
@@ -128,8 +126,6 @@ bool is_cache_library(const fs::path &p, std::string &prefix) {
     return true;
 }
 
-// ---------------------------------------------------------------------------------------------------------------- codegen
-
 inline std::int32_t simm(std::uint32_t w) { return static_cast<std::int16_t>(w & 0xFFFFu); }
 
 void emit_u32(std::string &out, std::uint32_t v) {
@@ -152,7 +148,6 @@ void emit_bail(std::string &out, std::uint32_t idx, std::uint32_t n) {
     out += buf;
 }
 
-// Emit C++ for one R3000 instruction inside a block. Matches runtime/src/iop/cpu.cpp block semantics exactly.
 void emit_insn(std::string &out, std::uint32_t w, std::uint32_t idx, std::uint32_t n, std::uint32_t bp) {
     const std::uint32_t op = w >> 26;
     const std::uint32_t rs = (w >> 21) & 31u;
@@ -167,29 +162,29 @@ void emit_insn(std::string &out, std::uint32_t w, std::uint32_t idx, std::uint32
     if (op == 0x00) {
         const std::uint32_t fn = w & 63u;
         switch (fn) {
-        case 0x00:  // sll
+        case 0x00:
             if (rd) { std::snprintf(buf, sizeof buf, "  r[%u] = r[%u] << %uu;\n", rd, rt, sa); out += buf; }
             return;
-        case 0x02:  // srl
+        case 0x02:
             if (rd) { std::snprintf(buf, sizeof buf, "  r[%u] = r[%u] >> %uu;\n", rd, rt, sa); out += buf; }
             return;
-        case 0x03:  // sra
+        case 0x03:
             if (rd) { std::snprintf(buf, sizeof buf, "  r[%u] = static_cast<std::uint32_t>(static_cast<std::int32_t>(r[%u]) >> %uu);\n", rd, rt, sa); out += buf; }
             return;
-        case 0x04:  // sllv
+        case 0x04:
             if (rd) { std::snprintf(buf, sizeof buf, "  r[%u] = r[%u] << (r[%u] & 31u);\n", rd, rt, rs); out += buf; }
             return;
-        case 0x06:  // srlv
+        case 0x06:
             if (rd) { std::snprintf(buf, sizeof buf, "  r[%u] = r[%u] >> (r[%u] & 31u);\n", rd, rt, rs); out += buf; }
             return;
-        case 0x07:  // srav
+        case 0x07:
             if (rd) { std::snprintf(buf, sizeof buf, "  r[%u] = static_cast<std::uint32_t>(static_cast<std::int32_t>(r[%u]) >> (r[%u] & 31u));\n", rd, rt, rs); out += buf; }
             return;
-        case 0x08:  // jr
+        case 0x08:
             std::snprintf(buf, sizeof buf, "  bnext = r[%u];\n", rs);
             out += buf;
             return;
-        case 0x09:  // jalr
+        case 0x09:
             if (rd) {
                 std::snprintf(buf, sizeof buf, "  { const std::uint32_t t_ = r[%u]; r[%u] = base + %uu; bnext = t_; }\n", rs, rd, idx * 4u + 8u);
             } else {
@@ -197,37 +192,37 @@ void emit_insn(std::string &out, std::uint32_t w, std::uint32_t idx, std::uint32
             }
             out += buf;
             return;
-        case 0x0F:  // sync -> nop
+        case 0x0F:
             return;
-        case 0x10:  // mfhi
+        case 0x10:
             if (rd) { std::snprintf(buf, sizeof buf, "  r[%u] = *hi;\n", rd); out += buf; }
             return;
-        case 0x11:  // mthi
+        case 0x11:
             std::snprintf(buf, sizeof buf, "  *hi = r[%u];\n", rs);
             out += buf;
             return;
-        case 0x12:  // mflo
+        case 0x12:
             if (rd) { std::snprintf(buf, sizeof buf, "  r[%u] = *lo;\n", rd); out += buf; }
             return;
-        case 0x13:  // mtlo
+        case 0x13:
             std::snprintf(buf, sizeof buf, "  *lo = r[%u];\n", rs);
             out += buf;
             return;
-        case 0x18:  // mult
+        case 0x18:
             std::snprintf(buf, sizeof buf,
                           "  { const std::int64_t m_ = static_cast<std::int64_t>(static_cast<std::int32_t>(r[%u])) * static_cast<std::int32_t>(r[%u]);"
                           " *lo = static_cast<std::uint32_t>(m_); *hi = static_cast<std::uint32_t>(static_cast<std::uint64_t>(m_) >> 32); }\n",
                           rs, rt);
             out += buf;
             return;
-        case 0x19:  // multu
+        case 0x19:
             std::snprintf(buf, sizeof buf,
                           "  { const std::uint64_t m_ = static_cast<std::uint64_t>(r[%u]) * r[%u];"
                           " *lo = static_cast<std::uint32_t>(m_); *hi = static_cast<std::uint32_t>(m_ >> 32); }\n",
                           rs, rt);
             out += buf;
             return;
-        case 0x1A:  // div
+        case 0x1A:
             std::snprintf(buf, sizeof buf,
                           "  { const auto n_ = static_cast<std::int32_t>(r[%u]), q_ = static_cast<std::int32_t>(r[%u]);"
                           " if (q_ == 0) { *lo = n_ < 0 ? 1u : 0xFFFFFFFFu; *hi = static_cast<std::uint32_t>(n_); }"
@@ -236,7 +231,7 @@ void emit_insn(std::string &out, std::uint32_t w, std::uint32_t idx, std::uint32
                           rs, rt);
             out += buf;
             return;
-        case 0x1B:  // divu
+        case 0x1B:
             std::snprintf(buf, sizeof buf,
                           "  { const std::uint32_t n_ = r[%u], q_ = r[%u];"
                           " if (q_ == 0) { *lo = 0xFFFFFFFFu; *hi = n_; }"
@@ -244,28 +239,28 @@ void emit_insn(std::string &out, std::uint32_t w, std::uint32_t idx, std::uint32
                           rs, rt);
             out += buf;
             return;
-        case 0x20: case 0x21:  // add / addu
+        case 0x20: case 0x21:
             if (rd) { std::snprintf(buf, sizeof buf, "  r[%u] = r[%u] + r[%u];\n", rd, rs, rt); out += buf; }
             return;
-        case 0x22: case 0x23:  // sub / subu
+        case 0x22: case 0x23:
             if (rd) { std::snprintf(buf, sizeof buf, "  r[%u] = r[%u] - r[%u];\n", rd, rs, rt); out += buf; }
             return;
-        case 0x24:  // and
+        case 0x24:
             if (rd) { std::snprintf(buf, sizeof buf, "  r[%u] = r[%u] & r[%u];\n", rd, rs, rt); out += buf; }
             return;
-        case 0x25:  // or
+        case 0x25:
             if (rd) { std::snprintf(buf, sizeof buf, "  r[%u] = r[%u] | r[%u];\n", rd, rs, rt); out += buf; }
             return;
-        case 0x26:  // xor
+        case 0x26:
             if (rd) { std::snprintf(buf, sizeof buf, "  r[%u] = r[%u] ^ r[%u];\n", rd, rs, rt); out += buf; }
             return;
-        case 0x27:  // nor
+        case 0x27:
             if (rd) { std::snprintf(buf, sizeof buf, "  r[%u] = ~(r[%u] | r[%u]);\n", rd, rs, rt); out += buf; }
             return;
-        case 0x2A:  // slt
+        case 0x2A:
             if (rd) { std::snprintf(buf, sizeof buf, "  r[%u] = static_cast<std::int32_t>(r[%u]) < static_cast<std::int32_t>(r[%u]);\n", rd, rs, rt); out += buf; }
             return;
-        case 0x2B:  // sltu
+        case 0x2B:
             if (rd) { std::snprintf(buf, sizeof buf, "  r[%u] = r[%u] < r[%u];\n", rd, rs, rt); out += buf; }
             return;
         default:
@@ -274,7 +269,7 @@ void emit_insn(std::string &out, std::uint32_t w, std::uint32_t idx, std::uint32
     }
 
     switch (op) {
-    case 0x01: {  // regimm (bltz/bgez/bltzal/bgezal)
+    case 0x01: {
         const std::uint32_t off = idx * 4u + 4u + (simm_u << 2);
         std::snprintf(buf, sizeof buf, "  { const bool t_ = static_cast<std::int32_t>(r[%u]) %s 0;", rs, (rt & 1u) ? ">=" : "<");
         out += buf;
@@ -286,56 +281,56 @@ void emit_insn(std::string &out, std::uint32_t w, std::uint32_t idx, std::uint32
         out += buf;
         return;
     }
-    case 0x02:  // j
+    case 0x02:
         std::snprintf(buf, sizeof buf, "  bnext = (base & 0xF0000000u) | 0x%Xu;\n", (w & 0x03FFFFFFu) << 2);
         out += buf;
         return;
-    case 0x03:  // jal
+    case 0x03:
         std::snprintf(buf, sizeof buf, "  r[31] = base + %uu; bnext = (base & 0xF0000000u) | 0x%Xu;\n", idx * 4u + 8u, (w & 0x03FFFFFFu) << 2);
         out += buf;
         return;
-    case 0x04:  // beq
+    case 0x04:
         std::snprintf(buf, sizeof buf, "  if (r[%u] == r[%u]) bnext = base + 0x%Xu;\n", rs, rt, idx * 4u + 4u + (simm_u << 2));
         out += buf;
         return;
-    case 0x05:  // bne
+    case 0x05:
         std::snprintf(buf, sizeof buf, "  if (r[%u] != r[%u]) bnext = base + 0x%Xu;\n", rs, rt, idx * 4u + 4u + (simm_u << 2));
         out += buf;
         return;
-    case 0x06:  // blez
+    case 0x06:
         std::snprintf(buf, sizeof buf, "  if (static_cast<std::int32_t>(r[%u]) <= 0) bnext = base + 0x%Xu;\n", rs, idx * 4u + 4u + (simm_u << 2));
         out += buf;
         return;
-    case 0x07:  // bgtz
+    case 0x07:
         std::snprintf(buf, sizeof buf, "  if (static_cast<std::int32_t>(r[%u]) > 0) bnext = base + 0x%Xu;\n", rs, idx * 4u + 4u + (simm_u << 2));
         out += buf;
         return;
-    case 0x08: case 0x09:  // addi / addiu
+    case 0x08: case 0x09:
         if (rt) { std::snprintf(buf, sizeof buf, "  r[%u] = r[%u] + 0x%Xu;\n", rt, rs, simm_u); out += buf; }
         return;
-    case 0x0A:  // slti
+    case 0x0A:
         if (rt) { std::snprintf(buf, sizeof buf, "  r[%u] = static_cast<std::int32_t>(r[%u]) < static_cast<std::int32_t>(0x%Xu);\n", rt, rs, simm_u); out += buf; }
         return;
-    case 0x0B:  // sltiu
+    case 0x0B:
         if (rt) { std::snprintf(buf, sizeof buf, "  r[%u] = r[%u] < 0x%Xu;\n", rt, rs, simm_u); out += buf; }
         return;
-    case 0x0C:  // andi
+    case 0x0C:
         if (rt) { std::snprintf(buf, sizeof buf, "  r[%u] = r[%u] & 0x%Xu;\n", rt, rs, imm); out += buf; }
         return;
-    case 0x0D:  // ori
+    case 0x0D:
         if (rt) { std::snprintf(buf, sizeof buf, "  r[%u] = r[%u] | 0x%Xu;\n", rt, rs, imm); out += buf; }
         return;
-    case 0x0E:  // xori
+    case 0x0E:
         if (rt) { std::snprintf(buf, sizeof buf, "  r[%u] = r[%u] ^ 0x%Xu;\n", rt, rs, imm); out += buf; }
         return;
-    case 0x0F:  // lui
+    case 0x0F:
         if (rt) { std::snprintf(buf, sizeof buf, "  r[%u] = 0x%Xu;\n", rt, w << 16); out += buf; }
         return;
-    case 0x20:  // lb
-    case 0x21:  // lh
-    case 0x23:  // lw
-    case 0x24:  // lbu
-    case 0x25:  // lhu
+    case 0x20:
+    case 0x21:
+    case 0x23:
+    case 0x24:
+    case 0x25:
     {
         const char *ty = (op == 0x20 || op == 0x24) ? "std::uint8_t" : (op == 0x21 || op == 0x25) ? "std::uint16_t" : "std::uint32_t";
         std::snprintf(buf, sizeof buf, "  { const std::uint32_t p_ = (r[%u] + 0x%Xu) & 0x1FFFFFFFu; if (p_ >= 0x00800000u) [[unlikely]] ", rs, simm_u);
@@ -353,7 +348,7 @@ void emit_insn(std::string &out, std::uint32_t w, std::uint32_t idx, std::uint32
         }
         return;
     }
-    case 0x22:  // lwl
+    case 0x22:
         std::snprintf(buf, sizeof buf,
                       "  { const std::uint32_t a_ = r[%u] + 0x%Xu, sh_ = (3u - (a_ & 3u)) * 8u, p_ = (a_ & ~3u) & 0x1FFFFFFFu;"
                       " if (p_ >= 0x00800000u) [[unlikely]] ",
@@ -370,7 +365,7 @@ void emit_insn(std::string &out, std::uint32_t w, std::uint32_t idx, std::uint32
             out += " }\n";
         }
         return;
-    case 0x26:  // lwr
+    case 0x26:
         std::snprintf(buf, sizeof buf,
                       "  { const std::uint32_t a_ = r[%u] + 0x%Xu, sh_ = (a_ & 3u) * 8u, p_ = (a_ & ~3u) & 0x1FFFFFFFu;"
                       " if (p_ >= 0x00800000u) [[unlikely]] ",
@@ -387,9 +382,9 @@ void emit_insn(std::string &out, std::uint32_t w, std::uint32_t idx, std::uint32
             out += " }\n";
         }
         return;
-    case 0x28:  // sb
-    case 0x29:  // sh
-    case 0x2B:  // sw
+    case 0x28:
+    case 0x29:
+    case 0x2B:
     {
         const unsigned sz = op == 0x28 ? 1u : op == 0x29 ? 2u : 4u;
         const char *ty = op == 0x28 ? "std::uint8_t" : op == 0x29 ? "std::uint16_t" : "std::uint32_t";
@@ -407,7 +402,7 @@ void emit_insn(std::string &out, std::uint32_t w, std::uint32_t idx, std::uint32
         out += buf;
         return;
     }
-    case 0x2A:  // swl
+    case 0x2A:
         std::snprintf(buf, sizeof buf,
                       "  { const std::uint32_t a_ = r[%u] + 0x%Xu, sh_ = (3u - (a_ & 3u)) * 8u, p_ = (a_ & ~3u) & 0x1FFFFFFFu;"
                       " if (p_ >= 0x00800000u || watching || ((p_ & 0x1FFFFFu) - 0x%Xu + 3u) < %uu) [[unlikely]] ",
@@ -422,7 +417,7 @@ void emit_insn(std::string &out, std::uint32_t w, std::uint32_t idx, std::uint32
                       rt);
         out += buf;
         return;
-    case 0x2E:  // swr
+    case 0x2E:
         std::snprintf(buf, sizeof buf,
                       "  { const std::uint32_t a_ = r[%u] + 0x%Xu, sh_ = (a_ & 3u) * 8u, p_ = (a_ & ~3u) & 0x1FFFFFFFu;"
                       " if (p_ >= 0x00800000u || watching || ((p_ & 0x1FFFFFu) - 0x%Xu + 3u) < %uu) [[unlikely]] ",
@@ -437,7 +432,7 @@ void emit_insn(std::string &out, std::uint32_t w, std::uint32_t idx, std::uint32
                       rt);
         out += buf;
         return;
-    case 0x2F:  // cache -> nop
+    case 0x2F:
         return;
     default:
         return;
@@ -448,14 +443,12 @@ bool is_branch_or_jump(std::uint32_t w) {
     const std::uint32_t op = w >> 26;
     if (op == 0x00) {
         const std::uint32_t fn = w & 63u;
-        return fn == 0x08 || fn == 0x09;  // jr, jalr
+        return fn == 0x08 || fn == 0x09;
     }
-    return op >= 0x01 && op <= 0x07;  // regimm, j, jal, beq, bne, blez, bgtz
+    return op >= 0x01 && op <= 0x07;
 }
 
 std::string generate_cluster_cpp(const std::vector<BlockInput> &batch, std::uint64_t stamp) {
-    // Map physical offset -> block index for direct internal chaining within this cluster.
-    // If two blocks share the same p (e.g., code modified between submissions), skip chaining to that p.
     std::unordered_map<std::uint32_t, int> p_to_idx;
     p_to_idx.reserve(batch.size() * 2);
     for (std::size_t i = 0; i < batch.size(); ++i) {
@@ -537,7 +530,6 @@ std::string generate_cluster_cpp(const std::vector<BlockInput> &batch, std::uint
     for (std::size_t i = 0; i < batch.size(); ++i) {
         const auto &b = batch[i];
         const auto n = static_cast<std::uint32_t>(b.words.size());
-        // V_i: internal transition target — validates budget and RAM words if epoch moved.
         std::snprintf(buf, sizeof buf,
                       "V_%zu:\n"
                       "  if (budget < %u) { ctx->budget = budget; ctx->next = base; ctx->after = base + 4u; return 0; }\n"
@@ -557,7 +549,6 @@ std::string generate_cluster_cpp(const std::vector<BlockInput> &batch, std::uint
 
         for (std::uint32_t idx = 0; idx < n; ++idx) emit_insn(out, b.words[idx], idx, n, b.p);
 
-        // Chain directly to successor blocks inside the same cluster when statically known.
         const auto lookup_target = [&](std::uint32_t tp) -> int {
             const auto it = p_to_idx.find(tp);
             return it == p_to_idx.end() ? -1 : it->second;
@@ -566,14 +557,14 @@ std::string generate_cluster_cpp(const std::vector<BlockInput> &batch, std::uint
         if (n >= 2 && is_branch_or_jump(b.words[n - 2])) {
             const std::uint32_t bw = b.words[n - 2];
             const std::uint32_t bop = bw >> 26;
-            if (bop == 0x02 || bop == 0x03) {  // j, jal
+            if (bop == 0x02 || bop == 0x03) {
                 const std::uint32_t tp = ((bw & 0x03FFFFFFu) << 2) & (kRamSize - 1u);
                 const int jt = lookup_target(tp);
                 if (jt >= 0) {
                     std::snprintf(buf, sizeof buf, "  if ((bnext & 0x1FFFFFFFu) < 0x00800000u) [[likely]] { base = bnext; goto V_%d; }\n", jt);
                     out += buf;
                 }
-            } else if (bop == 0x01 || (bop >= 0x04 && bop <= 0x07)) {  // conditional branch
+            } else if (bop == 0x01 || (bop >= 0x04 && bop <= 0x07)) {
                 const std::uint32_t taken_off = (n - 2u) * 4u + 4u + (static_cast<std::uint32_t>(simm(bw)) << 2);
                 const std::uint32_t tp = (b.p + taken_off) & (kRamSize - 1u);
                 const std::uint32_t fp = (b.p + n * 4u) & (kRamSize - 1u);
@@ -593,7 +584,6 @@ std::string generate_cluster_cpp(const std::vector<BlockInput> &batch, std::uint
                 }
             }
         } else {
-            // Straight-line block: falls through to base + n * 4
             const std::uint32_t fp = (b.p + n * 4u) & (kRamSize - 1u);
             const int jf = lookup_target(fp);
             if (jf >= 0) {
@@ -629,8 +619,6 @@ std::string generate_cluster_cpp(const std::vector<BlockInput> &batch, std::uint
     out += buf;
     return out;
 }
-
-// ---------------------------------------------------------------------------------------------------------------- loading & building
 
 bool load_library(const fs::path &path, std::uint64_t expected_stamp, std::vector<CompiledBlock> &out_list) {
     void *library = lb::open_library(path);
@@ -688,7 +676,7 @@ bool build_batch(const std::vector<BlockInput> &batch, const fs::path &cache_dir
     job.flags = flags;
     job.jobs = 1;
     job.below_normal = below_normal;
-    job.starve = false;  // the game never waits for these: they stay below normal however long that takes
+    job.starve = false;
     job.cancel = cancel;
     job.say = [cancel](const std::string &msg) {
         if (cancel && cancel->load(std::memory_order_acquire)) return;
@@ -713,12 +701,9 @@ void worker_loop() {
             std::unique_lock lock(g->mutex);
             g->wake.wait(lock, [] { return g->stopping || !g->pending.empty(); });
             if (g->stopping) return;
-            // The blocks of a sound driver's loop cross the threshold close together and belong into one library, where they jump
-            // straight to each other.
             if (g->delay_ms > 0) {
                 g->wake.wait_for(lock, std::chrono::milliseconds(g->delay_ms), [] { return g->stopping || g->pending.size() >= g->chunk; });
                 if (g->stopping) return;
-                // A few latecomers are not worth a start of the compiler yet: they wait ten times as long for more.
                 if (g->pending.size() < kFew)
                     g->wake.wait_for(lock, std::chrono::milliseconds(g->delay_ms) * 9, [] { return g->stopping || g->pending.size() >= kFew; });
                 if (g->stopping) return;
@@ -767,13 +752,11 @@ void stop_worker() {
     g->wake.notify_all();
 }
 
-// PS2_IOP_LIVE_STATS=1: said once, when the run ends
 void print_stats() {
     say("%llu instructions ran as native code; %d libraries made in %.1f s (%.1f s of processor time), %zu blocks known",
         static_cast<unsigned long long>(g_native_run), g->libraries, g->compiler_seconds, g->compiler_cpu, g->seen.size());
 }
 
-// os::at_run_end: true once the worker makes no library any more. One that only waits for blocks uses nothing that goes with the process.
 bool stop_at_run_end() {
     if (!g->end_asked) {
         stop_worker();
@@ -783,7 +766,7 @@ bool stop_at_run_end() {
     return !g->working.load();
 }
 
-}  // namespace
+}
 
 std::uint64_t block_hash(std::uint32_t p, const std::uint32_t *words, std::uint16_t n) {
     std::uint64_t h = 0xCBF29CE484222325ull;
@@ -810,7 +793,6 @@ void start(const std::string &cache) {
 
     g->stats = !ps2::os::env("PS2_IOP_LIVE_STATS").empty();
 
-    // Load cached cluster libraries from earlier runs and clean up stale versions / unfinished work dirs.
     std::size_t loaded = 0, files = 0;
     std::error_code error;
     if (fs::is_directory(g->cache, error)) {
@@ -905,6 +887,6 @@ std::vector<CompiledBlock> compile_now(const std::vector<BlockInput> &blocks, co
     return out;
 }
 
-}  // namespace ps2::iop::live
+}
 
 #endif

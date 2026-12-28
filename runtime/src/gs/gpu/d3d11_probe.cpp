@@ -1,9 +1,3 @@
-// Whether Direct3D 11 has a real graphics chip on this PC (Windows only). gs.cpp asks it when the classic renderer would get only a software
-// adapter: PCSX2's renderer, when it is built in, also draws with Direct3D 11, which older chips have when they have neither Direct3D 12
-// nor Vulkan (a GeForce GT 610 with an old driver, an Intel HD 4000).
-//
-// The libraries are loaded here at run time, so the program links nothing new and starts on PCs without them as before.
-
 #include "gpu.hpp"
 
 #include <cstdio>
@@ -27,7 +21,6 @@ std::string utf8(const wchar_t *text) {
     return out;
 }
 
-// Direct3D's software rasterizer (WARP) shows itself as "Microsoft Basic Render Driver": the flag, or Microsoft's vendor and device number.
 bool software(const DXGI_ADAPTER_DESC1 &desc) { return (desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) || (desc.VendorId == 0x1414 && desc.DeviceId == 0x8c); }
 
 template <typename T> void release(T *&p) {
@@ -35,11 +28,8 @@ template <typename T> void release(T *&p) {
     p = nullptr;
 }
 
-}  // namespace
+}
 
-// True when a Direct3D 11 device of feature level 10_0 or better opens on the first adapter (the one PCSX2's renderer takes when none is
-// named) and that adapter is a real graphics chip; `adapter` names it either way when known.
-// PS2_D3D11_PROBE=warp (tests): the device is made on WARP instead, so the answer is "software" on any PC.
 bool hardware_d3d11(std::string &adapter) {
     adapter.clear();
     HMODULE dxgi = LoadLibraryW(L"dxgi.dll");
@@ -60,12 +50,12 @@ bool hardware_d3d11(std::string &adapter) {
     } else if (FAILED(create_factory(__uuidof(IDXGIFactory1), reinterpret_cast<void **>(&factory))) || (!warp && FAILED(factory->EnumAdapters1(0, &first)))) {
         std::fprintf(stderr, "[gpu] Direct3D 11: no adapter\n");
     } else {
-        const D3D_FEATURE_LEVEL levels[] = {D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_10_0};  // as PCSX2's renderer asks
+        const D3D_FEATURE_LEVEL levels[] = {D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_10_0};
         D3D_FEATURE_LEVEL level{};
         IDXGIAdapter *on = warp ? nullptr : first;
         const D3D_DRIVER_TYPE type = warp ? D3D_DRIVER_TYPE_WARP : D3D_DRIVER_TYPE_UNKNOWN;
         HRESULT hr = create_device(on, type, nullptr, 0, levels, 3, D3D11_SDK_VERSION, &device, &level, nullptr);
-        if (hr == E_INVALIDARG)  // a Direct3D 11.0 runtime does not know 11_1
+        if (hr == E_INVALIDARG)
             hr = create_device(on, type, nullptr, 0, levels + 1, 2, D3D11_SDK_VERSION, &device, &level, nullptr);
         DXGI_ADAPTER_DESC1 desc{};
         if (FAILED(hr) || !device) {
@@ -84,11 +74,10 @@ bool hardware_d3d11(std::string &adapter) {
     release(device);
     release(first);
     release(factory);
-    // the libraries stay loaded: PCSX2's renderer loads them right after this anyway
     return hardware;
 }
 
-}  // namespace ps2::gs::gpu
+}
 
 #else
 
@@ -97,6 +86,6 @@ bool hardware_d3d11(std::string &adapter) {
     adapter.clear();
     return false;
 }
-}  // namespace ps2::gs::gpu
+}
 
 #endif

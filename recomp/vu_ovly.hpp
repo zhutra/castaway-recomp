@@ -1,17 +1,5 @@
 #pragma once
 
-// Static VU1 microprogram extraction from a boot ELF's .DVP.ovlytab / .DVP.ovlystrtab
-// linker tables (#183). Each 12-byte row names a VU overlay section, its EE load
-// address (LMA) and its VU1 destination address (VMA). The bytes are read from the
-// loaded PT_LOAD segment at LMA (not from the named section, which can be all zeros)
-// and accepted only when the 32-bit word immediately before LMA is a matching VIF
-// MPG command (opcode 0x4A, size == section size, IMM * 8 == VMA).
-//
-// Microprograms larger than 2 KiB (one MPG's 256 * 8 byte maximum) are emitted by
-// the Sony DVP assembler as consecutive MPG rows separated only by VIF NOP words;
-// those chunks are merged into one 16 KiB VU1 code image before entry points are
-// collected.
-
 #include "vurecomp_gen.hpp"
 
 #include "ps2/os.hpp"
@@ -83,7 +71,7 @@ struct Chunk {
     std::vector<std::uint8_t> bytes;
 };
 
-}  // namespace detail
+}
 
 struct ExtractResult {
     bool ok = true;
@@ -93,10 +81,6 @@ struct ExtractResult {
     std::vector<ps2::vurecomp::Input> inputs;
 };
 
-// Extracts VU1 microprogram candidates from an ELF32 buffer. Returns ok=true with
-// empty inputs when the ELF has no .DVP.ovlytab / .DVP.ovlystrtab sections.
-// Each returned Input receives an increasing order starting at first_order (>= 1),
-// keeping boot-ELF candidates in deterministic early files ahead of later recordings.
 inline ExtractResult extract_from_bytes(std::span<const std::uint8_t> data, std::uint64_t first_order = 1) {
     ExtractResult out;
     if (data.size() < 52 || std::memcmp(data.data(), "\x7f" "ELF\x01\x01", 6) != 0) {
@@ -168,8 +152,6 @@ inline ExtractResult extract_from_bytes(std::span<const std::uint8_t> data, std:
         detail::read_at(data, tab.offset + row + 4u, ee_addr);
         detail::read_at(data, tab.offset + row + 8u, vu_addr);
 
-        // Older Sony DVP linkers give .DVP.ovlystrtab a non-zero sh_addr and store
-        // (sh_addr + offset) in the row; newer ones store a 0-based offset with sh_addr == 0.
         std::uint32_t name_off = 0;
         if (str.addr != 0u && name_field >= str.addr && name_field - str.addr < str.size)
             name_off = name_field - str.addr;
@@ -234,12 +216,6 @@ inline ExtractResult extract_from_bytes(std::span<const std::uint8_t> data, std:
         const std::uint32_t v0 = grp.front().vu_addr;
         const std::uint32_t v1 = grp.back().vu_addr + static_cast<std::uint32_t>(grp.back().bytes.size());
 
-        // Justified entry points inside [v0, v1):
-        //   1. The start of the overlay image (v0).
-        //   2. The instruction after an [E]-bit pair and its delay slot (end of a microprogram / MSCNT boundary).
-        //   3. The instruction after an unconditional B or JR and its delay slot (jump tables and routine starts
-        //      that cannot be reached by fall-through).
-        // vurecomp_gen::generate_files then adds BAL/JALR return sites and IADDIU-vi00 targets from each root.
         std::set<std::uint32_t> entries;
         entries.insert(v0);
         for (std::uint32_t pc = v0; pc < v1; pc += 8u) {
@@ -279,4 +255,4 @@ inline ExtractResult extract_from_file(const std::filesystem::path &path, std::u
     return extract_from_bytes(data, first_order);
 }
 
-}  // namespace ps2::vu_ovly
+}

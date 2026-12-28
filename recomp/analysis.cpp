@@ -36,12 +36,6 @@ public:
         queue_.push_back(address);
     }
 
-    // Code entered at the delay slot of a `j` goes on with the word after the slot, which the walk of the jump never reaches: the jump
-    // leaves before it. A widescreen patch does this: it puts a `j` to its added code into the game's code, and the added code jumps back
-    // to that jump's own delay slot (a Mercenaries widescreen patch). Walk the word after the slot too. Only after `j`: the slot of a `jr ra` that an
-    // entry names (a symbol) is followed by padding and the next function, and taking it would change the code of unpatched games for
-    // nothing. After a branch, a call or a `jalr` the word after the slot is walked anyway. A slot that is itself a branch is left to the
-    // code generator (complex_slot), as before.
     void after_slot(std::uint32_t slot) {
         if (!p_.is_code(slot) || slot < p_.base + 4 || !p_.is_code(slot - 4)) return;
         if (flow(decode(*image_.word(slot - 4), slot - 4).op) != Flow::Jump) return;
@@ -57,10 +51,6 @@ public:
         }
     }
 
-    // Does everything the code at `start` reaches decode as code? A loaded program of megabytes brings thousands of pointers into its data
-    // here, and each walk can run through 16384 words that happen to decode (Ratchet & Clank 3: 9 s of waiting for a
-    // miss of 368 instructions). So the words seen are kept in a flat array, not a tree, and the stretch that led straight to something that
-    // is no code is remembered until code is added (new_round): whatever reaches it later cannot be code either, the answer is the same.
     bool tentative(std::uint32_t start) {
         if (seen_.empty()) seen_.assign(p_.code.size(), 0);
         if (dead_.empty()) dead_.assign(p_.code.size(), 0);
@@ -74,7 +64,7 @@ public:
         pending_.assign(1, start);
         for (std::size_t next = 0; next < pending_.size(); ++next) {
             std::uint32_t pc = pending_[next];
-            straight_.clear();   // without the delay slots: entered by itself, a slot may end there
+            straight_.clear();
             const auto dead_end = [&] {
                 for (const std::uint32_t at : straight_) dead_[(at - p_.base) >> 2] = 1;
                 return false;
@@ -96,9 +86,6 @@ public:
                 if (has_delay_slot(decode(*image_.word(pc + 4), pc + 4).op)) return dead_end();
                 see(pc + 4);
                 if (f == Flow::Branch || f == Flow::BranchLikely || (f == Flow::Jump && !p_.dynamic.count(pc))) {
-                    // Fixed-address modules can tail-call a routine in the main
-                    // executable. Like an external jal, that does not make the
-                    // caller invalid; dispatch resolves the target at run time.
                     if (!valid_target(insn.branch_target_of())) {
                         if (f == Flow::Jump) break;
                         return dead_end();
@@ -114,12 +101,8 @@ public:
         return true;
     }
 
-    // Code was added: a stretch that led nowhere may now end in it.
     void new_round() { dead_.clear(); }
 
-    // Under weak_speculative_, an instruction first seen only as the delay slot of an unconditional
-    // branch/jump (or any delay slot that itself has a delay slot) still needs an independent walk
-    // when targeted directly as an entry point.
     bool needs_walk(std::uint32_t pc) const {
         if (!weak_speculative_) return !p_.is_code(pc);
         if (!p_.is_code(pc)) return true;
@@ -155,8 +138,6 @@ private:
             if (valid_target(pc + 4)) {
                 const Insn slot = decode(*image_.word(pc + 4), pc + 4);
                 if (slot.op != Op::Invalid) mark(pc + 4);
-                // A branch in the slot can target itself. On the second visit it runs as a branch
-                // in its own right, with the following word as its slot, even after an unconditional jump.
                 if (weak_speculative_ && has_direct_target(flow(slot.op)) && slot.branch_target_of() == slot.pc)
                     local(slot.pc, slot.pc);
             }
@@ -193,8 +174,6 @@ private:
 
     bool served(std::uint32_t target) const { return served_.count(target) != 0; }
 
-    // A call or jump to code that something else serves: not walked from here. It is still an entry, in case another path of this image
-    // walks that code anyway (a fall-through, a branch): the generated code calls an address of its own code through its entry.
     void leave(std::uint32_t target) {
         if (valid_target(target)) p_.entries.insert(target);
     }
@@ -213,9 +192,9 @@ private:
     const std::vector<std::pair<std::uint32_t, std::uint32_t>> &extra_exec_;
     bool weak_speculative_;
     std::deque<std::uint32_t> queue_;
-    std::vector<std::uint32_t> seen_;      // per word: the last walk of tentative() that came through it
-    std::vector<std::uint8_t> dead_;       // per word: goes straight on into something that is no code
-    std::vector<std::uint8_t> walked_;     // per word (weak_speculative_): walked as a standalone instruction, not only a delay slot
+    std::vector<std::uint32_t> seen_;
+    std::vector<std::uint8_t> dead_;
+    std::vector<std::uint8_t> walked_;
     std::vector<std::uint32_t> pending_, straight_;
     std::uint32_t walk_ = 0;
 };
@@ -305,8 +284,6 @@ std::vector<std::uint32_t> frame_starts(const Image &image, std::uint32_t begin,
     return found;
 }
 
-// The word after `jr ra` and its delay slot (padding zeros skipped) starts the next function, also when that function is a short one
-// without a stack frame that only a table of pointers names.
 std::vector<std::uint32_t> return_starts(const Image &image, std::uint32_t begin, std::uint32_t end) {
     std::vector<std::uint32_t> found;
     for (std::uint32_t pc = begin; pc + 8 < end; pc += 4) {
@@ -318,9 +295,6 @@ std::vector<std::uint32_t> return_starts(const Image &image, std::uint32_t begin
     return found;
 }
 
-// The function pointers of the constructor and destructor tables, `.ctors` and the like. A table is a list of words (ee-gcc:
-// {-1 or a count, f1 ... fn, 0}, run backwards); a pointer is a word that is no sentinel, 4-aligned, points into the file's own data and
-// starts with an instruction that decodes. These are taken as entries without further proof: the section or the markers say what they are.
 std::set<std::uint32_t> table_pointers(const Image &image) {
     std::set<std::uint32_t> found;
     for (const InitTable &table : image.init_tables()) {
@@ -338,21 +312,17 @@ std::set<std::uint32_t> table_pointers(const Image &image) {
     return found;
 }
 
-// Is the word a function pointer of the table: 4-aligned, inside the executable code, and starts with an instruction that decodes?
 bool code_pointer(const Image &image, const Explorer &explorer, std::uint32_t target, std::uint32_t range_begin = 0, std::uint32_t range_end = UINT32_MAX) {
     return target >= range_begin && target < range_end && explorer.valid_target(target) && decode(*image.word(target), target).op != Op::Invalid;
 }
 
-// The table that the word at `constant` belongs to, or nothing. Three ways the loop can name it, all with the same table shape: at the first
-// word ({count, f1 ... fn} or {-1, f1 ... fn, 0}, the loop counts up or down from there), or at the last pointer or the end marker
-// (ee-gcc's __do_global_ctors_aux starts at __CTOR_END__ - 1 and runs back to the -1).
 std::vector<std::uint32_t> table_at(const Image &image, const Explorer &explorer, std::uint32_t constant, std::uint32_t range_begin, std::uint32_t range_end) {
     constexpr std::uint32_t kMaxEntries = 8192;
     if (constant & 3u) return {};
     std::vector<std::uint32_t> pointers;
     const auto word_at = [&](std::uint32_t address) { return image.word(address); };
     const std::uint32_t first = word_at(constant).value_or(0);
-    if (first && first <= kMaxEntries) {                               // {count, f1 ... fn}
+    if (first && first <= kMaxEntries) {
         for (std::uint32_t i = 1; i <= first; ++i) {
             const auto word = word_at(constant + 4 * i);
             if (!word || !code_pointer(image, explorer, *word, range_begin, range_end)) { pointers.clear(); break; }
@@ -360,7 +330,7 @@ std::vector<std::uint32_t> table_at(const Image &image, const Explorer &explorer
         }
         if (!pointers.empty()) return pointers;
     }
-    if (first == 0xFFFFFFFFu) {                                        // {-1, f1 ... fn, 0}
+    if (first == 0xFFFFFFFFu) {
         for (std::uint32_t i = 1; i <= kMaxEntries; ++i) {
             const auto word = word_at(constant + 4 * i);
             if (!word) return {};
@@ -370,31 +340,25 @@ std::vector<std::uint32_t> table_at(const Image &image, const Explorer &explorer
         }
         return {};
     }
-    // Inside the table: from the end marker (a 0 word) or from a pointer, go back to the head.
     std::uint32_t at = constant;
     if (!first) at -= 4;
     std::uint32_t last = at;
-    while (word_at(last + 4) && code_pointer(image, explorer, *word_at(last + 4), range_begin, range_end)) last += 4;   // pointers after it, when it is not the last
+    while (word_at(last + 4) && code_pointer(image, explorer, *word_at(last + 4), range_begin, range_end)) last += 4;
     std::uint32_t head = at;
     for (std::uint32_t n = 0; n <= kMaxEntries; ++n, head -= 4) {
         const auto word = word_at(head);
         if (!word) return {};
         if (!code_pointer(image, explorer, *word, range_begin, range_end)) break;
     }
-    const std::uint32_t count = (last - head) / 4;                    // pointers between head (exclusive) and last (inclusive)
+    const std::uint32_t count = (last - head) / 4;
     const std::uint32_t header = word_at(head).value_or(0);
     if (count == 0 || count > kMaxEntries) return {};
     if (header != 0xFFFFFFFFu && header != count) return {};
-    if (header == 0xFFFFFFFFu && word_at(last + 4).value_or(1) != 0) return {};   // the -1 form ends in the 0 of __CTOR_END__
+    if (header == 0xFFFFFFFFu && word_at(last + 4).value_or(1) != 0) return {};
     for (std::uint32_t i = 1; i <= count; ++i) pointers.push_back(*word_at(head + 4 * i));
     return pointers;
 }
 
-// The table that a loop of the start-up code runs (what the compiler's `__do_global_ctors` and `__do_global_dtors` do). Retail games are
-// linked with the tables inside `.data` and without symbols, so neither the section headers nor the markers name them.
-// The code is the proof: an address constant, then within a few instructions `lw rX,0(rY)` and `jalr rX`. The data must have the shape of a
-// table: either {count, f1 ... fn} (RE4, Zone of the Enders 2, Crash Tag Team Racing) or {-1, f1 ... fn, 0} (ee-gcc's own crtstuff), and
-// every word of it a code pointer. Anything else is left alone: a data table that does not fit is not a constructor list.
 std::vector<std::pair<std::uint32_t, std::vector<std::uint32_t>>> loop_tables(const Image &image, const Program &p, const Explorer &explorer,
                                                                                          std::uint32_t range_begin, std::uint32_t range_end) {
     std::vector<std::pair<std::uint32_t, std::vector<std::uint32_t>>> found;
@@ -417,7 +381,6 @@ std::vector<std::pair<std::uint32_t, std::vector<std::uint32_t>>> loop_tables(co
                 loaded = true, loaded_reg = insn.rt(), offset = insn.simm();
             } else if (have && loaded && insn.op == Op::Jalr && insn.rs() == loaded_reg) {
                 if (!done.insert(constant).second) break;
-                // The constant, or what the load reads (a loop that starts at __CTOR_END__ and loads at -4).
                 std::vector<std::uint32_t> pointers = table_at(image, explorer, constant, range_begin, range_end);
                 if (pointers.empty() && offset) pointers = table_at(image, explorer, constant + offset, range_begin, range_end);
                 if (!pointers.empty()) found.emplace_back(constant, std::move(pointers));
@@ -431,15 +394,12 @@ std::vector<std::pair<std::uint32_t, std::vector<std::uint32_t>>> loop_tables(co
     return found;
 }
 
-// The register of the main processor that an instruction may write. A store or a move to a coprocessor counts its source as written: the two
-// readers below only lose a value by that, they never keep a wrong one. A branch writes none of the registers they follow.
 std::uint32_t written_register(const Insn &insn) {
     const std::uint32_t major = insn.word >> 26;
     if (has_direct_target(flow(insn.op))) return 0;
     return major == 0u || major == 0x1Cu ? insn.rd() : insn.rt();
 }
 
-// `move rd,rs`, in the forms compilers write it: the source register, or 32 when the instruction is something else.
 std::uint32_t move_source(const Insn &insn) {
     if (insn.op != Op::Daddu && insn.op != Op::Addu && insn.op != Op::Or) return 32;
     if (insn.rt() == 0) return insn.rs();
@@ -448,16 +408,12 @@ std::uint32_t move_source(const Insn &insn) {
 
 bool saved_register(std::uint32_t reg) { return (reg >= 16 && reg <= 23) || reg == 30; }
 
-// Is the function at `entry` the loop `for (p = first; p < last; ++p) (*p)();`, with first and last its two arguments? CodeWarrior's start-up
-// code runs the constructors with it. Read in a straight line from the first instruction: the two arguments are moved to saved registers P
-// and E, then `lw X,0(P)`, `jalr X`, `addiu P,P,4`, `sltu C,P,E` (or none), and `bne C,zero` (or `bne P,E`) back to the load. Every part has to
-// be there, and nothing else may jump, call or write P, E or X in between.
 bool runs_argument_range(const Program &p, const Image &image, std::uint32_t entry) {
-    std::uint32_t origin[32] = {}, set_at[32] = {};   // which argument (4 or 5) a register holds, and since where
+    std::uint32_t origin[32] = {}, set_at[32] = {};
     origin[4] = 4, origin[5] = 5;
-    std::uint32_t load = 0, pointer = 0, target = 0, compare = 0, compared = 0, call = 0;   // compared: E of the comparison in C
+    std::uint32_t load = 0, pointer = 0, target = 0, compare = 0, compared = 0, call = 0;
     bool stepped = false;
-    const auto after_call = [&] {   // a called function keeps the saved registers only
+    const auto after_call = [&] {
         for (std::uint32_t r = 0; r < 32; ++r)
             if (!saved_register(r)) origin[r] = 0;
         if (!saved_register(compare)) compare = 0;
@@ -477,7 +433,7 @@ bool runs_argument_range(const Program &p, const Image &image, std::uint32_t ent
             } else if (f == Flow::Branch) {
                 const std::uint32_t to = insn.branch_target_of();
                 if (!load) {
-                    if (to <= pc) return false;   // some other loop comes first
+                    if (to <= pc) return false;
                     continue;
                 }
                 if (insn.op != Op::Bne || !call || !stepped || to > load || to < entry) return false;
@@ -486,7 +442,6 @@ bool runs_argument_range(const Program &p, const Image &image, std::uint32_t ent
                 if (compare && ((a == compare && b == 0) || (b == compare && a == 0))) end = compared;
                 else if (a == pointer && origin[b] == 5 && saved_register(b)) end = b;
                 else if (b == pointer && origin[a] == 5 && saved_register(a)) end = a;
-                // Back to the load, not to the moves in front of it, and the delay slot leaves both registers alone.
                 if (!end || set_at[pointer] >= to || set_at[end] >= to || !p.is_code(pc + 4)) return false;
                 const std::uint32_t slot = written_register(decode(*image.word(pc + 4), pc + 4));
                 return slot != pointer && slot != end;
@@ -517,12 +472,10 @@ bool runs_argument_range(const Program &p, const Image &image, std::uint32_t ent
     return false;
 }
 
-// The arguments a0 and a1 of the call or jump at `site`, when the code right in front of it (back to the last branch) and its delay slot
-// set both to constants.
 bool constant_arguments(const Image &image, const Program &p, std::uint32_t site, std::uint32_t &a0, std::uint32_t &a1) {
     std::uint32_t begin = site;
     for (int n = 0; n < 32 && p.is_code(begin - 4); ++n) {
-        if (p.is_code(begin - 8) && has_delay_slot(decode(*image.word(begin - 8), begin - 8).op)) break;   // the word in front is a delay slot
+        if (p.is_code(begin - 8) && has_delay_slot(decode(*image.word(begin - 8), begin - 8).op)) break;
         begin -= 4;
     }
     bool known[32] = {true};
@@ -545,12 +498,6 @@ bool constant_arguments(const Image &image, const Program &p, std::uint32_t site
     return known[4] && known[5];
 }
 
-// The tables of games built with CodeWarrior (issue #290; GTA: Vice City is one): plain function pointers with no count, no -1 and no 0
-// around them. Only the code says where the list begins and ends: a stub loads both addresses and jumps to the loop above. So three things
-// have to agree: the function called is that loop, the caller passes two constants, and every word between them is the address of a function
-// (a 0 is none: this loop does not test for it and would call address 0). What is taken is what the program itself is going to call.
-// The functions may lie behind all the code walked so far: CodeWarrior puts them after the rest, and without a .text section nothing says
-// how far the code goes. Such a pointer has to pass the check of a guess (Explorer::tentative) as well: all it leads to decodes as code.
 void argument_tables(const Image &image, const Program &p, Explorer &explorer, std::uint32_t range_begin, std::uint32_t range_end,
                      std::vector<std::pair<std::uint32_t, std::vector<std::uint32_t>>> &found) {
     constexpr std::uint32_t kMaxEntries = 8192;
@@ -584,18 +531,12 @@ Program analyse(const Image &image, const std::vector<std::uint32_t> &extra_entr
     Program p;
     p.dynamic = dynamic;
     p.base = UINT32_MAX;
-    // Only the program's own file: a block of memory that the runtime translates while the game runs (Image::raw) is left as it was.
     const bool tables_off = std::getenv("PS2_NO_INIT_TABLES") != nullptr || !image.from_file();
     const std::set<std::uint32_t> table = table_pointers(image);
-    // The tables name functions that nothing in the code calls by name, and (Indiana Jones, #142) can lie in a data segment: they count as
-    // explicit entries for the rule below.
     std::vector<std::uint32_t> table_seeds;
     if (search.init_tables && !tables_off) table_seeds.assign(table.begin(), table.end());
     std::vector<std::uint32_t> all_entries = extra_entries;
     all_entries.insert(all_entries.end(), table_seeds.begin(), table_seeds.end());
-    // Some PS2 executables (e.g. Indiana Jones and the Staff of Kings, #142) place executable code
-    // such as C++ static constructors inside a RW PT_LOAD segment without PF_X. Because the EE has
-    // no NX bit, allow an initialized non-PF_X segment to be explored when an explicit entry points into it.
     std::vector<std::pair<std::uint32_t, std::uint32_t>> extra_exec;
     for (const auto &segment : image.segments()) {
         if (segment.executable) {
@@ -630,8 +571,6 @@ Program analyse(const Image &image, const std::vector<std::uint32_t> &extra_entr
     }
     for (const std::uint32_t pointer : p.table_entries) explorer.strong(pointer, true);
     explorer.drain();
-    // The span of the code found so far, the .text section and the data segments taken as code: the candidates of the search below stay
-    // inside it, and so do the tables found from the code (a pointer of a table far outside is not one of a function).
     const auto text_range = [&](std::uint32_t &text_begin, std::uint32_t &text_end) {
         text_begin = p.end, text_end = p.base;
         for (std::uint32_t pc = p.base; pc < p.end; pc += 4) {
@@ -649,9 +588,8 @@ Program analyse(const Image &image, const std::vector<std::uint32_t> &extra_entr
             text_end = std::max(text_end, hi);
         }
     };
-    // Retail games have neither sections nor symbols for the tables: find them from the loop that runs them (the code walked so far).
     std::vector<std::string> loops;
-    std::set<std::uint32_t> detected = table;   // with the seeding off: what would have been taken
+    std::set<std::uint32_t> detected = table;
     if (image.from_file()) {
         std::vector<std::uint32_t> pointers;
         std::uint32_t range_begin = 0, range_end = 0;
@@ -693,7 +631,7 @@ Program analyse(const Image &image, const std::vector<std::uint32_t> &extra_entr
                     candidates.push_back(*image.word(segment.address + static_cast<std::uint32_t>(offset)));
         }
         for (const std::uint32_t pointed : search.candidates)
-            if (image.word(pointed).value_or(0)) candidates.push_back(pointed);   // a pointer at zeros is no function
+            if (image.word(pointed).value_or(0)) candidates.push_back(pointed);
         if (search.after_return) {
             const std::vector<std::uint32_t> leaves = return_starts(image, text_begin, text_end);
             candidates.insert(candidates.end(), leaves.begin(), leaves.end());
@@ -710,7 +648,7 @@ Program analyse(const Image &image, const std::vector<std::uint32_t> &extra_entr
             if (!walk_needed || explorer.tentative(target)) {
                 p.entries.insert(target);
                 p.weak.insert(target);
-                if (walk_needed) explorer.strong(target, false);   // a guess at a non-unconditional delay slot is a data word, not a way in (after_slot)
+                if (walk_needed) explorer.strong(target, false);
                 ++added;
             } else {
                 p.rejected.insert(target);
@@ -720,7 +658,7 @@ Program analyse(const Image &image, const std::vector<std::uint32_t> &extra_entr
         if (!added) break;
     }
     if (!p.proven_code.empty()) {
-        p.weak.clear();  // live_checks classifies the final entries, including those added by code generation
+        p.weak.clear();
     } else {
         for (const std::uint32_t function : p.functions) p.weak.erase(function);
     }

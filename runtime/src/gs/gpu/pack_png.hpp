@@ -9,12 +9,9 @@
 
 namespace ps2::gs::gpu::pcsx2tex {
 
-// The largest picture: 256 MB decoded, as for a DDS file there.
 inline constexpr std::uint32_t kMaxPngWords = 64u << 20;
 
-// path is UTF-8. rgba: four bytes a pixel, rows without a gap, alpha as in the file (0x80 is opaque). False with a reason when the file cannot
-// be read, is broken, over 64 MB, or not 8 bits a channel; a size in the header that the file is too small for takes no memory.
 bool read_pack_png(const std::string &path, std::uint32_t max_side, std::uint32_t &width, std::uint32_t &height, std::vector<std::uint8_t> &rgba,
                    std::string &why) noexcept;
 
-}  // namespace ps2::gs::gpu::pcsx2tex
+}

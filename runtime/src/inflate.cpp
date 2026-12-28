@@ -1,6 +1,3 @@
-// Raw deflate (RFC 1951). Written for this project from the RFC (Mark Adler's public description of the format); nothing is
-// copied. It was chdunpack's decoder (recomp/chdunpack/codecs.cpp) and moved here so the runner can read packed games with it
-// too; errors are returned instead of thrown, so a damaged pack is a message and never a crash.
 #include "ps2/inflate.hpp"
 
 #include <cstring>
@@ -11,11 +8,10 @@ namespace {
 
 struct InBits {
     const std::uint8_t *p;
-    std::size_t n, pos = 0;  // pos counts bytes taken into acc (also zero bytes past the end)
+    std::size_t n, pos = 0;
     std::uint64_t acc = 0;
     int cnt = 0;
     InBits(const std::uint8_t *p_, std::size_t n_) : p(p_), n(n_) {}
-    // False once the stream has been read well past its end (it is cut short).
     bool refill() {
         while (cnt <= 56) {
             const std::uint64_t b = pos < n ? p[pos] : 0;
@@ -25,7 +21,7 @@ struct InBits {
         }
         return pos <= n + 16;
     }
-    std::uint32_t bits(int k) {  // k <= 16 and refill() was called not long ago
+    std::uint32_t bits(int k) {
         const std::uint32_t v = static_cast<std::uint32_t>(acc & ((1u << k) - 1));
         acc >>= k;
         cnt -= k;
@@ -39,11 +35,9 @@ constexpr int kFast = 10;
 struct Inf {
     std::uint16_t count[16];
     std::uint16_t symbol[288];
-    std::uint16_t fast[1 << kFast];  // (length << 9) | symbol, 0 when the code is longer than kFast
+    std::uint16_t fast[1 << kFast];
 };
 
-// False for lengths that describe more codes than there is room for (an incomplete code is allowed, as RFC 1951 needs it for
-// a distance code with one symbol; a bit pattern that matches no code is caught by decode_sym).
 bool build(Inf &h, const std::uint8_t *len, int n) {
     std::memset(&h, 0, sizeof h);
     for (int i = 0; i < n; ++i) ++h.count[len[i]];
@@ -74,7 +68,6 @@ bool build(Inf &h, const std::uint8_t *len, int n) {
     return true;
 }
 
-// The next symbol, or -1 for a bit pattern that is no code.
 int decode_sym(InBits &in, const Inf &h) {
     const std::uint16_t e = h.fast[in.acc & ((1u << kFast) - 1)];
     if (e) {
@@ -116,7 +109,7 @@ struct Fixed {
     }
 };
 
-}  // namespace
+}
 
 bool inflate_raw(const std::uint8_t *in_p, std::size_t n, std::uint8_t *out, std::size_t cap, std::size_t *produced, const char **error) {
     InBits in(in_p, n);
@@ -216,4 +209,4 @@ bool inflate_raw(const std::uint8_t *in_p, std::size_t n, std::uint8_t *out, std
     return true;
 }
 
-}  // namespace ps2
+}

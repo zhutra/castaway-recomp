@@ -13,8 +13,6 @@ inline constexpr std::uint32_t kScratchpadBase = 0x70000000u;
 inline constexpr std::uint32_t kScratchpadSize = 16u << 10;
 
 #ifdef PS2_LIVE_EE
-// A library of main processor code compiled while the game runs (ee_live_abi.hpp) reaches the memory through a pointer it is handed
-// when it is loaded: it is not linked to the runner's g_ram.
 extern std::uint8_t *g_live_ram;
 extern std::uint8_t *g_live_spr;
 #define PS2_RAM g_live_ram
@@ -31,7 +29,6 @@ extern std::uint32_t g_watch_base, g_watch_end;
 void watch_hit(std::uint32_t a, std::uint32_t v, const char *via);
 void watch_span(std::uint32_t a, std::uint32_t n, const char *via);
 void init_watch();
-// The end-of-run line: how many accesses went to an address that is not memory (each one prints only up to a limit, memory.cpp).
 void unmapped_report();
 
 template <typename T>
@@ -65,8 +62,6 @@ inline T load(const void *p) {
     return v;
 }
 
-// The instructions a patch switches while the game runs (toggles.txt): the quick menu's frame rate row turns them all off, and
-// the game then runs its own. g_has_switched_code: this game's translation has such instructions.
 inline std::atomic<bool> g_switched_code{true};
 inline bool g_has_switched_code = false;
 inline bool switched_code() { return g_switched_code.load(std::memory_order_relaxed); }
@@ -101,7 +96,6 @@ inline void ld128(std::uint32_t a, Reg128 &out) {
 
 #ifdef PS2_LIVE_EE
 extern const std::uint64_t *g_live_soft_epoch;
-// A library of code compiled while the game runs keeps the plain store path: its watch switch is a copy (ee_live_abi.hpp).
 inline void st8(std::uint32_t a, std::uint8_t v) {
     watched<std::uint8_t>(a, v);
     if (auto *p = fast<std::uint8_t>(a)) { *p = v; return; }
@@ -132,8 +126,6 @@ inline void st128(std::uint32_t a, const Reg128 &v) {
     slow_st128(a, v);
 }
 
-// Live-window store helpers: keep the RAM/scratchpad fast path identical (returning compile-time false),
-// and report true only when a slow MMIO write (such as D_STAT triggering take_pending) advanced the soft epoch.
 inline bool st8_epoch(std::uint32_t a, std::uint8_t v) {
     watched<std::uint8_t>(a, v);
     if (auto *p = fast<std::uint8_t>(a)) [[likely]] { *p = v; return false; }
@@ -166,11 +158,6 @@ inline bool st64_epoch(std::uint32_t a, std::uint64_t v) {
     return *g_live_soft_epoch != e;
 }
 #else
-// A guest store is one compare and one write when it goes to main memory: g_store_ram_end is the end of main memory, or 0
-// while the write watch (PS2_WATCH) is on. Every other store (scratchpad, registers, mirrors, and every store while the
-// watch is on) takes st*_other in memory.cpp, which is the old path: the watch check, then scratchpad or main memory, then
-// slow_st*. The order of what happens is the same as before; only the test for the common case is shorter. It is an inline
-// variable so the generated code reaches it directly (an extern variable costs a load of its address on mingw).
 inline std::uint32_t g_store_ram_end = kRamSize;
 
 void st8_other(std::uint32_t a, std::uint8_t v);

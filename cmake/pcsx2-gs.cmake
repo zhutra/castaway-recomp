@@ -3,13 +3,10 @@
 
 set(GSP "${CMAKE_SOURCE_DIR}/pcsx2-gs")
 set(GSP_SHIM "${CMAKE_SOURCE_DIR}/runtime/src/gs/pcsx2")
-# Vulkan compiles its shaders with the shaderc library, loaded when the renderer opens: libshaderc_shared.so.1 or Debian's and Ubuntu's
-# libshaderc.so.1 (a system package on Linux; SteamOS has it), shaderc_shared.dll next to ps2run.exe on Windows.
 option(PS2_GS_PCSX2_VULKAN "PCSX2 graphics: build the Vulkan renderer" ON)
 
 find_package(Threads REQUIRED)
 
-# Flags every part is compiled with; PCSX2's own (its pcsx2/CMakeLists.txt, cmake/BuildParameters.cmake).
 add_library(ps2pcsx2gs_flags INTERFACE)
 target_include_directories(ps2pcsx2gs_flags INTERFACE
     "${GSP_SHIM}/include" "${GSP}" "${GSP}/pcsx2" "${GSP}/3rdparty/include" "${GSP}/3rdparty/fmt/include" "${GSP}/3rdparty/fast_float/include")
@@ -28,12 +25,10 @@ if(PS2_GS_PCSX2_VULKAN)
     target_include_directories(ps2pcsx2gs_flags INTERFACE "${GSP}/3rdparty/vulkan/include" "${GSP}/shaderc/include")
     target_compile_definitions(ps2pcsx2gs_flags INTERFACE ENABLE_VULKAN)
     if(UNIX AND NOT APPLE)
-        # Only the headers: the window belongs to SDL, the Vulkan driver does the rest.
         find_path(PS2_X11_HEADERS X11/Xlib.h)
         find_path(PS2_WAYLAND_HEADERS wayland-client.h)
         if(PS2_X11_HEADERS)
             target_compile_definitions(ps2pcsx2gs_flags INTERFACE X11_API)
-            # its refresh rate question would need libXrandr
             set_source_files_properties("${GSP}/common/WindowInfo.cpp" PROPERTIES COMPILE_OPTIONS -UX11_API)
         endif()
         if(PS2_WAYLAND_HEADERS)
@@ -45,9 +40,6 @@ if(PS2_GS_PCSX2_VULKAN)
     endif()
 endif()
 
-# Links the library into a program, every file of it and in the order below (as PCSX2 does): the files compiled for AVX and AVX2 bring their own
-# copies of small inline functions, the linker keeps the first copy it meets, and that has to be the one every processor can run
-# (tests/pcsx2_gs_isa.py checks it). Never link ps2pcsx2gs with a plain target_link_libraries.
 function(ps2_link_pcsx2_gs target)
     add_dependencies(${target} ps2pcsx2gs)
     target_include_directories(${target} PRIVATE "${CMAKE_SOURCE_DIR}/runtime/src")
@@ -63,7 +55,6 @@ function(ps2_link_pcsx2_gs target)
     set_property(TARGET ${target} APPEND PROPERTY LINK_DEPENDS "$<TARGET_FILE:ps2pcsx2gs>")
 endfunction()
 
-# Built earlier, once for all games (scripts/runtime.sh): link that file and compile nothing here.
 set(PS2_GS_LIB "" CACHE FILEPATH "libps2pcsx2gs.a built earlier from this source tree; a game links it instead of compiling PCSX2's graphics part again")
 if(PS2_GS_LIB)
     if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64|X86_64)$")
@@ -74,7 +65,6 @@ if(PS2_GS_LIB)
     return()
 endif()
 
-# These files are compiled once per instruction set on x86-64; the program picks one at start (MultiISA.cpp).
 set(GSP_ISA_SOURCES
     GS/GSBlock.cpp
     GS/GSLocalMemoryMultiISA.cpp

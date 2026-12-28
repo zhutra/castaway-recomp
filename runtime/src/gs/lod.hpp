@@ -10,7 +10,6 @@ namespace ps2::gs {
 // https://github.com/ooPo/project-emotion/tree/b302c455454f970f456db4f93b184f3dc922196e/tests/hardware/results
 // The 128 values are the 512 steps of that project's docs/hardware/tables/gs-level-of-detail-steps.csv, packed four to a word.
 // That project is BSD-3-Clause licensed and carries this notice, which stays with the table:
-//
 //   Copyright (c) 2026, Naomi Peori
 //   All rights reserved.
 //   Redistribution and use in source and binary forms, with or without modification, are permitted provided that the following
@@ -48,11 +47,10 @@ inline std::uint32_t lod_bin(float q) {
     return (std::bit_cast<std::uint32_t>(q) >> 16) & 0x7FFFu;
 }
 
-// K and the result are in sixteenths. A continuous log2 can select a finer mip level before the game uploads it.
 inline int lod16(std::uint32_t bin, unsigned l, int k16) {
     const int exponent = static_cast<int>(bin >> 7) - 127;
     const int step = static_cast<int>((kLodSteps[bin & 127u] >> (8 * l)) & 255u);
     return k16 - (16 << l) * exponent - step;
 }
 
-}  // namespace ps2::gs
+}

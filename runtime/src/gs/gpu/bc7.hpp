@@ -17,20 +17,20 @@ struct ModeInfo {
     std::uint8_t idx_mode_bits;
     std::uint8_t color_bits;
     std::uint8_t alpha_bits;
-    std::uint8_t pbit_kind;  // 0 none, 1 unique per endpoint, 2 shared per subset
+    std::uint8_t pbit_kind;
     std::uint8_t idx1_bits;
     std::uint8_t idx2_bits;
 };
 
 inline constexpr ModeInfo kModes[8] = {
-    {3, 4, 0, 0, 4, 0, 1, 3, 0},  // mode 0
-    {2, 6, 0, 0, 6, 0, 2, 3, 0},  // mode 1
-    {3, 6, 0, 0, 5, 0, 0, 2, 0},  // mode 2
-    {2, 6, 0, 0, 7, 0, 1, 2, 0},  // mode 3
-    {1, 0, 2, 1, 5, 6, 0, 2, 3},  // mode 4
-    {1, 0, 2, 0, 7, 8, 0, 2, 2},  // mode 5
-    {1, 0, 0, 0, 7, 7, 1, 4, 0},  // mode 6
-    {2, 6, 0, 0, 5, 5, 1, 2, 0},  // mode 7
+    {3, 4, 0, 0, 4, 0, 1, 3, 0},
+    {2, 6, 0, 0, 6, 0, 2, 3, 0},
+    {3, 6, 0, 0, 5, 0, 0, 2, 0},
+    {2, 6, 0, 0, 7, 0, 1, 2, 0},
+    {1, 0, 2, 1, 5, 6, 0, 2, 3},
+    {1, 0, 2, 0, 7, 8, 0, 2, 2},
+    {1, 0, 0, 0, 7, 7, 1, 4, 0},
+    {2, 6, 0, 0, 5, 5, 1, 2, 0},
 };
 
 constexpr std::uint32_t mode_total_bits(std::uint32_t mode)
@@ -51,7 +51,6 @@ static_assert(mode_total_bits(0) == 128u && mode_total_bits(1) == 128u &&
               mode_total_bits(6) == 128u && mode_total_bits(7) == 128u,
               "Every BC7 mode must consume exactly 128 bits");
 
-// 2-subset partition masks: bit i is the subset (0 or 1) of texel i.
 inline constexpr std::uint16_t kPart2[64] = {
     0xccccu, 0x8888u, 0xeeeeu, 0xecc8u, 0xc880u, 0xfeecu, 0xfec8u, 0xec80u,
     0xc800u, 0xffecu, 0xfe80u, 0xe800u, 0xffe8u, 0xff00u, 0xfff0u, 0xf000u,
@@ -63,7 +62,6 @@ inline constexpr std::uint16_t kPart2[64] = {
     0x9336u, 0x9cc6u, 0x817eu, 0xe718u, 0xccf0u, 0x0fccu, 0x7744u, 0xee22u,
 };
 
-// 3-subset partition tables: bits [2*i .. 2*i+1] hold the subset (0, 1 or 2) of texel i.
 inline constexpr std::uint32_t kPart3[64] = {
     0xaa685050u, 0x6a5a5040u, 0x5a5a4200u, 0x5450a0a8u, 0xa5a50000u, 0xa0a05050u, 0x5555a0a0u, 0x5a5a5050u,
     0xaa550000u, 0xaa555500u, 0xaaaa5500u, 0x90909090u, 0x94949494u, 0xa4a4a4a4u, 0xa9a59450u, 0x2a0a4250u,
@@ -140,9 +138,8 @@ inline std::uint8_t interpolate(std::uint8_t e0, std::uint8_t e1, std::uint32_t 
     return static_cast<std::uint8_t>(((64u - w) * e0 + w * e1 + 32u) >> 6);
 }
 
-}  // namespace detail
+}
 
-// Decode one 16-byte BC7 block into 16 RGBA texels (64 bytes, 8-bit per channel).
 inline void decode_block(const std::uint8_t block[16], std::uint8_t out[64])
 {
     std::uint32_t mode = 0;
@@ -159,7 +156,7 @@ inline void decode_block(const std::uint8_t block[16], std::uint8_t out[64])
     const std::uint32_t idx_mode = detail::read_bits(block, pos, info.idx_mode_bits);
 
     const std::uint32_t endpoints = info.subsets * 2u;
-    std::uint32_t ep[6][4] = {};  // up to 6 endpoints x 4 channels (R, G, B, A)
+    std::uint32_t ep[6][4] = {};
     for (std::uint32_t c = 0; c < 3u; ++c)
         for (std::uint32_t e = 0; e < endpoints; ++e) ep[e][c] = detail::read_bits(block, pos, info.color_bits);
     if (info.alpha_bits)
@@ -233,4 +230,4 @@ inline void decode_block(const std::uint8_t block[16], std::uint8_t out[64])
     }
 }
 
-}  // namespace ps2::gs::gpu::pcsx2tex::bc7
+}

@@ -78,10 +78,6 @@ std::vector<Snr2Module> read_modules(const std::string &dir) {
     return modules;
 }
 
-// A code window the game rewrites at runtime is a segment of the executable
-// with no code in the file (recomp::no_file_code). The pipeline captures what the game unpacks into it
-// as files named <base>_<name>.bin, one content per file, and this reads them
-// all as images of the one window, each a module to translate for that base.
 std::vector<Snr2Module> read_overlays(const std::string &dir) {
     std::vector<Snr2Module> overlays;
     for (const auto &path : std::filesystem::directory_iterator(ps2::os::path(dir))) {
@@ -107,9 +103,6 @@ std::vector<Snr2Module> read_overlays(const std::string &dir) {
     return overlays;
 }
 
-// Programs the game starts with LoadExecPS2: the ELF files port.sh extracted from the disc into programs/ (and the
-// runner saved there while a person played), anywhere below `dir`. Each is named prog_ and its file name with every character that is not
-// a letter or digit made '_', the name the runner gives it (runtime/src/system.cpp, program_module_name). The same name twice is one program.
 std::vector<std::pair<std::string, std::filesystem::path>> read_programs(const std::string &dir) {
     std::vector<std::pair<std::string, std::filesystem::path>> found;
     std::error_code error;
@@ -125,7 +118,6 @@ std::vector<std::pair<std::string, std::filesystem::path>> read_programs(const s
     return found;
 }
 
-// One switched instruction per line: ADDRESS WORD COND_ADDRESS VALUE [ADDRESS2 LEAST], all hex, or ADDRESS WORD own; '#' starts a comment.
 std::map<std::uint32_t, Toggle> read_toggles(const std::string &path) {
     std::ifstream in(ps2::os::path(path));
     if (!in) throw std::runtime_error("cannot read " + path);
@@ -156,7 +148,6 @@ int usage() {
 
 int main(int argc, char **argv) {
 #ifdef _WIN32
-    // argv is in the ANSI code page and loses every character outside it: take the UTF-16 command line and use it as UTF-8
     std::vector<std::string> utf8_args;
     std::vector<char *> utf8_argv;
     int wide_argc = 0;
@@ -259,8 +250,6 @@ int main(int argc, char **argv) {
         std::deque<Image> images;
         std::deque<Program> programs;
         std::size_t module_code = 0;
-        // Module code that calls the boot program at an address the linker
-        // resolved (a jump without a relocation): entry points of the program.
         std::set<std::uint32_t> called_out;
         for (const Snr2Module &m : modules) {
             for (const std::uint32_t t : m.program_entries)
@@ -282,12 +271,6 @@ int main(int argc, char **argv) {
                         module_code * 4 / 1024, imports.size());
         const std::vector<Snr2Module> overlays =
             overlays_dir.empty() || !std::filesystem::exists(ps2::os::path(overlays_dir)) ? std::vector<Snr2Module>{} : read_overlays(overlays_dir);
-        // Data in a window lives and dies with the game, so captures of one
-        // image differ in bytes it wrote since. The code identifies the image:
-        // analyse every capture with the same seeds, group the ones answering
-        // to one code, and translate one image per group, so a re-captured
-        // image is never served by a translation that has not seen its entry
-        // points.
         std::size_t overlay_code = 0;
         std::map<std::uint32_t, std::vector<std::uint32_t>> window_seeds;
         std::map<std::uint32_t, std::set<std::uint32_t>> window_tokens;
@@ -327,8 +310,6 @@ int main(int argc, char **argv) {
             if (!representatives.count(o.name)) continue;
             images.push_back(Image::raw(o.base, o.bytes, {0, o.size}));
             std::vector<std::uint32_t> seeds = window_seeds[o.base];
-            // Entry tokens name module positions, and unlike a relocatable
-            // module this image occupies a real address.
             for (const std::uint32_t entry : window_offsets[o.name]) seeds.push_back(o.base + entry);
             programs.push_back(analyse(images.back(), seeds, {}));
             overlay_code += code_size(programs.back());
@@ -342,8 +323,6 @@ int main(int argc, char **argv) {
                 if ((f == Flow::Jump || f == Flow::Call) && t >= program.base && t < program.end && !program.entries.count(t)) called_out.insert(t);
             }
         }
-        // Window code jumps into the program at places the program may reach
-        // only through pointers, if at all: entry points of it all the same.
         if (!called_out.empty()) {
             std::vector<std::uint32_t> seeds = entries.main;
             seeds.insert(seeds.end(), called_out.begin(), called_out.end());
@@ -358,9 +337,6 @@ int main(int argc, char **argv) {
                         overlays.size(), overlay_code, overlay_code * 4 / 1024, called_entries);
         }
 
-        // Programs the game starts (LoadExecPS2): each is translated whole, from its entry point, its symbols, what entries.txt knows of it
-        // under its name and the search of all its words, as a module at the fixed base it loads to. The runner switches the boot program's
-        // units off when it starts one, and the module serves while its check words (the first words of its functions) are in memory.
         if (!programs_dir.empty() && std::filesystem::is_directory(ps2::os::path(programs_dir))) {
             std::size_t program_code = 0, count = 0;
             for (const auto &[name, path] : read_programs(programs_dir)) {

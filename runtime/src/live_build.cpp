@@ -47,8 +47,6 @@ std::string hex(std::uint64_t v, int digits) {
     return text;
 }
 
-// ---------------------------------------------------------------------------------------------------------------- processes
-
 namespace {
 
 #ifdef _WIN32
@@ -77,7 +75,6 @@ std::wstring quote_argument(const std::wstring &a) {
     return r;
 }
 
-// Every compiler process belongs to this job, and the job kills its processes when the runner ends (closed, crashed or killed).
 HANDLE compiler_job() {
     static HANDLE job = [] {
         HANDLE h = CreateJobObjectW(nullptr, nullptr);
@@ -92,8 +89,6 @@ HANDLE compiler_job() {
 }
 #endif
 
-// Starts a program with its output (both streams) appended to log. Runs below normal priority, the game comes first, unless the
-// machine is so busy that this left the compiler no time at all (normal_priority) or the caller asks for normal priority.
 bool spawn(const std::vector<std::string> &args, const fs::path &log, Process &out, bool below_normal) {
     const bool low = below_normal && !toolchain().normal_priority.load();
 #ifdef _WIN32
@@ -146,8 +141,6 @@ bool spawn(const std::vector<std::string> &args, const fs::path &log, Process &o
 #endif
 }
 
-// The exit code, or -1 when the process was killed or could not be waited for. tick() is called about every quarter of a second
-// while it runs (the caller watches for a compiler that gets no processor time).
 template <class Tick>
 int wait_for(Process &p, Tick tick) {
 #ifdef _WIN32
@@ -168,9 +161,6 @@ int wait_for(Process &p, Tick tick) {
 #endif
 }
 
-// Gives a running process normal priority. On Linux and macOS lowering a nice value again needs the superuser or a nice limit
-// (RLIMIT_NICE) that allows it: many PCs have 0, so the call is refused and does nothing (checked on Linux, docs/linux.md); the
-// processes started later are not made nice either way (normal_priority).
 void raise_priority(Process &p) {
 #ifdef _WIN32
     if (p.handle) SetPriorityClass(p.handle, NORMAL_PRIORITY_CLASS);
@@ -204,15 +194,9 @@ bool same(const Process &a, const Process &b) {
 #endif
 }
 
-// The compiler runs below normal priority so that the game comes first. On a machine whose processors are all busy (the game, a
-// browser, other programs) that can mean no processor time at all: nothing is ever compiled and the interpreter stays. A step that
-// takes this long, where a few seconds are normal, switches the compiler to normal priority for good (a few seconds of work now and
-// then; the game itself stays faster with compiled programs than without).
 void watch_priority(Clock::time_point since, const Job &job) {
     Toolchain &tc = toolchain();
     if (job.urgent && job.urgent->load()) {
-        // The game waits for this job (a background translation that the game now needs, ee_live.cpp): the compilers it has running go
-        // to normal priority now, the ones it starts later start there. Only this job is meant, and the toolchain's setting stays.
         if (job.below_normal && !tc.normal_priority.load()) {
             std::lock_guard lock(tc.mutex);
             for (Process &p : tc.alive) raise_priority(p);
@@ -230,7 +214,6 @@ void watch_priority(Clock::time_point since, const Job &job) {
                 " s at below normal priority (the processors are busy): the compiler runs at normal priority from now on");
 }
 
-// Clang can print a long crash report after the diagnostic that explains the failure.
 std::string log_excerpt(const fs::path &log) {
     constexpr std::size_t kLines = 6, kColumns = 200;
     std::ifstream in(log, std::ios::binary);
@@ -254,7 +237,6 @@ std::string log_excerpt(const fs::path &log) {
     return text;
 }
 
-// A name that is a program on the PATH.
 fs::path on_path(const std::string &name) {
     const std::string path = ps2::os::env("PATH");
 #ifdef _WIN32
@@ -280,11 +262,11 @@ fs::path on_path(const std::string &name) {
 
 void stop_at_exit() { stop_all(); }
 
-}  // namespace
+}
 
 Toolchain &toolchain() {
     static Toolchain *tc = [] {
-        auto *t = new Toolchain;  // never freed: a compiler process may still be running while the process ends
+        auto *t = new Toolchain;
         ps2::os::at_exit(stop_at_exit);
         return t;
     }();
@@ -301,7 +283,6 @@ void stop_all() {
 void use_environment() {
     static const bool once = [] {
         Toolchain &tc = toolchain();
-        // PS2_VU_LIVE_PRIORITY=low never raises the compiler's priority, =normal starts at normal; PS2_VU_LIVE_STARVE_S=<seconds> is the wait before it does.
         if (const std::string v = ps2::os::env("PS2_VU_LIVE_PRIORITY"); v == "normal") tc.normal_priority.store(true);
         else if (v == "low") tc.starve_s = 0;
         if (const std::string v = ps2::os::env("PS2_VU_LIVE_STARVE_S"); !v.empty()) tc.starve_s = std::atof(v.c_str());
@@ -334,9 +315,6 @@ bool is_file(const fs::path &p) {
 
 namespace {
 
-// The app's own compiler, found from where the runner lies: the app puts a game's runner in <app>/build/native-<name>/ and
-// llvm-mingw in <app>/tools/portable/llvm-mingw/ (scripts/portable.ps1). Looked for in up to four folders above the runner, so an
-// app folder carried to another PC or drive letter still finds its compiler when the path baked in at build time is gone.
 fs::path portable_compiler(const fs::path &exe) {
     fs::path dir = exe;
     for (int up = 0; up < 4 && !dir.empty(); ++up) {
@@ -386,10 +364,9 @@ fs::path search_compiler(std::string &why) {
     return {};
 }
 
-}  // namespace
+}
 
 fs::path find_compiler() {
-    // Searched once (the vector programs and the code translation both ask) and said once, so a log shows which compiler was used and why.
     static const fs::path found = [] {
         std::string why;
         fs::path p = search_compiler(why);
@@ -399,8 +376,6 @@ fs::path find_compiler() {
     }();
     return found;
 }
-
-// ---------------------------------------------------------------------------------------------------------------- libraries
 
 #ifdef _WIN32
 const char *const kLibraryExtension = ".dll";
@@ -450,8 +425,6 @@ bool write_headers(const fs::path &include_dir, const std::vector<HeaderFile> &f
     }
     return true;
 }
-
-// ---------------------------------------------------------------------------------------------------------------- building
 
 bool compile_and_link(const Job &job, Timing &timing) {
     Toolchain &tc = toolchain();
@@ -524,7 +497,7 @@ bool compile_and_link(const Job &job, Timing &timing) {
             ++next;
         }
         if (!running.empty()) reap();
-        else if (ok && next < job.sources.size()) std::this_thread::sleep_for(std::chrono::milliseconds(20));   // held back: the game waits for another build
+        else if (ok && next < job.sources.size()) std::this_thread::sleep_for(std::chrono::milliseconds(20));
     }
     timing.compile = seconds_since(t);
     if (!ok) return false;
@@ -538,11 +511,6 @@ bool compile_and_link(const Job &job, Timing &timing) {
         args.push_back("-static-libgcc");
         args.push_back("-static-libstdc++");
 #endif
-        // Windows refuses a command line over 32767 characters (CreateProcess fails with "filename or extension too long", the log of
-        // the game then says "cannot start <compiler>"). A big library has 200 objects or more, each named by its full path, so a game
-        // folder in a long path is enough to cross the limit (Final Fantasy X, 213 objects: 26 600 characters in a path of 71, over the
-        // limit at about 100). Past 12 000 characters the objects go into a response file, `@file`, which the compiler reads for itself.
-        // Quotes and forward slashes: both ways a compiler can split such a file (Windows or GNU rules) read that the same.
         std::size_t object_chars = 0;
         for (const fs::path &o : objects) object_chars += ps2::os::utf8(o).size() + 3;
         if (object_chars > 12000) {
@@ -592,6 +560,6 @@ bool compile_and_link(const Job &job, Timing &timing) {
     return true;
 }
 
-}  // namespace ps2::live
+}
 
 #endif

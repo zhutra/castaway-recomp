@@ -1,5 +1,3 @@
-// The texture cache's bookkeeping. Page layouts come from the public GS memory descriptions (ps2tek) and from how
-// gpu.cpp's region() reads them; nothing here is taken from another emulator. This file never touches the card in counting mode.
 #include "hwcache.hpp"
 
 #include <algorithm>
@@ -28,18 +26,17 @@ using u64 = std::uint64_t;
 using u8 = std::uint8_t;
 
 bool g_count = false, g_cache = false, g_verify = false, g_lines = false;
-u32 g_skip = 5;                 // frames left out of the means (the first frames are all cold)
-u32 g_max_age = 90;             // frames an unused entry stays (tens of frames)
-u32 g_stream_after = 3;         // consecutive rebuilds of one entry before it counts as streamed
-bool g_allow_move = true;       // false in the replay: the plan has the offsets baked in
-u64 g_seq = 1;                  // number of the latest write
-u64 g_block_seq[16384];         // number of the latest write that touched each 256-byte block of memory (a page is 32 blocks)
-u8 g_block_who[16384];          // who wrote it
-u64 g_block_id[16384];          // what the block holds, by identity: the same number means the same bytes (an upload of bytes seen before gets the number it got then; every
-                                // other writer gets a number nobody had). 0 = never written since the program began.
-u64 g_page_seq[512];            // the newest of its 32 blocks: the quick test before the exact one
+u32 g_skip = 5;
+u32 g_max_age = 90;
+u32 g_stream_after = 3;
+bool g_allow_move = true;
+u64 g_seq = 1;
+u64 g_block_seq[16384];
+u8 g_block_who[16384];
+u64 g_block_id[16384];
+u64 g_page_seq[512];
 u64 g_frame = 0;
-u64 g_epoch = 1;                // bumped by a loaded state: palettes before it are unknown
+u64 g_epoch = 1;
 
 u64 mix(u64 h, u64 v) { return (h ^ (v + 0x9E3779B97F4A7C15ull + (h << 6) + (h >> 2))) * 0x100000001B3ull; }
 
@@ -48,7 +45,7 @@ void page_dims(u32 psm, u32 &pw, u32 &ph) {
     case PSMCT16: case PSMCT16S: case PSMZ16: case PSMZ16S: pw = 64; ph = 64; break;
     case PSMT8: pw = 128; ph = 64; break;
     case PSMT4: pw = 128; ph = 128; break;
-    default: pw = 64; ph = 32; break;  // 32 and 24 bit, the upper-byte index formats too
+    default: pw = 64; ph = 32; break;
     }
 }
 
@@ -56,10 +53,9 @@ bool indexed(u32 psm) { return psm == PSMT8 || psm == PSMT4 || psm == PSMT8H || 
 bool eight_bit(u32 psm) { return psm == PSMT8 || psm == PSMT8H; }
 bool alpha_expanding(u32 psm, u32 cpsm) { return psm == PSMCT24 || psm == PSMCT16 || psm == PSMCT16S || (indexed(psm) && (cpsm == 2 || cpsm == 0xA)); }
 
-// ---- where things lie in memory: 256-byte blocks. The swizzle tables of gs.cpp (the ones the shaders use) say which block of its page each pixel is in.
 struct Fmt {
-    u32 pw, ph, bw, bh;  // page and block size in pixels
-    std::vector<u8> idx; // block of the page for each block cell, row by row
+    u32 pw, ph, bw, bh;
+    std::vector<u8> idx;
 };
 Fmt g_fmt[8];
 bool g_fmt_ready = false;
@@ -73,7 +69,7 @@ int fmt_class(u32 psm) {
     case PSMZ16S: return 5;
     case PSMT8: return 6;
     case PSMT4: return 7;
-    default: return 0;  // 32 bit, 24 bit and the upper-byte index formats
+    default: return 0;
     }
 }
 
@@ -89,14 +85,13 @@ void build_formats() {
         f.idx.assign(cols * rows, 0);
         for (u32 by = 0; by < rows; ++by)
             for (u32 bx = 0; bx < cols; ++bx) {
-                const u32 v = t[off[c] + (by * f.bh) * f.pw + bx * f.bw];  // byte offset in the page (a nibble index for 4-bit)
+                const u32 v = t[off[c] + (by * f.bh) * f.pw + bx * f.bw];
                 f.idx[by * cols + bx] = static_cast<u8>((c == 7 ? v / 2 : v) / 256);
             }
     }
     g_fmt_ready = true;
 }
 
-// A set of blocks (sorted, without repeats) and the pages they lie in.
 struct Cover {
     std::vector<std::uint16_t> blocks;
     Pages pages;
@@ -126,7 +121,6 @@ void cover_rect(u32 bp, u32 bw, u32 psm, int x0, int y0, int x1, int y1, Cover &
     for (std::size_t i = first; i < out.blocks.size(); ++i) seen.reset(out.blocks[i]);
 }
 
-// ---- palettes: per painter slot, 32 groups of 16 entries; each group holds the identity of the load that wrote it
 struct Clut {
     u64 g[32];
 };
@@ -145,14 +139,12 @@ u64 palette_id(const Request &r) {
     return h | 1;
 }
 
-// ---- the replay of the card path. The uploads and palette loads of the captured frame are remembered with the identities they gave their blocks, so that every replay can
-// put the same identities back at the same places in its sequence of commands.
 struct Rec {
     bool clut = false;
     u32 args[10] = {};
     std::vector<std::pair<std::uint16_t, u64>> blocks;
 };
-std::vector<Rec> g_pending;           // uploads and palette loads queued since the last round, in the order of the painter's list
+std::vector<Rec> g_pending;
 std::map<u64, std::vector<Rec>> g_recorded;
 bool g_replay = false;
 u64 g_snap_id[16384];
@@ -172,22 +164,20 @@ void push_upload_rec(const Cover &c) {
     g_pending.push_back(std::move(r));
 }
 
-// ---- entries. A base is a texture as the game names it (address, size, format, palette mode); its versions are the decoded copies for the memory contents and palettes it
-// has had. A version is valid while the memory it covers holds the same bytes by identity.
 using BaseKey = std::array<u32, 8>;
 
 struct Base {
     Cover cover;
     u32 words = 0;
-    u64 checked = 0, identity = 0;  // write number at which `identity` was worked out; the fold of the covered blocks' identities
-    std::vector<u32> versions;      // entry ids, alive ones
+    u64 checked = 0, identity = 0;
+    std::vector<u32> versions;
     u64 last_frame = ~0ull;
-    u32 rebuilds = 0;               // consecutive frames that needed a new version
+    u32 rebuilds = 0;
     bool picture = false, ever = false;
-    u64 last_built = 0, last_identity = 0, last_pal = 0;  // of the newest version
-    u64 idx_identity = 0;                                  // the index form's shadow
+    u64 last_built = 0, last_identity = 0, last_pal = 0;
+    u64 idx_identity = 0;
     bool stream = false;
-    u32 pinned = ~0u;  // the replay: one fixed place in the decoded buffer, baked into the plan
+    u32 pinned = ~0u;
 };
 std::map<BaseKey, Base> g_bases;
 
@@ -202,7 +192,6 @@ struct Entry {
 };
 std::vector<Entry> g_entries;
 
-// has any page of the cover been written after write number `seq`? (the quick test; the identity fold is the exact one)
 bool pages_newer(const Cover &c, u64 seq) {
     for (int p = 0; p < 512; ++p)
         if (c.pages.test(static_cast<std::size_t>(p)) && g_page_seq[p] > seq) return true;
@@ -215,12 +204,11 @@ u64 fold_identity(const Cover &c) {
     return h | 1;
 }
 
-// the space the decoded words live in (words of the caller's decoded buffer); a main area with first fit, and a ring for streamed textures
 struct Span {
     u32 off, len;
 };
 std::vector<Span> g_free;
-u32 g_cap = 16u << 20, g_stream = 4u << 20, g_ring = 0;  // counting mode: 64 MB of words, the last 16 MB for streamed textures
+u32 g_cap = 16u << 20, g_stream = 4u << 20, g_ring = 0;
 bool g_space_ready = false;
 
 bool alloc_main(u32 words, u32 &off) {
@@ -255,12 +243,12 @@ enum Cause { kHit = 0, kNew, kNewPalette, kEvicted, kByUpload, kByDraw, kByCopy,
 const char *const kCauseName[kCauses] = {"unchanged", "first seen", "new palette", "evicted/aged", "upload", "draw", "copy", "write-back", "state load"};
 
 struct Frame {
-    Counts cell[2][kCauses];      // by (picture?, outcome) of the first request of each distinct texture in the frame
-    Counts hit_prev[2];           // hits whose texture was also asked for in the previous frame ("unchanged from frame to frame")
-    Counts cold[2];               // every decode that had to run (a texture decoded twice in a frame counts twice)
-    Counts cold_pal;              // the decodes of palette formats (uploaded kind): 32-bit words per palette
-    Counts idx_cold;              // the same for the index form of palette textures (1 byte a texel), pictures left out
-    Counts idx_palettes;          // distinct new palette identities (1 KB each)
+    Counts cell[2][kCauses];
+    Counts hit_prev[2];
+    Counts cold[2];
+    Counts cold_pal;
+    Counts idx_cold;
+    Counts idx_palettes;
     u64 requests = 0, streamed = 0, refused = 0, evicted_hot = 0, pal_requests = 0;
 };
 Frame g_cur, g_sum;
@@ -283,13 +271,12 @@ void add_frame(Frame &to, const Frame &f) {
 void drop(u32 id) {
     Entry &e = g_entries[id];
     if (!e.alive) return;
-    if (!e.stream && !e.pinned) free_main(e.offset, e.base->words);  // ring space is reused by position, a pinned place stays
+    if (!e.stream && !e.pinned) free_main(e.offset, e.base->words);
     auto &v = e.base->versions;
     v.erase(std::remove(v.begin(), v.end(), id), v.end());
     e.alive = false;
 }
 
-// make room for `words` in the main area: drop versions nobody asked for in this frame, the longest unused first
 bool make_room(u32 words, u32 &off) {
     if (alloc_main(words, off)) return true;
     std::vector<u32> order;
@@ -297,7 +284,7 @@ bool make_room(u32 words, u32 &off) {
         if (g_entries[i].alive && !g_entries[i].stream && g_entries[i].last_frame != g_frame) order.push_back(i);
     std::sort(order.begin(), order.end(), [](u32 a, u32 b) { return g_entries[a].last_frame < g_entries[b].last_frame; });
     for (u32 id : order) {
-        if (g_frame - g_entries[id].last_frame < 30) ++g_cur.evicted_hot;  // thrash: something used within the last 30 frames had to go
+        if (g_frame - g_entries[id].last_frame < 30) ++g_cur.evicted_hot;
         drop(id);
         if (alloc_main(words, off)) return true;
     }
@@ -309,14 +296,13 @@ bool alloc_ring(u32 words, u32 &off) {
     if (g_ring + words > g_cap) g_ring = g_cap - g_stream;
     off = g_ring;
     g_ring += words;
-    for (u32 i = 0; i < g_entries.size(); ++i) {  // whatever lived in that stretch of the ring is gone
+    for (u32 i = 0; i < g_entries.size(); ++i) {
         const Entry &e = g_entries[i];
         if (e.alive && e.stream && e.offset < off + words && off < e.offset + e.base->words) drop(i);
     }
     return true;
 }
 
-// the memory behind a base has new contents: who wrote the newest of its blocks after the last version was made
 Cause cause_of(const Base &b) {
     u64 best = 0;
     u8 who = kNone;
@@ -337,7 +323,7 @@ bool is_picture(const Cover &c) {
     return false;
 }
 
-}  // namespace
+}
 
 bool counting() { return g_count; }
 bool verify_on() { return g_verify; }
@@ -354,7 +340,7 @@ void init() {
     }
     if (const char *c = std::getenv("PS2_GPU_HW_CACHE"); c && *c == '1') g_cache = true, g_replay = true;
     if (const char *s = std::getenv("PS2_GPU_TEXSTAT_SKIP")) g_skip = static_cast<u32>(std::atoi(s));
-    if (const char *s = std::getenv("PS2_GPU_TEXSTAT_MB")) {  // capacity of the cache in MB (a quarter of it is the ring for streamed textures)
+    if (const char *s = std::getenv("PS2_GPU_TEXSTAT_MB")) {
         g_cap = static_cast<u32>(std::max(1, std::atoi(s))) << 18;
         g_stream = g_cap / 4;
     }
@@ -372,7 +358,6 @@ void configure(u32 capacity_words, u32 stream_words, bool allow_move) {
 }
 
 namespace {
-// a writer whose result nobody can predict (a draw, a copy, a write-back, a state): its blocks get an identity of their own
 void write_cover(const Cover &c, Writer who) {
     ++g_seq;
     const u64 uid = mix(0x5DEECE66Dull, g_seq) | 1;
@@ -393,7 +378,7 @@ u64 hash_bytes(const u8 *p, std::size_t n) {
     return (h ^ tail) * 0x9FB21C651E98DF25ull;
 }
 u64 g_uploads_seen = 0, g_uploads_full = 0;
-}  // namespace
+}
 
 void write_pages(const Pages &pages, Writer who) {
     Cover c;
@@ -409,11 +394,7 @@ void write_region(u32 bp, u32 bw, u32 psm, int x0, int y0, int x1, int y1, Write
     write_cover(c, who);
 }
 
-// An upload carries bytes the program holds, so what it leaves in memory is known: a block it covers completely holds a function of (where, which bytes) only. The same
-// bytes sent to the same place again give the blocks the identity they had before, whatever happened in between. A block it covers only in part (the seam of two
-// chunks of one picture, or an odd-sized rectangle) keeps the history: old identity and this chunk.
 void write_upload(u32 bp, u32 bw, u32 psm, int x0, int y0, int x1, int y1, bool whole_rows, const u8 *bytes, std::size_t size) {
-    // (recorded for the replay at the end)
     Cover c;
     std::vector<std::uint8_t> full;
     cover_rect(bp, bw, psm, x0, y0, x1, y1, c, &full);
@@ -445,7 +426,7 @@ static void clut_apply(u32 from, u32 to, u32 cbp, u32 cpsm, u32 csm, u32 csa, u3
     Cover c;
     if (csm) cover_rect(cbp, cbw, cpsm, static_cast<int>(cou * 16), static_cast<int>(cov), static_cast<int>(cou * 16 + 255), static_cast<int>(cov), c);
     else cover_rect(cbp, 1, cpsm, 0, 0, 15, 15, c);
-    u64 id = mix(mix(mix(mix(cbp, cpsm), csm * 1000003ull + cbw), cou * 4099ull + cov), fold_identity(c));  // the palette is what its memory holds
+    u64 id = mix(mix(mix(mix(cbp, cpsm), csm * 1000003ull + cbw), cou * 4099ull + cov), fold_identity(c));
     id |= 1;
     Clut next = g_clut[from];
     if (is8) {
@@ -478,7 +459,7 @@ namespace {
 BaseKey base_key(const Request &r) {
     const bool expand = alpha_expanding(r.tpsm, r.cpsm);
     return {r.tbp, r.tbw, r.tpsm, r.tw | (r.th << 8), indexed(r.tpsm) ? (r.cpsm | (r.csa << 8)) : 0u, expand ? r.texa : 0u, expand ? r.texa_on : 0u,
-            g_replay && indexed(r.tpsm) ? r.clut_slot + 1 : 0u};  // the replay's plan has one place per texture and palette slot: two palettes of one texture in one batch need two
+            g_replay && indexed(r.tpsm) ? r.clut_slot + 1 : 0u};
 }
 Base &base_of(const Request &r, const BaseKey &bk) {
     auto [it, fresh_base] = g_bases.try_emplace(bk);
@@ -492,7 +473,7 @@ Base &base_of(const Request &r, const BaseKey &bk) {
 struct Totals {
     u64 lookups = 0, hits = 0, pictures = 0, misses = 0, miss_bytes = 0;
 } g_tot;
-}  // namespace
+}
 
 u32 reserve(const Request &r) {
     ensure_space();
@@ -519,13 +500,12 @@ Lookup lookup(const Request &r) {
     ++g_cur.requests;
     if (indexed(r.tpsm)) ++g_cur.pal_requests;
     Base &B = base_of(r, bk);
-    if (!B.checked || pages_newer(B.cover, B.checked)) {  // something was written near this texture: work out what the memory holds now
+    if (!B.checked || pages_newer(B.cover, B.checked)) {
         const u64 id = fold_identity(B.cover);
         if (id != B.identity) B.picture = is_picture(B.cover);
         B.identity = id;
     }
     B.checked = g_seq;
-    // is there a decoded copy of exactly this memory and palette?
     u32 found = ~0u;
     for (u32 v : B.versions)
         if (g_entries[v].identity == B.identity && g_entries[v].pal == pal) found = v;
@@ -547,17 +527,16 @@ Lookup lookup(const Request &r) {
     if (!valid) {
         g_cur.cold[picture].add(bytes);
         if (indexed(r.tpsm) && !picture) g_cur.cold_pal.add(bytes);
-        if (picture) {  // a picture the game drew: it changes with every draw, the card path samples it directly; the cache keeps nothing of it
+        if (picture) {
             B.last_frame = g_frame;
             out.picture = true;
             out.refused = true;
-            while (B.pinned != ~0u && !B.versions.empty()) drop(B.versions.back());  // the caller decodes into the fixed place anyway: what was kept there is gone
+            while (B.pinned != ~0u && !B.versions.empty()) drop(B.versions.back());
             out.offset = B.pinned == ~0u ? 0 : B.pinned;
             out.words = B.words;
             ++g_tot.pictures;
             return out;
         }
-        // a texture the game rewrites again and again is a stream: its copies go to the ring so that it takes nothing from the rest
         const bool to_ring = g_allow_move && !picture && B.rebuilds >= g_stream_after;
         u32 off = 0;
         bool ok = false;
@@ -571,7 +550,7 @@ Lookup lookup(const Request &r) {
             B.last_frame = g_frame;
             return out;
         }
-        while (B.versions.size() >= (to_ring || pinned ? 1u : 4u)) {  // a few copies at most per texture: the oldest goes
+        while (B.versions.size() >= (to_ring || pinned ? 1u : 4u)) {
             u32 oldest = B.versions.front();
             for (u32 v : B.versions)
                 if (g_entries[v].last_frame < g_entries[oldest].last_frame) oldest = v;
@@ -597,7 +576,6 @@ Lookup lookup(const Request &r) {
     Entry &e = g_entries[found];
     e.last_frame = g_frame;
     B.last_frame = g_frame;
-    // the index form (one byte a texel, the palette apart) as a shadow: what it would decode
     if (indexed(r.tpsm) && !picture) {
         if (B.idx_identity != B.identity) g_cur.idx_cold.add(B.words), B.idx_identity = B.identity;
         if (g_pal_seen_frame.insert(pal).second) g_cur.idx_palettes.add(1024);
@@ -626,9 +604,6 @@ void batch_textures(const u32 *setups, u32 count, u32 stride) {
     }
 }
 
-
-// ---- the replay of the card path. The uploads and palette loads of the captured frame are remembered with the identities they gave their blocks, so that every replay can
-// put the same identities back at the same places in its sequence of commands.
 void capture_pre(u32 sub, u32 command, std::size_t first, std::size_t last) {
     if (!g_replay) return;
     auto &v = g_recorded[(static_cast<u64>(sub) << 32) | command];
@@ -660,7 +635,7 @@ void forget() {
 
 void replay_compute(u32 sub, u32 command) {
     const auto it = g_recorded.find((static_cast<u64>(sub) << 32) | command);
-    if (it == g_recorded.end()) {  // a command nobody described: it may have written anything
+    if (it == g_recorded.end()) {
         Pages all;
         all.set();
         write_pages(all, kCopy);
@@ -676,7 +651,6 @@ void replay_compute(u32 sub, u32 command) {
     }
 }
 
-// ---- the end of a frame, the checks and the report
 namespace {
 struct Verify {
     bool have = false;
@@ -689,10 +663,10 @@ struct Verify {
 } g_ver;
 
 double mb(u64 bytes) { return static_cast<double>(bytes) / 1048576.0; }
-}  // namespace
+}
 
 void frame_end() {
-    for (u32 i = 0; i < g_entries.size(); ++i)  // age out copies nobody asked for lately
+    for (u32 i = 0; i < g_entries.size(); ++i)
         if (g_entries[i].alive && g_frame - g_entries[i].last_frame > g_max_age) drop(i);
     if (g_count) {
         const u64 cold = g_cur.cold[0].bytes;
@@ -714,8 +688,6 @@ void frame_end() {
     ++g_frame;
 }
 
-// The memory as the card holds it, against what the numbers say (PS2_GPU_TEXSTAT=3). A block that changed although its identity did not is a writer nobody told us about.
-// A block whose identity changed although its bytes did not costs a decode that was not needed.
 void verify(const u8 *memory) {
     Verify &v = g_ver;
     std::vector<char> textured(16384, 0);
@@ -790,7 +762,7 @@ void report() {
 }
 
 #ifndef __EMSCRIPTEN__
-}  // namespace ps2::gs::gpu::hwcache
+}
 #include <webgpu/wgpu.h>
 extern const char kCacheShader[];
 namespace ps2::gs::gpu::hwcache {
@@ -826,7 +798,7 @@ bool read_buffer(WGPUDevice dev, WGPUQueue q, WGPUBuffer src, u64 bytes, std::ve
     return p != nullptr;
 }
 std::vector<u32> g_alpha_ids;
-}  // namespace
+}
 
 std::size_t alpha_ranges(WGPUDevice dev, WGPUQueue q, WGPUBuffer decoded, u64 decoded_bytes) {
     std::vector<u32> table;
@@ -874,7 +846,7 @@ std::size_t alpha_ranges(WGPUDevice dev, WGPUQueue q, WGPUBuffer decoded, u64 de
     std::vector<u32> res;
     if (!read_buffer(dev, q, ob, n * 8, res)) return 0;
     for (u64 i = 0; i < n; ++i) set_alpha(g_alpha_ids[i], static_cast<u8>(res[i * 2]), static_cast<u8>(res[i * 2 + 1]));
-    if (const char *chk = std::getenv("PS2_GPU_HW_CACHE_ALPHA_CHECK"); chk && *chk == '1') {  // the same numbers counted on the processor from the decoded words
+    if (const char *chk = std::getenv("PS2_GPU_HW_CACHE_ALPHA_CHECK"); chk && *chk == '1') {
         std::vector<u32> words;
         read_buffer(dev, q, decoded, decoded_bytes, words);
         u64 bad = 0;
@@ -909,4 +881,4 @@ void alpha_summary(std::size_t measured) {
 }
 #endif
 
-}  // namespace ps2::gs::gpu::hwcache
+}

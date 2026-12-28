@@ -25,9 +25,6 @@ bool is_scratchpad(std::uint32_t p) { return (p & ~0x3FFu) == 0x1F800000u; }
 
 }
 
-// PS2_WATCH_IOP=<first>:<last> (hex, IOP RAM addresses): porting work, prints every store of the IOP's own code into that range with
-// the time (seconds of IOP time), the program counter, the return address and the value. Stores of the emulator itself (the disc
-// reads, the DMA) are not seen here.
 std::uint32_t g_watch_lo = 0, g_watch_hi = 0;
 
 namespace {
@@ -224,11 +221,8 @@ void acknowledge_interrupt(unsigned line) {
 }
 
 void dma_done(unsigned ch) {
-    // a transfer the driver stopped by clearing the start bit never completes (follows upstream 8cb3a92)
     if (!(g_dma[ch].chcr & 0x01000000u)) return;
     g_dma[ch].chcr &= ~0x01000000u;
-    // The end is only noted when the channel's interrupt is on, else an old end would fire when it is switched on later. The SIF channels (9
-    // and 10) always note it: their tag interrupts cannot be masked (PCSX2 IopHw.cpp, psxDmaInterrupt and psxDmaInterrupt2).
     const unsigned bit = ch < 7 ? ch : ch - 7;
     std::uint32_t &control = ch < 7 ? g_dicr : g_dicr2;
     if (!(control & (1u << (16 + bit))) && ch != 9 && ch != 10) return;
@@ -243,14 +237,6 @@ void dma_progress(unsigned ch, std::uint32_t madr) {
 std::uint32_t ohci_read(std::uint32_t a) { return usb::read(a); }
 void ohci_write(std::uint32_t a, std::uint32_t v) { usb::write(a, v); }
 
-// The i.LINK (IEEE 1394) link chip at 0x1F808400, as it answers with no cable plugged in. Register names and bits from ps2sdk's
-// iLinkman (iop/iLink/iLinkman/src/include/iLink_internal.h, iLink_internal.c, iLink_PHY.c; AFL-2.0). A driver switches the link
-// on by writing LPSEn (bit 1) to ctrl2 (+0x10) and then waits for SOK (bit 3, "the clock is stable") and NodeID (+0x00) iDValid
-// (bit 0, local bus 0x3FF, node 0); it resets the transmitter and receiver through ctrl0 (+0x08) bits 24 and 25 and waits for
-// them to clear; it reads a PHY register by writing its number and RdPhy (bit 31) to PHYAccess (+0x14), waits for PhyRRx (bit 30)
-// in intr0 (+0x20) -- either by polling or via IOP IRQ 24 when enabled in intr0Mask (+0x24) -- and takes the byte from PHYAccess
-// bits 0 to 7. The interrupt registers intr0/1/2 (+0x20/+0x28/+0x30) clear the bits written as 1. Every other register keeps what
-// was written. Unreal Tournament's PSX2ILI/ILINK waited for SOK, IRQ 24 on PHY reads, and NodeID iDValid (issue 91).
 constexpr std::uint32_t kIlink = 0x1F808400u, kIlinkEnd = 0x1F808600u;
 constexpr std::uint32_t kIlinkNodeId = kIlink + 0x00u, kIlinkCtrl0 = kIlink + 0x08u, kIlinkCtrl2 = kIlink + 0x10u, kIlinkPhy = kIlink + 0x14u,
                         kIlinkIntr0 = kIlink + 0x20u, kIlinkIntr0Mask = kIlink + 0x24u, kIlinkIntr1 = kIlink + 0x28u,
@@ -285,13 +271,13 @@ void ilink_write(std::uint32_t a, std::uint32_t v) {
         return;
     }
     if (a == kIlinkPhy && (v & kPhyRead)) {
-        g_regs[a] = ((v >> 24) & 0xFu) << 8;  // the register number comes back in bits 8 to 11, its value (0: nothing attached) in 0 to 7
+        g_regs[a] = ((v >> 24) & 0xFu) << 8;
         g_regs[kIlinkIntr0] = ilink_reg(kIlinkIntr0) | kIntr0PhyRRx;
         ilink_check_irq();
         return;
     }
     if (a == kIlinkPhy) {
-        g_regs[a] = 0;  // a PHY write finishes at once
+        g_regs[a] = 0;
         return;
     }
     g_regs[a] = v;
@@ -342,9 +328,9 @@ std::uint32_t read_register(std::uint32_t a, unsigned size) {
     const int ch = dma_channel(a, reg);
     if (ch >= 0) {
         const Dma &d = g_dma[ch];
-        static const bool trace_regs = std::getenv("PS2_TRACE_DMA_REGS") != nullptr;  // porting work: reads of the sound DMA channels' registers
+        static const bool trace_regs = std::getenv("PS2_TRACE_DMA_REGS") != nullptr;
         static std::uint32_t last_madr = 0, last_bcr = 0;
-        if (trace_regs && !snapshot::speculating() && (ch == 4 || ch == 7) && (d.madr != last_madr || d.bcr != last_bcr)) {  // only when the value changed since the last read
+        if (trace_regs && !snapshot::speculating() && (ch == 4 || ch == 7) && (d.madr != last_madr || d.bcr != last_bcr)) {
             last_madr = d.madr;
             last_bcr = d.bcr;
             std::fprintf(stderr, "[dma-reg] %.5f s ch %d reg %u read at pc 0x%08X ra 0x%08X: madr %08X bcr %08X chcr %08X\n", static_cast<double>(kernel::now()) / 36864000.0, ch, reg,
@@ -387,7 +373,7 @@ void write(std::uint32_t a, std::uint32_t v, unsigned size) {
     const int ch = dma_channel(a, reg);
     if (ch >= 0) {
         Dma &d = g_dma[ch];
-        static const bool trace_write_regs = std::getenv("PS2_TRACE_DMA_REGS") != nullptr;  // ... and the writes
+        static const bool trace_write_regs = std::getenv("PS2_TRACE_DMA_REGS") != nullptr;
         if (trace_write_regs && (ch == 4 || ch == 7))
             std::fprintf(stderr, "[dma-reg] %.5f s ch %d reg %u WRITE 0x%08X at pc 0x%08X ra 0x%08X\n", static_cast<double>(kernel::now()) / 36864000.0, ch, reg, v, g_cpu.pc,
                          g_cpu.r[31]);
@@ -398,8 +384,6 @@ void write(std::uint32_t a, std::uint32_t v, unsigned size) {
         target = (target & ~mask) | ((v << shift) & mask);
         if (reg == 2 && (mask & 0x01000000u)) {
             if (d.chcr & 0x01000000u) start_dma(static_cast<unsigned>(ch));
-            // the start bit written as 0 on a running channel stops it (libsd does that to stop a block transfer); the sound chip must
-            // drop what it still had queued, or the old blocks play before the ones the game sends next
             else if (was_running && (ch == 4 || ch == 7)) spu2::dma_stop(ch == 4 ? 0 : 1);
         }
         return;

@@ -73,9 +73,6 @@ PS2_LANES(pnor, d, 2, ~(s.d[i] | t.d[i]))
 
 #undef PS2_LANES
 
-// The instructions that only move lanes, as one vector each. Written lane by lane, some came out as stores of 4 or 8 bytes, and the next
-// instruction that read all 16 had to wait until they were in the cache: the processor cannot forward a load from several stores. The ones that
-// need half of an operand read only that half, because the operand is often a register that a 64-bit instruction has just written.
 inline u64x2 low_half(const Reg128 &x) { return u64x2{x.d[0], 0}; }
 inline u64x2 high_half(const Reg128 &x) { return u64x2{x.d[1], 0}; }
 
@@ -158,10 +155,6 @@ inline void plzcw(Reg128 &d, const Reg128 &s) {
     d.w[1] = b;
 }
 
-// QFSRV: the 32 bytes s:t (s the upper half) shifted right by sa & 15 bytes, the low 16 bytes kept. Done on 64-bit words with
-// selects and shifts. It used to build the 32 bytes in a stack buffer and read 16 of them back at a byte offset; the processor
-// cannot forward that read from the two stores just before it and waits for them (God of War II's film decoder runs it in its
-// motion compensation loops, about 3 % of the emulation thread). Every input word is read before d is written (d may be s or t).
 inline void qfsrv(Reg128 &d, const Reg128 &s, const Reg128 &t, std::uint32_t sa) {
     const std::uint32_t n = sa & 15u;
     const bool upper = n >= 8u;
@@ -169,7 +162,6 @@ inline void qfsrv(Reg128 &d, const Reg128 &s, const Reg128 &t, std::uint32_t sa)
     const std::uint64_t w1 = upper ? s.d[0] : t.d[1];
     const std::uint64_t w2 = upper ? s.d[1] : s.d[0];
     const std::uint32_t b = (n & 7u) * 8u;
-    // (x << 1) << (63 - b) is x << (64 - b) for b from 8 to 56 and 0 for b == 0, with no shift by 64
     const std::uint64_t r0 = (w0 >> b) | ((w1 << 1) << (63u - b));
     const std::uint64_t r1 = (w1 >> b) | ((w2 << 1) << (63u - b));
     d.d[0] = r0;
@@ -320,8 +312,6 @@ inline void pmulth(Cpu &c, Reg128 &d, const Reg128 &s, const Reg128 &t, int mode
 inline void phmadh(Cpu &c, Reg128 &d, const Reg128 &s, const Reg128 &t, bool subtract) {
     std::uint32_t p[8];
     for (int i = 0; i < 8; ++i) p[i] = static_cast<std::uint32_t>(static_cast<std::int32_t>(s.sh[i]) * t.sh[i]);
-    // Every LO/HI doubleword takes the sum (phmadh) or difference (phmsbh) of an even/odd
-    // product pair in its low word, and the odd product (inverted for phmsbh) in its high word.
     const auto pair = [&](Reg128 &dst, int word, int k) {
         dst.w[word] = subtract ? p[k + 1] - p[k] : p[k + 1] + p[k];
         dst.w[word + 1] = subtract ? ~p[k + 1] : p[k + 1];

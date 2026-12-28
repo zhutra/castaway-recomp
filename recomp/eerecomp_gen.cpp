@@ -62,8 +62,6 @@ namespace {
 
 constexpr std::uint32_t kHeadWords = 16;
 
-// A live head is a contiguous run, plus any other words slot_flow inlines. A branch
-// in a delay slot is part of that transfer, not an independent branch or return.
 struct Head {
     std::uint32_t end;
     std::vector<std::uint32_t> extra;
@@ -74,7 +72,6 @@ Head live_head(const Image &image, const Program &p, const Slots &slots, std::ui
     bool delay = false, last_slot = false;
     for (std::uint32_t k = 0; k < kHeadWords && p.is_code(h.end); ++k) {
         const std::uint32_t pc = h.end;
-        // A proven entry executes its own delay slot even if the walk first saw that entry as a slot.
         if (hard && !p.proven_code.empty() && !p.is_proven_code(pc) && !(k == 1 && delay)) break;
         h.end += 4;
         if (last_slot) break;
@@ -85,9 +82,7 @@ Head live_head(const Image &image, const Program &p, const Slots &slots, std::ui
         const auto word = *image.word(pc);
         const Insn insn = decode(word, pc);
         const auto op = insn.op;
-        // Stop immediately on ERET/Stop (no delay slot) so trailing data is not pulled in.
         if (!hard && flow(op) == Flow::Stop) break;
-        // Soft groups stop after unconditional transfers so unreachable trailing data/code is not pulled in.
         last_slot = word == 0x03E00008u ||
                     (!hard && (flow(op) == Flow::Jump || flow(op) == Flow::JumpRegister || always_branch(insn)));
         delay = has_delay_slot(op);
@@ -107,9 +102,6 @@ void visit_head(std::uint32_t entry, const Head &h, Visit visit) {
         if (pc < entry || pc >= h.end) visit(pc);
 }
 
-// Direct successors of one emitted instruction. Calls enter through the unit switch.
-// A return, syscall, or complex transfer may change the epoch before resuming; EI, MTC0 Status,
-// and MMIO stores revalidate the active module and reachable unguarded soft words in place.
 template <class Edge>
 void successors(const Insn &i, const Slots &slots, Edge edge) {
     const Flow f = flow(i.op);
@@ -126,8 +118,6 @@ void successors(const Insn &i, const Slots &slots, Edge edge) {
     }
 }
 
-// Store each expected word once, even when several entries check it.
-// A range refers to its values by index so the table needs no pointer relocations.
 struct SoftTable {
     std::vector<std::uint32_t> groups{0};
 
@@ -178,8 +168,6 @@ void live_checks(Translation &t, const Slots &slots, bool sparse, std::uint32_t 
 
     const bool seeded = !p.proven_code.empty();
     std::vector<bool> hard(p.code.size()), soft(p.code.size());
-    // Freeze the module checks before promoting any local boundaries. A speculative
-    // entry into proven code can still have an unproven suffix or an inline fetch.
     for (const auto entry : p.entries) {
         if (!p.is_code(entry)) continue;
         if (seeded && !p.is_proven_code(entry)) {
@@ -193,11 +181,6 @@ void live_checks(Translation &t, const Slots &slots, bool sparse, std::uint32_t 
             visit_head(entry, live_head(image, p, slots, entry, true), [&](auto pc) { hard[index(pc)] = true; });
     }
 
-    // At a join take the shortest verified prefix of ALL incoming paths. Back edges
-    // start empty (preempt can run a frame), so one forward pass suffices. UINT32_MAX
-    // means no local predecessor, distinct from an edge carrying no proof at base 0.
-    // Mark every basic-block head (where codegen and interp have pending_ == 0) so
-    // each block's unchecked soft words are guarded at its head rather than mid-block.
     constexpr auto unseen = UINT32_MAX;
     std::vector<std::uint32_t> incoming(p.code.size(), unseen);
     std::vector<std::uint8_t> is_head(p.code.size(), 0);
@@ -217,15 +200,8 @@ void live_checks(Translation &t, const Slots &slots, bool sparse, std::uint32_t 
             if (seeded && p.is_proven_code(pc) && !p.is_proven_code(target)) p.weak.insert(target);
         });
     }
-    // Every translated word outside checks.hard (guessed bodies and proven
-    // bodies past their 16-word head) gets an epoch-cached soft check before
-    // execution, so a second overlay that differs only past word 16 cannot run
-    // stale code even when checks.hard still agrees.
     const auto needs_check = [&](std::uint32_t pc) { return !hard[index(pc)]; };
 
-    // Walk one straight-line basic block starting at a block head `pc`, stopping
-    // before any other block head, after Syscall/Stop/Eret, or after the first
-    // control-flow transfer and its delay slot (collecting complex-slot fetches).
     struct Block {
         std::uint32_t end = 0;
         std::vector<std::uint32_t> extra;
@@ -308,12 +284,6 @@ void live_checks(Translation &t, const Slots &slots, bool sparse, std::uint32_t 
     if (!t.soft.empty()) p.soft_code.assign(soft.begin(), soft.end());
     else p.soft_code.clear();
 
-    // Record every code word that can reach a hard-checked word (directly, via
-    // an inline delay slot or complex slot_flow fetch, via internal calls, or
-    // transitively through an indirect jr into any local entry of its unit)
-    // without leaving through dispatch(). Call sites whose return address
-    // reaches hard code verify *g_live_soft_epoch on return so a callee that
-    // ran FlushCache cannot resume into stale hard code.
     p.hard_reachable.assign(p.code.size(), 0);
     if (!t.checks.empty()) {
         const std::uint32_t unit_size = 1u << unit_bits;
@@ -371,7 +341,7 @@ void live_checks(Translation &t, const Slots &slots, bool sparse, std::uint32_t 
     }
 }
 
-}  // namespace
+}
 
 HeadChecks entry_head_checks(const Snr2Module &o, const Program &program) {
     const auto word_at = [&](std::uint32_t at) {
@@ -379,7 +349,6 @@ HeadChecks entry_head_checks(const Snr2Module &o, const Program &program) {
         std::memcpy(&word, o.bytes.data() + at, 4);
         return word;
     };
-    // The words that belong to the first words of an entry (up to its return and the delay slot of that, at most 16).
     const auto head = [&](std::uint32_t entry) {
         std::vector<std::uint32_t> offsets;
         bool after_return = false;
@@ -387,8 +356,8 @@ HeadChecks entry_head_checks(const Snr2Module &o, const Program &program) {
             const std::uint32_t at = entry - o.base + 4 * k;
             if (at + 4 > o.size || !program.is_code(o.base + at)) break;
             offsets.push_back(at);
-            if (after_return) break;                  // the delay slot of the return
-            after_return = word_at(at) == 0x03E00008u;       // jr ra
+            if (after_return) break;
+            after_return = word_at(at) == 0x03E00008u;
         }
         return offsets;
     };
@@ -404,7 +373,7 @@ HeadChecks entry_head_checks(const Snr2Module &o, const Program &program) {
         if (!inside(entry)) continue;
         std::vector<std::uint32_t> mine;
         for (const std::uint32_t at : head(entry))
-            if (!offsets.count(at)) mine.push_back(at);   // words a hard entry checks anyway are proven there
+            if (!offsets.count(at)) mine.push_back(at);
         if (mine.empty()) continue;
         checks.soft.push_back(entry - o.base);
         checks.soft.push_back(static_cast<std::uint32_t>(mine.size()));
@@ -415,8 +384,6 @@ HeadChecks entry_head_checks(const Snr2Module &o, const Program &program) {
     }
     return checks;
 }
-
-// ---------------------------------------------------------------------------------------------------------------- capturing
 
 std::vector<std::uint32_t> code_windows(const std::vector<std::uint8_t> &elf) {
     std::vector<std::uint32_t> out;
@@ -443,7 +410,6 @@ std::vector<std::uint32_t> code_windows(const std::vector<std::uint8_t> &elf) {
         std::uint32_t base = vaddr & ~(kWindowUnit - 1);
         const std::uint32_t limit = static_cast<std::uint32_t>(
             std::min<std::uint64_t>(0x02000000ull, (seg_end + kWindowUnit - 1) & ~std::uint64_t{kWindowUnit - 1}));
-        // File-backed alternatives share one slot. Empty headers may name multiple slots.
         if (!no_file_code(elf, u32(at + 4), u32(at + 16))) {
             file_overlays.push_back(base);
             continue;
@@ -451,7 +417,6 @@ std::vector<std::uint32_t> code_windows(const std::vector<std::uint8_t> &elf) {
         while (base < limit && std::find(out.begin(), out.end(), base) != out.end()) base += kWindowUnit;
         if (base < limit) out.push_back(base);
     }
-    // Keep an empty marker at the same address from allocating a second slot due to header order.
     for (const std::uint32_t base : file_overlays)
         if (std::find(out.begin(), out.end(), base) == out.end()) out.push_back(base);
     return out;
@@ -476,7 +441,7 @@ std::vector<std::pair<std::uint32_t, std::uint32_t>> file_segments(const std::ve
         const std::size_t at = static_cast<std::size_t>(phoff) + static_cast<std::size_t>(i) * phentsize;
         if (at + 32 > elf.size()) break;
         const std::uint32_t filesz = u32(at + 16);
-        const bool window = is_code_window_phdr(elf, phoff, phentsize, phnum, i);   // code windows are swapped in RAM at runtime
+        const bool window = is_code_window_phdr(elf, phoff, phentsize, phnum, i);
         if (u32(at) == 1 && filesz && !window && u32(at + 8) < 0x02000000u) out.emplace_back(u32(at + 8), u32(at + 20));
     }
     return out;
@@ -535,8 +500,6 @@ std::uint32_t window_cap(const std::vector<std::uint8_t> &elf, std::uint32_t bas
 }
 
 std::uint32_t window_extent(const std::uint8_t *ram, std::uint32_t ram_size, std::uint32_t base, std::uint32_t cap) {
-    // The ELF only says the window begins here; what the game unpacks decides how far it reaches, so the image covers the units it
-    // wrote, stopping at the first entirely empty one.
     std::uint32_t size = 0;
     while (size < cap && base <= ram_size && size + kWindowUnit <= ram_size - base) {
         const std::uint8_t *unit = ram + base + size;
@@ -569,8 +532,6 @@ std::string window_name(std::uint32_t base, const std::uint8_t *image, std::size
     std::snprintf(text, sizeof text, "%08X_%08X", base, crc);
     return text;
 }
-
-// ---------------------------------------------------------------------------------------------------------------- live
 
 StaticProgram::StaticProgram(const std::string &elf_path, const std::vector<std::uint32_t> &entries)
     : StaticProgram(Image::load(elf_path), entries) {}
@@ -606,15 +567,8 @@ LiveResult generate_live(const LiveRequest &request, const std::filesystem::path
             result.error = "the window image is too small or not a whole number of words";
             return result;
         }
-        // The same steps as eerecomp takes for an image of overlays/: analyse it from its entry points, check every word of it that is
-        // code, translate it as a module that sits at a fixed base.
-        // The text range is the whole window: with {0, size}, which is right for a module that sits at address 0, the search for function
-        // starts stopped at the last place the entries reached, and a window's other functions were each found by a pause of their own.
         const bool code_only = request.text_end > request.text_begin;
         const Image image = Image::raw(request.base, request.image, code_only ? std::pair{request.text_begin, request.text_end} : std::pair{request.base, request.base + size});
-        // The first translation of an image looks through all of it (and takes every place after a return as a function start, so that the
-        // short functions that only pointer tables name are there too: each missed one used to cost a pause of its own). A later one for an
-        // image that is already in place translates just what the missed entry reaches, which is a fraction of the compile time.
         Search search;
         search.whole_image = !request.focused;
         search.after_return = !request.focused;
@@ -625,8 +579,6 @@ LiveResult generate_live(const LiveRequest &request, const std::filesystem::path
         Program program = analyse(image, request.entries, {}, search);
         result.analyse_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - began).count();
         if (request.entries.empty()) {
-            // No entry point given: a window translated before the game has called into it (runtime/src/ee_live.cpp, background
-            // translation). What the search for function starts found is what there is.
             for (const std::uint32_t entry : program.entries)
                 if (program.is_code(entry)) result.accepted.insert(entry);
         }
@@ -659,4 +611,4 @@ LiveResult generate_live(const LiveRequest &request, const std::filesystem::path
     return result;
 }
 
-}  // namespace recomp
+}

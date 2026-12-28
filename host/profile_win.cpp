@@ -1,11 +1,4 @@
-﻿// Sampling profiler for the emulation thread on Windows: the same PS2_PROFILE=<file> and PS2_PROFILE_FROM=<frame>
-// switches as host/profile.cpp on Linux, but the file is a readable list of the busiest functions (DbgHelp reads the
-// symbol table the linker left in ps2run.exe), so no other tool is needed.
-//
-// A helper thread stops the emulation thread about every millisecond, reads where it is (the instruction pointer and
-// the word on top of the stack, which is the caller when the thread sits at the start of a library function) and lets
-// it go on. Only the thread that called start_profile is sampled; the GPU and VU threads are not.
-
+﻿
 #include "profile.hpp"
 
 #include "ps2/system.hpp"
@@ -36,7 +29,7 @@ struct Sample {
     std::uintptr_t pc, caller, caller2, caller3;
 };
 
-constexpr std::size_t kMaxSamples = 1'000'000;  // 16 MB; about 15 minutes of sampling, later samples are dropped
+constexpr std::size_t kMaxSamples = 1'000'000;
 HANDLE g_target = nullptr;
 std::atomic<bool> g_running{false};
 std::thread g_thread;
@@ -44,23 +37,18 @@ std::vector<Sample> g_samples;
 std::atomic<std::size_t> g_count{0};
 std::uint64_t g_from = 0;
 bool g_armed = false;
-DWORD64 g_image_begin = 0, g_image_end = 0;  // ps2run.exe in memory
+DWORD64 g_image_begin = 0, g_image_end = 0;
 
 void sampler() {
     timeBeginPeriod(1);
     while (g_running.load(std::memory_order_relaxed)) {
         Sample s{};
         bool got = false;
-        // nothing that can take a lock (malloc, stdio) may run between Suspend and Resume: the target may hold it
         if (SuspendThread(g_target) != static_cast<DWORD>(-1)) {
             CONTEXT c{};
             c.ContextFlags = CONTEXT_FULL;
             if (GetThreadContext(g_target, &c)) {
                 s.pc = static_cast<std::uintptr_t>(c.Rip);
-                // Outside ps2run.exe (a system library: a wait, a copy, a clock): walk the stack with the libraries' unwind tables up to
-                // the first return address inside ps2run.exe, so the sample can be charged to the function of ours that called it.
-                // Only reads memory; the stack cannot change while the thread is stopped.
-                // The two callers above that (caller2, caller3) say who called a library helper of ours (std::filesystem, operator new).
                 if (s.pc < g_image_begin || s.pc >= g_image_end) {
                     CONTEXT u = c;
                     const auto up = [&u]() {
@@ -70,7 +58,7 @@ void sampler() {
                             void *handler_data = nullptr;
                             DWORD64 frame = 0;
                             RtlVirtualUnwind(UNW_FLAG_NHANDLER, base, u.Rip, entry, &u, &handler_data, &frame, nullptr);
-                        } else {  // a leaf function: the return address is on top of the stack
+                        } else {
                             DWORD64 top = 0;
                             SIZE_T read = 0;
                             if (!ReadProcessMemory(GetCurrentProcess(), reinterpret_cast<LPCVOID>(u.Rsp), &top, sizeof top, &read) || read != sizeof top) return false;
@@ -106,7 +94,6 @@ void sampler() {
 void arm() {
     if (g_armed) return;
     g_armed = true;
-    // a real handle of the calling (emulation) thread: GetCurrentThread() is only a placeholder
     if (!DuplicateHandle(GetCurrentProcess(), GetCurrentThread(), GetCurrentProcess(), &g_target,
                          THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_QUERY_INFORMATION, FALSE, 0)) {
         std::fprintf(stderr, "[profile] cannot open the emulation thread (error %lu)\n", GetLastError());
@@ -134,7 +121,6 @@ struct Symbol {
     std::string name;
 };
 
-// The function symbols the linker left in ps2run.exe (COFF symbol table), sorted by address. DbgHelp does not read them.
 std::vector<Symbol> load_symbols() {
     std::vector<Symbol> symbols;
     wchar_t path[MAX_PATH] = {};
@@ -163,7 +149,7 @@ std::vector<Symbol> load_symbols() {
         i += 1 + aux;
         if (section <= 0 || static_cast<std::size_t>(section) > sections || (storage != 2 && storage != 3)) continue;
         const std::size_t header = first_section + static_cast<std::size_t>(section - 1) * 40;
-        if (!(u32(header + 36) & 0x20000000u)) continue;  // not in a section with code
+        if (!(u32(header + 36) & 0x20000000u)) continue;
         std::string name;
         if (u32(at) == 0) {
             const std::size_t offset = strings + u32(at + 4);
@@ -177,7 +163,6 @@ std::vector<Symbol> load_symbols() {
     return symbols;
 }
 
-// The exported function of a loaded DLL at or below an address (its nearest export: a guess for unexported code), "?" when none
 std::string export_below(HMODULE module, std::uintptr_t address) {
     const auto *base = reinterpret_cast<const unsigned char *>(module);
     const auto *dos = reinterpret_cast<const IMAGE_DOS_HEADER *>(base);
@@ -193,7 +178,7 @@ std::string export_below(HMODULE module, std::uintptr_t address) {
     const char *best_name = nullptr;
     for (DWORD i = 0; i < exports->NumberOfNames; ++i) {
         const DWORD f = functions[ordinals[i]];
-        if (f <= rva && f >= best && !(f >= dir.VirtualAddress && f < dir.VirtualAddress + dir.Size)) {  // not a forwarder string
+        if (f <= rva && f >= best && !(f >= dir.VirtualAddress && f < dir.VirtualAddress + dir.Size)) {
             best = f;
             best_name = reinterpret_cast<const char *>(base + names[i]);
         }
@@ -201,7 +186,6 @@ std::string export_below(HMODULE module, std::uintptr_t address) {
     return best_name ? best_name : "?";
 }
 
-// "ps2::vu::run_fast(int, unsigned int)" for an address of ps2run.exe, "SomeLibrary.dll!Export" for one of a DLL
 std::string describe(std::uintptr_t address, std::uintptr_t image_begin, std::uintptr_t image_end, const std::vector<Symbol> &symbols,
                      std::unordered_map<std::uintptr_t, std::string> &cache) {
     const auto found = cache.find(address);
@@ -234,8 +218,6 @@ std::string describe(std::uintptr_t address, std::uintptr_t image_begin, std::ui
 
 }
 
-// PS2_PROFILE_TO=<frame> stops sampling at that frame (the file is still written when the run ends), so one stretch of a scene can be
-// profiled alone (the God of War II film: its in-engine part, the full-motion video and what follows have different limits).
 void start_profile(std::uint64_t from_frame) {
     g_from = from_frame;
     const char *to = std::getenv("PS2_PROFILE_TO");

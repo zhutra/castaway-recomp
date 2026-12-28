@@ -1,5 +1,3 @@
-// Counting only: see hwstat.hpp. Every register field below is read from the public GS register descriptions (ps2tek notes) and
-// from how gpu.cpp's make_setup() reads the same registers. Nothing here is used to draw.
 #include "hwstat.hpp"
 
 #include <algorithm>
@@ -31,7 +29,6 @@ struct Cnt {
 
 u64 mix(u64 h, u64 v) { return (h ^ (v + 0x9E3779B97F4A7C15ull + (h << 6) + (h >> 2))) * 0x100000001B3ull; }
 
-// page size of a pixel format in pixels (the same table gpu.cpp's page_size() holds)
 void page_dims(u32 psm, u32 &pw, u32 &ph) {
     switch (psm) {
     case PSMCT16: case PSMCT16S: case PSMZ16: case PSMZ16S: pw = 64; ph = 64; break;
@@ -54,7 +51,6 @@ bool indexed(u32 psm) { return psm == PSMT8 || psm == PSMT4 || psm == PSMT8H || 
 
 using Pages = std::bitset<512>;
 
-// The 8 KB pages of memory a rectangle of a buffer touches (a buffer that starts inside a page touches the page after it too).
 void pages_of(u32 bp, u32 bw, u32 psm, int x0, int y0, int x1, int y1, Pages &out) {
     u32 pw, ph;
     page_dims(psm, pw, ph);
@@ -69,7 +65,6 @@ void pages_of(u32 bp, u32 bw, u32 psm, int x0, int y0, int x1, int y1, Pages &ou
         }
 }
 
-// --- who wrote each page last (counted here only) ---
 enum Writer : u32 { kNone, kUpload, kDraw, kCopy, kState };
 u64 g_stamp = 1;
 u64 g_page_stamp[512] = {};
@@ -81,17 +76,15 @@ void bump(const Pages &p, Writer w) {
         if (p.test(i)) g_page_stamp[i] = g_stamp, g_page_writer[i] = w;
 }
 
-// --- textures seen: one entry per (address, width, size, format) ---
 struct Tex {
     Pages pages;
     u64 bytes = 0, stamp = 0, frame = ~0ull;
     bool indexed = false;
-    int cls = 0;  // this frame: 0 unchanged, 1 first seen, 2 changed by an upload, 3 changed by a draw, 4 changed by a local copy
+    int cls = 0;
 };
 std::unordered_map<u64, Tex> g_tex;
 u64 g_frame = 0;
 
-// --- the draw under construction (a draw = a run of shapes with the same pipeline key, binding and no memory event in between) ---
 struct Draw {
     bool open = false;
     u64 shapes = 0, pixels = 0;
@@ -102,7 +95,7 @@ struct Draw {
     u32 afail = 0, ptype = 0;
 } g_draw;
 
-constexpr int kBuckets = 5;  // groups: 1, 2-8, 9-64, 65-512, more
+constexpr int kBuckets = 5;
 const char *const kBucketName[kBuckets] = {"1", "2-8", "9-64", "65-512", ">512"};
 int bucket(u32 groups) { return groups <= 1 ? 0 : groups <= 8 ? 1 : groups <= 64 ? 2 : groups <= 512 ? 3 : 4; }
 
@@ -113,14 +106,12 @@ struct GroupHist {
     u64 draws[kBuckets] = {}, shapes[kBuckets] = {}, pixels[kBuckets] = {}, groups_total = 0, draws_total = 0;
 } g_groups[kReasons];
 
-// overlap groups: a shape starts a new group when its box touches a box of the group (boxes in 4-pixel cells, so this is an upper bound)
 constexpr int kCell = 4, kCells = 512;
 std::vector<u32> g_cells(kCells * kCells, 0);
 u32 g_gen = 0;
 int g_last_box[4] = {-1, -1, -1, -1};
 bool g_last_tri = false;
 
-// --- per-frame record ---
 struct Frame {
     u64 shapes = 0, pixels = 0;
     u32 draws_a = 0, draws_b = 0, draws_c = 0, draws_be = 0;
@@ -131,8 +122,8 @@ struct Frame {
     u64 tex_bytes = 0, hit_bytes = 0, new_bytes = 0, up_bytes = 0, draw_bytes = 0, copy_bytes = 0;
     u32 tex_idx_n = 0;
     u64 tex_idx_bytes = 0, hit_idx_bytes = 0;
-    u32 target_groups = 0, target_draws = 0;  // groups and draws that read memory they write (texture is memory the draw writes)
-    u64 sampled[5] = {};  // texel bytes the shapes read (covered pixels times bytes per texel), by the class of the texture they read
+    u32 target_groups = 0, target_draws = 0;
+    u64 sampled[5] = {};
 } g_cur;
 std::vector<Frame> g_frames;
 
@@ -140,12 +131,11 @@ u64 g_last_a = ~0ull, g_last_b = ~0ull, g_last_c = ~0ull;
 bool g_event = false;
 u32 g_clut_serial = 0;
 
-// --- histograms (shapes and covered pixels, summed over the counted frames) ---
-std::map<int, Cnt> g_blend;     // 0..80 equation, 100 = blending off, +128 colour clamp off
-std::map<int, Cnt> g_atest;     // 0 off, else 1 + atst*4 + afail
-std::map<int, Cnt> g_zmode;     // ztst + 4*zmsk + 8*zte
-std::map<u64, Cnt> g_fbmask;    // fpsm<<32 | mask
-std::map<int, Cnt> g_maskclass; // 0 none, 1 whole channels, 2 partial bytes/bit groups, 3 everything masked
+std::map<int, Cnt> g_blend;
+std::map<int, Cnt> g_atest;
+std::map<int, Cnt> g_zmode;
+std::map<u64, Cnt> g_fbmask;
+std::map<int, Cnt> g_maskclass;
 std::map<int, Cnt> g_zfmt, g_fbfmt, g_texfmt, g_ptype, g_date, g_filter;
 std::map<std::string, u64> g_why;
 u64 g_batches_total = 0, g_batch_prims = 0;
@@ -191,7 +181,6 @@ std::string mask_class_name(int k) {
     return n[k];
 }
 
-// The state of one mask in the fields a format stores: 0 nothing masked, 1 whole channels, 2 partial, 3 all masked.
 int mask_class(u32 fpsm, u32 mask) {
     u32 groups[4];
     u32 n = 0;
@@ -255,7 +244,7 @@ u32 shape_pixels(u32 prim, const Vertex *v, int minx, int miny, int maxx, int ma
     }
 }
 
-}  // namespace
+}
 
 void init() {
     const char *e = std::getenv("PS2_GPU_STAT");
@@ -291,7 +280,6 @@ void shape(const State &st, std::uint64_t attr, const Vertex *v, int count, std:
     g_cur.pixels += pixels;
     g_all.add(pixels);
 
-    // ---- histograms ----
     const int bkey = !abe ? 100 : static_cast<int>(ba * 27 + bb * 9 + bc * 3 + bd) + (clamp_on ? 0 : 128);
     g_blend[bkey].add(pixels);
     g_atest[ate ? static_cast<int>(1 + atst * 4 + afail) : 0].add(pixels);
@@ -308,7 +296,6 @@ void shape(const State &st, std::uint64_t attr, const Vertex *v, int count, std:
         g_filter[static_cast<int>(mmag)].add(pixels);
     }
 
-    // ---- the three keys (cut when something that matters changes) ----
     u64 ha = 0xCBF29CE484222325ull;
     ha = mix(ha, ptype), ha = mix(ha, tme | fge << 1 | (abe ? 4 : 0) | aa1 << 3 | fst << 4 | iip << 5);
     ha = mix(ha, fbp | static_cast<u64>(fbw) << 9 | static_cast<u64>(fpsm) << 15), ha = mix(ha, zbp | static_cast<u64>(zpsm) << 9);
@@ -343,7 +330,7 @@ void shape(const State &st, std::uint64_t attr, const Vertex *v, int count, std:
         g_draw.partial_mask = maskc == 2;
         g_draw.wrap = abe && !clamp_on;
         g_draw.date = date && fpsm != PSMCT24;
-        g_draw.atest_fb = afail == 1 || afail == 3;  // FB_ONLY and RGB_ONLY: the colour is written where the test fails, the depth is not
+        g_draw.atest_fb = afail == 1 || afail == 3;
         g_draw.zwrite = zwrite;
         g_draw.ztst_always = ztst == 1;
         g_draw.ztst_gequal = ztst == 2;
@@ -358,12 +345,10 @@ void shape(const State &st, std::uint64_t attr, const Vertex *v, int count, std:
     if (d.shapes == 1) d.z0 = z;
     d.z_uniform = d.z_uniform && z == d.z0 && (prim < 3 || prim == 6 || (v[1].z == z && v[2].z == z));
 
-    // ---- overlap groups ----
     {
         const int cx0 = std::clamp(minx / kCell, 0, kCells - 1), cx1 = std::clamp(maxx / kCell, 0, kCells - 1);
         const int cy0 = std::clamp(miny / kCell, 0, kCells - 1), cy1 = std::clamp(maxy / kCell, 0, kCells - 1);
         const bool tri = prim == 3;
-        // two triangles that make one axis-aligned rectangle count as one shape
         const bool pair = tri && g_last_tri && g_last_box[0] == minx && g_last_box[1] == miny && g_last_box[2] == maxx && g_last_box[3] == maxy;
         bool touch = false;
         if (!pair && d.shapes > 1)
@@ -377,9 +362,8 @@ void shape(const State &st, std::uint64_t attr, const Vertex *v, int count, std:
         g_last_box[0] = minx, g_last_box[1] = miny, g_last_box[2] = maxx, g_last_box[3] = maxy;
     }
 
-    // ---- pages written by this shape, and the texture it reads ----
     Pages written;
-    pages_of(fbp * 32, fbw, fpsm, minx, miny, maxx, maxy, written);  // FRAME and ZBUF addresses count in 2048-word pages, texture and BITBLTBUF addresses in 64-word blocks
+    pages_of(fbp * 32, fbw, fpsm, minx, miny, maxx, maxy, written);
     if (zwrite) pages_of(zbp * 32, fbw, zpsm, minx, miny, maxx, maxy, written);
     if (tme && tex_hi > tex_lo) {
         const u64 key = tbp | static_cast<u64>(tbw) << 14 | static_cast<u64>(tpsm) << 20 | static_cast<u64>(tw) << 26 | static_cast<u64>(th) << 30 |
@@ -484,7 +468,7 @@ void print_hist(const char *title, const M &m, double nframes, Name name, std::s
     }
 }
 
-}  // namespace
+}
 
 void report() {
     if (!g_on) return;

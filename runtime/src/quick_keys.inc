@@ -1,35 +1,21 @@
-// The quick keys of a window run: F5 saves a state, F8 loads the newest one, F9 writes a problem report (docs/play-keys.md).
-//
-// This is not a header of its own. system.cpp includes it once, inside namespace ps2, after the machine state code it uses
-// (machine_state, g_frames, g_options); it is kept in a file apart only because system.cpp is long. Everything here that is not
-// in namespace quick is the small public interface declared at the end of ps2/system.hpp.
-//
-// Who does what. The window thread only sets a request (quick_request) and shows the answer (quick_notice). The emulation thread
-// does the work at the first frame boundary after the request, the same safe point `--save-state` uses (a request makes vblank
-// ask for it, run() serves it): it serializes the machine into memory, which is the only part that must stand still. The files
-// are written by a worker thread, so a save costs the game the time of the serializing (about a tenth of a second for God of War
-// II), not the time of the disk. The picture of a report is read back by the thread that draws, at its next present.
-
 namespace quick {
 
 namespace fs = std::filesystem;
 using Clock = std::chrono::steady_clock;
 
-constexpr std::size_t kKeepQuick = 20;           // quick saves kept in the states folder
-constexpr std::size_t kReportLines = 300;        // lines of the log in a report
-constexpr unsigned kSave = 1, kLoad = 2, kReport = 4, kHang = 8;  // kHang: only for tests, see test_keys()
-constexpr unsigned kWide = 16, kNarrow = 32;    // only for tests: widescreen on / off (set_widescreen), see test_keys()
-constexpr unsigned kRenderer = 64;              // the other renderer
-constexpr std::int64_t kGiveUpMs = 4000;         // a request the emulation has not answered in this time is dropped (the game hangs)
+constexpr std::size_t kKeepQuick = 20;
+constexpr std::size_t kReportLines = 300;
+constexpr unsigned kSave = 1, kLoad = 2, kReport = 4, kHang = 8;
+constexpr unsigned kWide = 16, kNarrow = 32;
+constexpr unsigned kRenderer = 64;
+constexpr std::int64_t kGiveUpMs = 4000;
 
 std::atomic<unsigned> g_requests{0};
-std::atomic<std::int64_t> g_asked_at{0};         // when the oldest unanswered request was made
+std::atomic<std::int64_t> g_asked_at{0};
 const Clock::time_point g_started = Clock::now();
-std::size_t g_size_hint = 48u << 20;             // size of the last state, so the next one does not grow its buffer step by step
+std::size_t g_size_hint = 48u << 20;
 
 std::int64_t now_ms() { return std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now().time_since_epoch()).count(); }
-
-// ---- messages for the player ----
 
 std::mutex g_notice_lock;
 QuickNotice g_notice;
@@ -44,8 +30,6 @@ void notice(int kind, const std::string &text) {
     std::fprintf(stderr, "[keys] %s\n", text.c_str());
 }
 
-// ---- frame times, for the speed line of a report ----
-
 constexpr std::size_t kRing = 1024;
 std::atomic<std::int64_t> g_frame_ns[kRing];
 std::atomic<std::uint64_t> g_frame_n{0};
@@ -56,8 +40,6 @@ void note_frame() {
     g_frame_n.store(n + 1, std::memory_order_release);
 }
 
-// frames a second over the last `seconds` seconds up to now (less when the game has run for a shorter time); also how long ago the
-// last frame was, which is long when the game hangs
 double recent_fps(double seconds, double &last_frame_ago) {
     const std::int64_t now = std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now().time_since_epoch()).count();
     const std::uint64_t n = g_frame_n.load(std::memory_order_acquire);
@@ -70,11 +52,6 @@ double recent_fps(double seconds, double &last_frame_ago) {
     return span > 0.0 ? static_cast<double>(count) / span : 0.0;
 }
 
-// ---- where things go ----
-
-// One folder holds the three kinds of files: states\, reports\ and logs\. Next to the memory card file, since every way of
-// starting a game passes --memcard (the app's Play button, the desktop shortcut, play.py), so a card and its saves stay together
-// and each game has its own. Without a card: in the game folder, else next to the program. --quick-dir names it explicitly.
 fs::path base_dir() {
     fs::path base;
     if (!g_options.quick_dir.empty()) base = os::path(g_options.quick_dir);
@@ -114,11 +91,6 @@ fs::path with_suffix(fs::path p, const char *suffix) {
     return p;
 }
 
-// ---- files ----
-
-// The finished file appears in one step (os::replace_file in ps2/os.hpp): the bytes go to "<file>.tmp", are forced to the disk, and
-// the finished file then replaces the target, with a few retries when a virus scanner holds it for a moment. A reader (F8, another
-// program) never sees half a file, and a crash in the middle leaves no broken state behind.
 bool write_whole(const fs::path &target, const void *data, std::size_t size, std::string &why) {
     return os::replace_file(os::utf8(target), data, size, &why);
 }
@@ -136,7 +108,6 @@ std::string megabytes(std::size_t bytes) {
     return text;
 }
 
-// One thread that writes the files, in the order they were handed over.
 class Worker {
 public:
     ~Worker() { stop(); }
@@ -146,7 +117,6 @@ public:
         jobs_.push_back(std::move(job));
         wake_.notify_one();
     }
-    // waits until everything handed over so far is written
     bool drain(int ms) {
         std::unique_lock<std::mutex> hold(m_);
         return idle_.wait_for(hold, std::chrono::milliseconds(ms), [this] { return jobs_.empty() && !busy_; });
@@ -192,8 +162,6 @@ Worker &worker() {
     return w;
 }
 
-// The machine can only be written out between two interrupt handlers of the game (state.cpp in kernel.cpp says so). A frame boundary
-// is that almost always; when it is not, the key is tried again at the next frame, for a second.
 constexpr int kTries = 60;
 int g_tries[3] = {};
 
@@ -212,31 +180,17 @@ Serialized serialize(state::Writer &w, std::string &why) {
     return Serialized::done;
 }
 
-// true when the key has to be tried again at the next frame
 bool retry_later(unsigned bit, int slot) {
     if (++g_tries[slot] >= kTries) return false;
     g_requests.fetch_or(bit);
     return true;
 }
 
-// ---- recording and replaying the controller ports (docs/replay.md) ----
-//
-// A window run writes down, for every frame in which the pad state the game gets changes, the state of the port (buttons, the four
-// stick values, the pressure of L2 and R2, plugged in or not), and every kCheckEvery frames a checkpoint: a hash of what the game has
-// done so far. The file is text, one line each, next to the quick save it began from (<state>.inputs). A replay (--replay) gives the
-// game the same pad states at the same frames, and compares each checkpoint; the first one that differs says where the game went
-// another way. Only the emulation thread touches this; the host's keys reach it through latch_pads in system.cpp, which is what makes
-// a window run the same as a headless one (the game gets the host's state at the frame boundary, not at some moment inside a frame).
-//
-// What a checkpoint covers: kSlices slices of the EE memory, one slice per frame in turn (the whole memory within kSlices frames, at
-// about 0.1 ms a frame: measured 90 us for a slice of 512 KB), the scratchpad, the main registers of the CPU, the frame number and the emulated time. Everything chains: a
-// checkpoint also holds all the ones before it.
-
 constexpr unsigned kCheckEvery = 15;
 constexpr unsigned kSlices = 64;
-unsigned g_slices = kSlices;  // a replay uses the recording's own number
-constexpr int kFlushEvery = 60;        // frames; the file is written this often, so a crash loses at most a second
-constexpr std::size_t kKeepRuns = 10;  // run_*.inputs files kept
+unsigned g_slices = kSlices;
+constexpr int kFlushEvery = 60;
+constexpr std::size_t kKeepRuns = 10;
 
 constexpr std::uint64_t kMul = 0x9E3779B97F4A7C15ull;
 
@@ -245,7 +199,6 @@ std::uint64_t mix(std::uint64_t h, std::uint64_t v) {
     return h ^ (h >> 29);
 }
 
-// four independent lanes (a multiply each) so that a slice of memory costs a fraction of a millisecond
 std::uint64_t hash_bytes(const void *data, std::size_t bytes) {
     const std::uint8_t *p = static_cast<const std::uint8_t *>(data);
     std::uint64_t h[4] = {1, 2, 3, 4};
@@ -281,13 +234,13 @@ struct Recorder {
     std::FILE *file = nullptr;
     std::string buffer;
     fs::path path;
-    fs::path state;  // the quick save it began from, empty for the power-on
+    fs::path state;
     PadSample last[kPads];
     bool first = true;
     std::uint64_t chain = 0;
     std::uint64_t began = 0;
     int unflushed = 0;
-    std::uint64_t last_frame = 0;  // the newest frame in the file (a quick load changes g_frames before the recording ends)
+    std::uint64_t last_frame = 0;
 };
 Recorder g_rec;
 
@@ -307,10 +260,6 @@ void record_stop() {
     g_rec.file = nullptr;
 }
 
-// Where the memory card of a recording is. The card is part of what the game sees (it reads it at the start and at every save), so a
-// replay needs the card as it was when the recording began: `state` is the copy beside the quick save that the recording began with
-// (F5 writes it, <state>.ps2); `own` is a copy of the card at this moment, written beside the recording (<recording>.ps2) - the start of a
-// run, and a quick load, which leaves the card as it is and so does not go back to the copy beside the state.
 enum class CardAt { own, state };
 
 void record_start(const fs::path &file, const fs::path &state, CardAt card_at) {
@@ -338,7 +287,7 @@ void record_start(const fs::path &file, const fs::path &state, CardAt card_at) {
     else g_rec.buffer += "start state " + os::utf8(state.filename()) + " frame " + std::to_string(g_frames) + "\n";
     g_rec.buffer += "recorded " + stamp() + "\n";
     if (g_options.rtc_epoch) g_rec.buffer += "rtc " + std::to_string(g_options.rtc_epoch) + "\n";
-    g_rec.buffer += pace::line_of(kernel::pace_setting()) + "\n";  // how the game is held (ps2/pace.hpp); a replay holds it the same way
+    g_rec.buffer += pace::line_of(kernel::pace_setting()) + "\n";
     const char *card_line = "card none\n";
     if (!g_options.memcard_path.empty()) {
         if (card_at == CardAt::state) {
@@ -359,18 +308,16 @@ void record_start(const fs::path &file, const fs::path &state, CardAt card_at) {
     std::fprintf(stderr, "[replay] recording the pad from frame %llu into %s\n", static_cast<unsigned long long>(g_frames), os::utf8(file).c_str());
 }
 
-// ---- the replay ----
-
 struct Replay {
     bool active = false;
     bool first = true;
     bool finished = false;
-    int status = 4;  // see replay_status()
+    int status = 4;
     std::uint64_t began = 0;
     std::uint64_t end = 0;
     std::uint64_t checked = 0;
     std::uint64_t last_good = 0;
-    std::uint64_t first_bad = 0;  // --replay-continue: the checkpoint where the game first went another way, 0 until then
+    std::uint64_t first_bad = 0;
     std::uint64_t chain = 0;
     std::map<std::uint64_t, std::vector<std::pair<int, PadSample>>> pads;
     std::map<std::uint64_t, std::uint32_t> checks;
@@ -383,7 +330,6 @@ void replay_end(int status, const std::string &why) {
     halt(why);
 }
 
-// the pad states of this frame (system.cpp, latch_pads)
 void pads_hook(PadSample (&pads)[kPads], unsigned &apply) {
     if (g_rep.active) {
         if (g_rep.finished) return;
@@ -406,9 +352,8 @@ void pads_hook(PadSample (&pads)[kPads], unsigned &apply) {
         return;
     }
     if (!g_rec.file) return;
-    // With the multitap off a recording is the two controller ports it always was: same lines, same replays.
     const int ports = ps2::pad_count();
-    if (g_rec.first) apply = ports == 4 ? 15u : 3u;  // the first frame gives the game the whole state, whatever the state it was loaded from held
+    if (g_rec.first) apply = ports == 4 ? 15u : 3u;
     char line[96];
     for (int p = 0; p < ports; ++p) {
         if (!g_rec.first && pads[p] == g_rec.last[p]) continue;
@@ -436,7 +381,7 @@ void frame_check() {
                         replay_end(3, "the replay went another way");
                         return;
                     }
-                    g_rep.first_bad = g_frames;  // every later checkpoint differs too (they are chained): play on without comparing
+                    g_rep.first_bad = g_frames;
                 }
                 g_rep.last_good = g_frames;
             }
@@ -463,7 +408,6 @@ void frame_check() {
     if (++g_rec.unflushed >= kFlushEvery) rec_flush();
 }
 
-// run_*.inputs: only the newest few are kept
 void prune_runs() {
     std::vector<std::pair<fs::file_time_type, fs::path>> found;
     std::error_code error;
@@ -481,11 +425,6 @@ void prune_runs() {
     }
 }
 
-// The recording of a run begins when the run begins (power-on, or the state --load-state gave); with every quick save and quick load a
-// new one begins (record_for_state). --record names one file and keeps to it.
-// The game reads the console's clock (sceCdReadClock) and keeps what it reads in memory (Shadow of the Colossus does it in every frame
-// of the shrine), so two runs that read the host's clock go another way within 15 frames, and a recording would never replay. A run
-// that records therefore lets the clock run with the emulated time from here on, and the recording says where it started (`rtc`).
 void pin_rtc() {
     if (g_options.rtc_epoch) return;
     const std::uint64_t wall = static_cast<std::uint64_t>(std::time(nullptr)), played = now() / kEeClock;
@@ -503,7 +442,6 @@ void record_run_start() {
     record_start(states_dir() / ("run_" + stamp() + "_" + frame_text() + ".inputs"), os::path(g_options.load_state_path), CardAt::own);
 }
 
-// A recording belongs to a state: <state>.inputs. The one before it (the attempt that ended with a quick load) is kept as <state>.prev.inputs.
 void record_for_state(const fs::path &state_file, CardAt card_at) {
     if (!g_options.auto_record || !g_options.record_path.empty()) return;
     record_stop();
@@ -511,16 +449,12 @@ void record_for_state(const fs::path &state_file, CardAt card_at) {
     const fs::path file = with_suffix(state_file, ".inputs");
     if (fs::exists(file, error)) {
         fs::rename(file, with_suffix(state_file, ".prev.inputs"), error);
-        worker().drain(10000);  // the card copy of that recording may still be on its way
+        worker().drain(10000);
         fs::rename(with_suffix(file, ".ps2"), with_suffix(state_file, ".prev.inputs.ps2"), error);
     }
     record_start(file, state_file, card_at);
 }
 
-// ---- the quick saves ----
-
-// quick_<date>_<time>_f<frame>.state, oldest first. By the time the file was written, not by its name: the clock of the PC goes back
-// an hour once a year, and the names of that hour would sort before the ones of the hour before.
 std::vector<fs::path> quick_states() {
     std::vector<std::pair<fs::file_time_type, fs::path>> found;
     std::error_code error;
@@ -536,8 +470,6 @@ std::vector<fs::path> quick_states() {
     return paths;
 }
 
-// keeps the newest kKeepQuick quick saves; each one's card copy goes with it. Also clears the half-written files that a run which
-// was ended in the middle of a write left behind (this runs on the writing thread, so none of them is being written now).
 void prune() {
     std::vector<fs::path> all = quick_states();
     std::error_code error;
@@ -563,20 +495,14 @@ std::string unique_name(const fs::path &dir, const std::string &name) {
     return candidate;
 }
 
-// A state file that machine_state can read: right magic and version at the start, the "end" tag at the end. Checked before a load
-// that replaces a running machine, since a file that fails half way would leave nothing to go on with.
 bool looks_like_state(const std::vector<std::uint8_t> &data) {
     if (data.size() < 12 + 8 + kRamSize || std::memcmp(data.data(), kStateMagic, sizeof kStateMagic) != 0) return false;
     std::uint32_t version = 0;
     std::memcpy(&version, data.data() + sizeof kStateMagic, sizeof version);
     static const char kEnd[8] = {'e', 'n', 'd', 0, 0, 0, 0, 0};
-    // 4: before the HLE replies; every version machine_state() can load is accepted, so quick saves made before an update still load
     return version >= 4 && version <= kStateVersion && std::memcmp(data.data() + data.size() - 8, kEnd, 8) == 0;
 }
 
-// A state does not hold the memory card, so a quick save has a copy of the card beside it (<state>.ps2). Loading a state never
-// changes the card: a player who goes back to an older state must keep the saves made since. This says so in the log when the
-// card in use differs from the copy, and returns a short text for the window (empty when they are the same or there is no copy).
 std::string card_note(const fs::path &state_file) {
     if (g_options.memcard_path.empty()) return {};
     const fs::path copy = with_suffix(state_file, ".ps2");
@@ -614,7 +540,7 @@ void save() {
     std::vector<std::uint8_t> card;
     const bool has_card = memory_card_image(card, true);
     const fs::path file = dir / (name + ".state");
-    record_for_state(file, CardAt::state);  // the pad recording of the time after this save; its card is the copy beside the save
+    record_for_state(file, CardAt::state);
     worker().post([file, bytes = std::move(w.out), card = std::move(card), has_card]() {
         std::string why;
         if (!write_whole(file, bytes.data(), bytes.size(), why)) {
@@ -628,9 +554,8 @@ void save() {
     });
 }
 
-// The window thread plays the audio queue, which still holds the sound from before the load; it clears it when it sees the notice.
 void load() {
-    worker().drain(10000);  // a save made a moment ago must be in the folder
+    worker().drain(10000);
     const std::vector<fs::path> all = quick_states();
     if (all.empty()) {
         notice(4, "No quick save yet. Press F5 to make one.");
@@ -642,7 +567,6 @@ void load() {
         notice(4, "The newest quick save cannot be used: " + os::utf8(file.filename()));
         return;
     }
-    // What the machine is now, so a load that fails half way (a bug, not a damaged file: that was checked above) can be undone.
     state::Writer before;
     std::string why;
     if (serialize(before, why) != Serialized::done) before.out.clear();
@@ -662,19 +586,15 @@ void load() {
         }
         return;
     }
-    // As load_state() does: the state's memory may come from a build with other patches (a cave's data words, a switch table), and
-    // the emulation goes on from this point at once, not at the next frame boundary where the patches would be put back.
     program_after_load();
     apply_patches(false);
-    check_program_units();   // as load_state(): look at the units again now that the patches are back
+    check_program_units();
     g_resumed = true;
-    record_for_state(file, CardAt::own);  // a new recording from this state; the card is the one in use now, not the copy beside the state
+    record_for_state(file, CardAt::own);
     std::fprintf(stderr, "[state] quick load %s (frame %llu)\n", os::utf8(file).c_str(), static_cast<unsigned long long>(g_frames));
     const std::string note = card_note(file);
     notice(2, note.empty() ? "Loaded (F8)" : "Loaded (F8) - " + note);
 }
-
-// ---- the picture of a report ----
 
 std::atomic<bool> g_shot_wanted{false};
 std::mutex g_shot_lock;
@@ -682,10 +602,9 @@ std::condition_variable g_shot_cv;
 std::vector<std::uint32_t> g_shot;
 std::uint32_t g_shot_w = 0, g_shot_h = 0;
 bool g_shot_done = false, g_shot_ok = false;
-gs::DisplayRegs g_last_regs{};  // the last picture the drawing thread presented
+gs::DisplayRegs g_last_regs{};
 bool g_have_regs = false;
 
-// Called by the thread that draws, for every picture it presents. It is the one thread that may read the GPU back.
 void on_present(const gs::DisplayRegs &regs) {
     g_last_regs = regs;
     g_have_regs = true;
@@ -704,9 +623,6 @@ void on_present(const gs::DisplayRegs &regs) {
     g_shot_cv.notify_all();
 }
 
-// The picture on the screen now. With a drawing thread that thread takes it at its next present (a frame away); without one the
-// calling thread draws, so it takes the picture itself. `drawing_thread` is the emergency path: the window thread is the drawing
-// thread, and the emulation does not answer.
 bool take_picture(std::vector<std::uint32_t> &pixels, std::uint32_t &w, std::uint32_t &h, bool drawing_thread) {
     if (drawing_thread) return g_have_regs && gs::display(g_last_regs, pixels, w, h);
     if (!gs::queue::active()) {
@@ -721,8 +637,6 @@ bool take_picture(std::vector<std::uint32_t> &pixels, std::uint32_t &w, std::uin
     return true;
 }
 
-// A PNG with the pixels as they are: the data is stored in the zlib stream without compression, which needs no library. About
-// 0.9 MB for a normal picture.
 std::vector<std::uint8_t> make_png(const std::uint32_t *rgba, std::uint32_t w, std::uint32_t h) {
     static std::uint32_t crc_table[256];
     static bool have_table = false;
@@ -737,7 +651,7 @@ std::vector<std::uint8_t> make_png(const std::uint32_t *rgba, std::uint32_t w, s
     std::vector<std::uint8_t> raw;
     raw.reserve(static_cast<std::size_t>(h) * (1 + 3u * w));
     for (std::uint32_t y = 0; y < h; ++y) {
-        raw.push_back(0);  // filter: none
+        raw.push_back(0);
         for (std::uint32_t x = 0; x < w; ++x) {
             const std::uint32_t p = rgba[static_cast<std::size_t>(y) * w + x];
             raw.push_back(static_cast<std::uint8_t>(p));
@@ -781,14 +695,12 @@ std::vector<std::uint8_t> make_png(const std::uint32_t *rgba, std::uint32_t w, s
     std::vector<std::uint8_t> header;
     for (std::uint32_t v : {w, h})
         for (int shift = 24; shift >= 0; shift -= 8) header.push_back(static_cast<std::uint8_t>(v >> shift));
-    header.insert(header.end(), {8, 2, 0, 0, 0});  // 8 bits, RGB, the usual compression, filter and no interlace
+    header.insert(header.end(), {8, 2, 0, 0, 0});
     chunk("IHDR", header);
     chunk("IDAT", z);
     chunk("IEND", {});
     return png;
 }
-
-// ---- the problem report (F9) ----
 
 std::string minutes_text(double seconds) {
     char text[48];
@@ -798,7 +710,6 @@ std::string minutes_text(double seconds) {
     return text;
 }
 
-// lines of `text` that start with one of the prefixes, one per line
 std::string pick_lines(const std::string &text, std::initializer_list<const char *> prefixes) {
     std::string out;
     std::size_t at = 0;
@@ -845,10 +756,8 @@ std::string report_info(bool emergency, const fs::path &dir, bool has_state, boo
     if (has_state) t += "\nsave state size: " + megabytes(state_bytes) + "\n";
     if (emergency) t += "\nThe emulation did not answer F9 within " + std::to_string(kGiveUpMs / 1000) + " seconds, so this report was written by the window.\nThe game is probably hanging inside the runner.\n";
     t += "\nsound (what the sound chip did):\n" + iop::spu2::summary();
-    // The thread lists are read on this thread, between two instructions. An emergency report is written by the window while the
-    // emulation is stuck, where the maps could be half changed, so it gets none.
     t += "\nthreads (what each game thread waits for):\n";
-    t += kernel::routine_report("    ");  // an interrupt handler or callback the EE is stuck in, safe to read here
+    t += kernel::routine_report("    ");
     if (emergency) {
         t += "    (not listed: the emulation did not answer, so the lists could not be read safely)\n";
     } else {
@@ -857,7 +766,6 @@ std::string report_info(bool emergency, const fs::path &dir, bool has_state, boo
         t += kernel::thread_report() + iop::thread_report();
         const std::string calls = sif::open_calls_text();
         t += calls.empty() ? std::string("    no RPC call the EE sent is waiting for a reply\n") : calls;
-        // Interrupts on or off, the INTC/DMAC mask and status and the handlers the game installed. Read on this thread too.
         t += "\nEE interrupts (are they on, and which handlers could run):\n" + kernel::interrupt_report("    ");
     }
     const std::string first = g_options.first_log ? g_options.first_log(80) : std::string();
@@ -894,8 +802,6 @@ void report(bool emergency) {
     std::vector<std::uint32_t> pixels;
     std::uint32_t w = 0, h = 0;
     const bool has_picture = take_picture(pixels, w, h, emergency) && w && h;
-    // the pad recording since the last quick save or load (or the start of the run), and the state it began from: with those the
-    // report can be replayed (docs/replay.md)
     std::string inputs;
     fs::path inputs_state, inputs_card;
     if (!emergency && g_rec.file) {
@@ -905,14 +811,12 @@ void report(bool emergency) {
             inputs.assign(bytes.begin(), bytes.end());
             inputs += "e " + std::to_string(g_rec.last_frame) + "\n";
             inputs_state = g_rec.state;
-            inputs_card = with_suffix(g_rec.path, ".ps2");  // the recording's own card copy, if it has one (header line "card file")
+            inputs_card = with_suffix(g_rec.path, ".ps2");
         }
     }
-    // The home folder shows as "~" in the text files of the report (ps2/hide_home.hpp): a report is posted in public,
-    // and the paths in it would name the player. The log copy has it already; the paths of info.txt and the recording's header do not.
     const std::string log = os::hide_home(g_options.recent_log ? g_options.recent_log(kReportLines) : std::string("(the log was not captured in this run)\n"));
     const std::string info = os::hide_home(report_info(emergency, dir, has_state, has_card, has_picture, state.size()));
-    if (!inputs.empty()) inputs = os::hide_home(std::move(inputs));  // only the report's copy: the recording itself keeps the real paths
+    if (!inputs.empty()) inputs = os::hide_home(std::move(inputs));
     worker().post([dir, state = std::move(state), card = std::move(card), pixels = std::move(pixels), w, h, log, info, has_state, has_card, has_picture, inputs = std::move(inputs), inputs_state, inputs_card]() {
         std::string why;
         bool ok = write_whole(dir / "info.txt", info.data(), info.size(), why);
@@ -924,7 +828,6 @@ void report(bool emergency) {
         if (has_card) ok = write_whole(dir / "report.state.ps2", card.data(), card.size(), why) && ok;
         if (has_state) ok = write_whole(dir / "report.state", state.data(), state.size(), why) && ok;
         if (!inputs.empty()) {
-            // recording.state.inputs goes with recording.state (the quick save it began from); a recording from the power-on has no state
             std::error_code copy_error;
             const bool with_state = !inputs_state.empty() && fs::exists(inputs_state, copy_error);
             if (with_state) {
@@ -941,17 +844,12 @@ void report(bool emergency) {
     });
 }
 
-// ---- called by the rest of system.cpp ----
-
 struct TestKey {
     std::uint64_t frame;
     unsigned bits;
-    bool done = false;  // pressed once only: a load goes back in time and would press it again
+    bool done = false;
 };
 
-// PS2_TEST_KEYS=<frame>:<save|load|report|renderer|hang|wide|narrow>[,<frame>:<key>...] presses the keys at those frames, for tests
-// without a window. "hang" makes the emulation thread stand still for 12 seconds, to see what the window does when the game hangs;
-// "wide" and "narrow" switch widescreen on and off (the quick menu's switch). Not for players.
 std::vector<TestKey> &test_keys() {
     static std::vector<TestKey> keys = [] {
         std::vector<TestKey> list;
@@ -975,7 +873,6 @@ std::vector<TestKey> &test_keys() {
     return keys;
 }
 
-// every frame, on the emulation thread: true when a key is waiting to be served
 bool vblank_tick() {
     note_frame();
     for (TestKey &k : test_keys())
@@ -1003,7 +900,6 @@ bool vblank_tick() {
     return g_requests.load(std::memory_order_relaxed) != 0 || gs::backend_is_lost();
 }
 
-// PCSX2's renderer lost the graphics device: the same change, not asked for by the player, so keys.ini keeps the choice
 void leave_lost_renderer() {
     sync_vu_thread();
     const bool was_on = gs::backend_on();
@@ -1015,7 +911,6 @@ void leave_lost_renderer() {
     }
 }
 
-// the game goes on with the other renderer
 void change_renderer() {
     sync_vu_thread();
     const bool other = !gs::backend_on();
@@ -1024,15 +919,14 @@ void change_renderer() {
     else notice(4, "Renderer not changed: " + why);
 }
 
-// on the emulation thread, at the safe point
 void service() {
     const bool lost = gs::backend_is_lost();
     unsigned want = g_requests.exchange(0);
     if (!want && !lost) return;
     const auto start = Clock::now();
-    if (lost) {  // before a save reads the renderer's state
+    if (lost) {
         leave_lost_renderer();
-        want &= ~kRenderer;  // a player who pressed it as well wanted to leave, too
+        want &= ~kRenderer;
     }
     if (want & kReport) report(false);
     if (want & kSave) save();
@@ -1041,21 +935,18 @@ void service() {
     std::fprintf(stderr, "[keys] the game stood still for %.0f ms\n", std::chrono::duration<double, std::milli>(Clock::now() - start).count());
 }
 
-// the emulation is over: the files that are still being written are finished
 void finish() {
     record_stop();
     worker().drain(20000);
     worker().stop();
 }
 
-}  // namespace quick
+}
 
 bool replay_active() { return quick::g_rep.active; }
 int replay_status() { return quick::g_rep.status; }
 void record_begin_run() { quick::record_run_start(); }
 
-// Reads the file named by --replay: lines "p1".."p4 <frame> <buttons hex> <rx> <ry> <lx> <ly> <l2> <r2> <connected>", "h <frame> <hash>",
-// "start state <name> frame <n>" / "start power-on frame 0", "e <frame>"; other lines are the header or comments.
 bool replay_begin() {
     std::FILE *f = os::open(g_options.replay_path, "rb");
     if (!f) {
@@ -1066,7 +957,7 @@ bool replay_begin() {
     quick::Replay &r = quick::g_rep;
     char line[256];
     bool magic = false;
-    pace::Setting held{1};  // a recording without a 'pace' line was made before the picture pace existed: off
+    pace::Setting held{1};
     while (std::fgets(line, sizeof line, f)) {
         unsigned long long frame = 0, begin = 0;
         unsigned buttons, a0, a1, a2, a3, l2, r2, conn;
@@ -1094,7 +985,7 @@ bool replay_begin() {
             r.began = begin;
         } else if (pace::read_line(line, held)) {
         } else if (std::sscanf(line, "rtc %llu", &begin) == 1) {
-            if (!g_options.rtc_epoch) g_options.rtc_epoch = begin;  // the clock the game read when this was recorded (--rtc wins)
+            if (!g_options.rtc_epoch) g_options.rtc_epoch = begin;
         } else if (std::sscanf(line, "check-every %u slices %u", &a0, &a1) == 2 && a0 == quick::kCheckEvery && a1 >= 1 && a1 <= 4096 && kRamSize % a1 == 0) {
             quick::g_slices = a1;
         }
@@ -1142,12 +1033,9 @@ bool quick_notice(QuickNotice &out) {
     return true;
 }
 
-// The window thread calls this in its loop. A request that the emulation does not answer for a few seconds means the game hangs
-// inside the runner: the report is then written from here (without a save state), which is the case F9 matters most in.
 void quick_watchdog() {
     static std::int64_t last_call = 0;
     const std::int64_t now = quick::now_ms();
-    // a window that was dragged or blocked stops the game as well; that is not a hang, so the time starts again
     const bool stalled = last_call && now - last_call > 1000;
     last_call = now;
     if (!quick::g_requests.load(std::memory_order_relaxed)) return;

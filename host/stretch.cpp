@@ -11,8 +11,6 @@ namespace {
 constexpr int kHop = Stretcher::kHop;
 constexpr int kDecimate = 4;
 constexpr int kCoarseLen = kHop / kDecimate;
-// A candidate far from the nominal position loses a little: when two stretches look alike, the one nearer the nominal position
-// wins, which keeps the average tempo true and stops a loud sound from being repeated for nothing.
 constexpr float kNearBias = 0.02f;
 
 std::int16_t to_s16(float v) {
@@ -20,14 +18,13 @@ std::int16_t to_s16(float v) {
     return static_cast<std::int16_t>(r > 32767 ? 32767 : r < -32768 ? -32768 : r);
 }
 
-}  // namespace
+}
 
 Stretcher::Stretcher() : ring_(static_cast<std::size_t>(kCapacity) * 2, 0) {
     mono_.resize(static_cast<std::size_t>(2 * kSeek + kHop + 8));
     ref_.resize(kHop);
     coarse_ref_.resize(kCoarseLen);
     coarse_cand_.resize(static_cast<std::size_t>((2 * kSeek + kHop) / kDecimate + 4));
-    // raised cosine: 0 to 1 over a step; the sound of the step before fades out with 1 - fade (adjusted below)
     fade_in_.resize(kHop);
     for (int n = 0; n < kHop; ++n) {
         const double w = (n + 0.5) / kHop;
@@ -75,7 +72,7 @@ std::size_t Stretcher::pull(std::int16_t *out, std::size_t frames, double tempo)
             continue;
         }
         if (!stretching_) {
-            if (tempo >= 1.0) {  // as made
+            if (tempo >= 1.0) {
                 const std::int64_t waiting = static_cast<std::int64_t>(head()) - read_;
                 const std::size_t n = static_cast<std::size_t>(std::min<std::int64_t>(waiting, static_cast<std::int64_t>(frames - done)));
                 for (std::size_t i = 0; i < n; ++i) {
@@ -85,12 +82,12 @@ std::size_t Stretcher::pull(std::int16_t *out, std::size_t frames, double tempo)
                 }
                 read_ += static_cast<std::int64_t>(n);
                 done += n;
-                break;  // either full or out of input
+                break;
             }
-            stretching_ = true;  // start where the plain copy would go on
+            stretching_ = true;
             cont_ = read_;
             nom_ = static_cast<double>(read_);
-        } else if (tempo >= 1.0) {  // between steps: the sound goes on by itself from cont_, which is a plain copy from there
+        } else if (tempo >= 1.0) {
             stretching_ = false;
             read_ = cont_;
             continue;
@@ -101,14 +98,12 @@ std::size_t Stretcher::pull(std::int16_t *out, std::size_t frames, double tempo)
     return done;
 }
 
-// One step: kHop frames of output.
 bool Stretcher::step(double tempo) {
     const std::int64_t head = static_cast<std::int64_t>(this->head());
     const std::int64_t nom = static_cast<std::int64_t>(std::floor(nom_));
     const std::int64_t lo = std::max<std::int64_t>(0, nom - kSeek), hi = nom + kSeek;
     if (hi + kHop > head || cont_ + kHop > head) return false;
 
-    // mono sums: the candidate region [lo, hi + kHop) and the reference [cont_, cont_ + kHop)
     const std::int64_t span = hi + kHop - lo;
     for (std::int64_t i = 0; i < span; ++i) mono_[static_cast<std::size_t>(i)] = 0.5f * (at(lo + i, 0) + at(lo + i, 1));
     for (int i = 0; i < kHop; ++i) ref_[static_cast<std::size_t>(i)] = 0.5f * (at(cont_ + i, 0) + at(cont_ + i, 1));
@@ -116,10 +111,9 @@ bool Stretcher::step(double tempo) {
     double ref_energy = 0.0;
     for (int i = 0; i < kHop; ++i) ref_energy += static_cast<double>(ref_[static_cast<std::size_t>(i)]) * ref_[static_cast<std::size_t>(i)];
 
-    std::int64_t best = std::min(std::max<std::int64_t>(nom, lo), hi);  // silence: stay near the nominal position
+    std::int64_t best = std::min(std::max<std::int64_t>(nom, lo), hi);
     float best_ncc = 0.0f;
-    if (ref_energy > 1.0 * kHop) {  // louder than about one step of the least significant bit; otherwise every candidate looks alike
-        // coarse search
+    if (ref_energy > 1.0 * kHop) {
         for (int i = 0; i < kCoarseLen; ++i) {
             float s = 0;
             for (int k = 0; k < kDecimate; ++k) s += ref_[static_cast<std::size_t>(i * kDecimate + k)];
@@ -147,13 +141,12 @@ bool Stretcher::step(double tempo) {
                 best_score = score;
                 best_coarse = p;
             }
-            if (p + 1 < positions) {  // slide the candidate energy window by one coarse position
+            if (p + 1 < positions) {
                 const float out_v = coarse_cand_[static_cast<std::size_t>(p)], in_v = coarse_cand_[static_cast<std::size_t>(p + kCoarseLen)];
                 cand_c += static_cast<double>(in_v) * in_v - static_cast<double>(out_v) * out_v;
                 if (cand_c < 0.0) cand_c = 0.0;
             }
         }
-        // fine search around the coarse winner, and the natural continuation itself when it lies in range
         const std::int64_t center = lo + best_coarse * kDecimate;
         auto score_at = [&](std::int64_t q, float &ncc_out) {
             double dot = 0.0, energy = 0.0;
@@ -180,8 +173,6 @@ bool Stretcher::step(double tempo) {
         consider(cont_);
     }
 
-    // The output: the natural continuation fades out while the chosen stretch fades in. When they are the same sound (correlation
-    // 1) the weights add to 1; when they are unrelated (0) the squares do, so noise does not dip in loudness in the middle.
     float *const unused = nullptr;
     (void)unused;
     if (best == cont_) {
@@ -205,25 +196,23 @@ bool Stretcher::step(double tempo) {
     return true;
 }
 
-}  // namespace ps2sound
-
-// ======================================================================================================== Tap, SoundPipe
+}
 
 namespace ps2sound {
 
 namespace {
 
-constexpr double kTrimSeconds = 0.3;   // a level that is off is brought back over this long
-constexpr double kLevelTau = 0.12;     // smoothing of the level the controller looks at (it climbs and falls by 13 ms with every burst)
-constexpr double kFloorMs = Stretcher::lookahead() * 1000.0 / kRate + 4.0;  // below this waiting a step may not be possible
-constexpr double kHealthy = 0.98;      // a game that makes this much sound per second of running time needs no stretching
-constexpr double kEnter = 0.995;       // stretching starts only when it asks for less than this
-constexpr double kRecoveredUp = 0.03;  // a healthy producer with enough buffered sound can recover promptly
-constexpr double kSmoothUp = 0.15;     // the tempo may rise only this fast (seconds); it may fall at once
-constexpr std::size_t kFade = 96;      // 2 ms: the fade at the edges of a stretch of sound, so a start or a cut does not click
-constexpr double kDropAbove = 500.0 * (kRate / 1000.0);  // more than this waiting: the new sound is dropped (the device stopped)
+constexpr double kTrimSeconds = 0.3;
+constexpr double kLevelTau = 0.12;
+constexpr double kFloorMs = Stretcher::lookahead() * 1000.0 / kRate + 4.0;
+constexpr double kHealthy = 0.98;
+constexpr double kEnter = 0.995;
+constexpr double kRecoveredUp = 0.03;
+constexpr double kSmoothUp = 0.15;
+constexpr std::size_t kFade = 96;
+constexpr double kDropAbove = 500.0 * (kRate / 1000.0);
 
-}  // namespace
+}
 
 void Tap::add(const std::int16_t *lr, std::size_t frames) {
     if (!on) return;
@@ -241,12 +230,10 @@ SoundPipe::SoundPipe(const PipeConfig &config) : config_(config), marks_(512), p
     stretch_ = stretch_was_ = config.stretch;
 }
 
-// ---- emulation thread
-
 void SoundPipe::push(const std::int16_t *lr, std::size_t frames, double now) {
     if (last_push_t_ >= 0.0) {
         const double gap = now - last_push_t_;
-        if (gap < kStall) alive_ += std::max(0.0, gap - wait_since_);  // a long silence is the game being held, not slow
+        if (gap < kStall) alive_ += std::max(0.0, gap - wait_since_);
     }
     wait_since_ = 0.0;
     last_push_t_ = now;
@@ -263,18 +250,11 @@ void SoundPipe::push(const std::int16_t *lr, std::size_t frames, double now) {
 void SoundPipe::frame(double now) {
     const double dt = pace_frame_time_ < 0.0 ? 0.0 : std::max(0.0, now - pace_frame_time_);
     pace_frame_time_ = now;
-    // Keep room to replenish audio while playback is stretched. Once tempo
-    // recovers, lower the allowance gradually in wall time: dropping it by
-    // 40 ms at once makes the producer wait and introduces another hitch.
     double target = config_.pace_ms;
     if (tempo() < kEnter) {
-        // A recent gap must fit together with WSOLA lookahead and one device
-        // block. Otherwise pacing can pin the queue below the gap guard's
-        // unity-tempo threshold even after the producer has recovered.
         const double reserve = frame_gap_.load(std::memory_order_relaxed) * 1000.0 + kFloorMs + device_block_ms_.load(std::memory_order_relaxed);
         target = std::max(config_.pace_stretch_ms, reserve);
     }
-    // Ageing out a long gap must not abruptly drain its extra headroom either.
     pace_limit_ms_ = std::max(target, pace_limit_ms_ - 100.0 * dt);
     double alive = alive_;
     if (last_push_t_ >= 0.0 && now - last_push_t_ < kStall) alive += std::max(0.0, now - last_push_t_ - wait_since_);
@@ -282,29 +262,26 @@ void SoundPipe::frame(double now) {
     marks_[marks_next_] = {alive, pushed_};
     marks_next_ = (marks_next_ + 1) % size;
     marks_count_ = std::min(marks_count_ + 1, size);
-    const auto back = [&](std::size_t k) -> const Mark & { return marks_[(marks_next_ + size - 1 - k) % size]; };  // 0 is the newest
-    const auto speed_over = [&](double window) {  // sound made per second of running time over the last `window`, or -1
+    const auto back = [&](std::size_t k) -> const Mark & { return marks_[(marks_next_ + size - 1 - k) % size]; };
+    const auto speed_over = [&](double window) {
         for (std::size_t k = 1; k < marks_count_; ++k)
             if (alive - back(k).alive >= window) return static_cast<double>(pushed_ - back(k).pushed) / (kRate * (alive - back(k).alive));
         return -1.0;
     };
     const double measured = speed_over(kWindow);
-    const double rate = measured >= 0.0 ? measured : 1.0;  // unknown until a few frames have gone by
+    const double rate = measured >= 0.0 ? measured : 1.0;
     rate_.store(std::max(0.02, std::min(8.0, rate)), std::memory_order_relaxed);
     double longest = 0.0;
     for (std::size_t k = 1; k < marks_count_ && alive - back(k).alive < kGapWindow; ++k) longest = std::max(longest, back(k - 1).alive - back(k).alive);
     frame_gap_.store(longest, std::memory_order_relaxed);
 }
 
-// ---- device thread
-
 double SoundPipe::choose_tempo(double now, double waiting_ms) {
     const double rate = rate_.load(std::memory_order_relaxed), gap = frame_gap_.load(std::memory_order_relaxed);
     const double last = last_push_.load(std::memory_order_relaxed), s_min = 1.0 / config_.max_ratio;
-    if (last >= 0.0 && now - last > kHeld) return 1.0;  // the game is held (a window dragged, a message box): what is left plays out at the plain speed
+    if (last >= 0.0 && now - last > kHeld) return 1.0;
     double s = 1.0;
     if (rate < kHealthy) s = rate + (level_ms_ - config_.target_ms) / 1000.0 / kTrimSeconds;
-    // do not plan to use more than what is waiting lasts for until the longest recent frame is done
     if (gap > 0.0) s = std::min(s, std::max(0.0, waiting_ms - kFloorMs) / 1000.0 / gap);
     s = std::max(s_min, std::min(1.0, s));
     if (!stretcher_.stretching() && s > kEnter) s = 1.0;
@@ -324,10 +301,10 @@ void SoundPipe::fade(std::int16_t *lr, std::size_t frames, bool in) {
 void SoundPipe::render(std::int16_t *out, std::size_t frames, double now, void (*overlay)(std::int16_t *, std::size_t)) {
     device_block_ms_.store(frames * 1000.0 / kRate, std::memory_order_relaxed);
     const bool stretch = stretch_.load(std::memory_order_relaxed);
-    if (stretch != stretch_was_) {  // the player switched it (the quick menu)
+    if (stretch != stretch_was_) {
         stretch_was_ = stretch;
         if (playing_) {
-            if (stretch) starved_ = !prev_complete_;  // sound is flowing: it goes on without waiting for more
+            if (stretch) starved_ = !prev_complete_;
             else fade_in_ = starved_;
         }
     }
@@ -357,10 +334,6 @@ void SoundPipe::render(std::int16_t *out, std::size_t frames, double now, void (
             const double before = tempo_.load(std::memory_order_relaxed);
             tempo = choose_tempo(now, waiting_ms);
             if (tempo > before && stretcher_.stretching()) {
-                // After an isolated pause, the producer can already be healthy
-                // and the queue refilled while the old slow tempo still paces
-                // the emulation. Recover faster only when the gap guard permits
-                // normal playback; sustained slow production keeps its smoothing.
                 const bool recovered = tempo == 1.0 && rate_.load(std::memory_order_relaxed) >= kHealthy && waiting_ms >= config_.target_ms;
                 const double tau = recovered ? kRecoveredUp : kSmoothUp;
                 tempo = before + (tempo - before) * (1.0 - std::exp(-dt / tau));
@@ -379,16 +352,15 @@ void SoundPipe::render(std::int16_t *out, std::size_t frames, double now, void (
         fade_in_ = false;
     }
     if (made < frames) std::memset(out + made * 2, 0, (frames - made) * 4);
-    if (stretch && made == 0 && last_live_) {  // the sound just stopped (it ran dry or was cleared): let the last sample die away instead of a step to zero
+    if (stretch && made == 0 && last_live_) {
         for (std::size_t i = 0; i < std::min(frames, kFade); ++i)
             for (int ch = 0; ch < 2; ++ch) out[i * 2 + ch] = static_cast<std::int16_t>(std::lrintf(static_cast<float>(last_[ch]) * (1.0f - (static_cast<float>(i) + 1.0f) / kFade)));
     }
-    last_live_ = made == frames;  // a fade (above) already brought the sound to zero when it ended inside this block
+    last_live_ = made == frames;
     if (made > 0) {
         last_[0] = out[(made - 1) * 2];
         last_[1] = out[(made - 1) * 2 + 1];
     }
-    // "ran dry": a piece of sound that ended because there was no more (inside this block, or exactly at the end of the one before)
     std::uint64_t dry = 0;
     if (playing_ && ((made > 0 && made < frames) || (made == 0 && prev_complete_))) dry = 1;
     prev_complete_ = made == frames;
@@ -423,4 +395,4 @@ PipeStats SoundPipe::stats() const {
     return copy;
 }
 
-}  // namespace ps2sound
+}

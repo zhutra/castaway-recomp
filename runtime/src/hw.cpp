@@ -27,9 +27,6 @@ namespace {
 constexpr std::uint32_t kIntcStat = 0x1000F000u, kIntcMask = 0x1000F010u;
 constexpr std::uint32_t kDmacStat = 0x1000E010u;
 
-// g_intc_latched is what the guest reads back: the kernel acknowledging an interrupt before
-// running the handlers must not hide it from code that polls INTC_STAT, the way sceGsSyncV
-// waits for VBlank start while a VBlank handler is installed. Only a guest write clears it.
 std::uint32_t g_intc_stat = 0, g_intc_mask = 0, g_intc_latched = 0;
 std::uint32_t g_dmac_stat = 0;
 std::map<std::uint32_t, std::uint64_t> g_regs;
@@ -38,7 +35,6 @@ std::uint32_t g_crt[3] = {};
 
 void report(const char *what, std::uint32_t a, std::uint64_t v) {
     if (!g_options.trace_io && !g_reported.insert(a).second) return;
-    // a game that follows bad pointers would fill the log with them: the first ones with their caller, then only how many there are
     if (g_options.trace_io || list_bad_address(g_reported.size()))
         std::fprintf(stderr, "[io] %s 0x%08X = 0x%llX (pc 0x%08X, ra 0x%08X, frame %llu)\n", what, a, static_cast<unsigned long long>(v), g_cpu.pc,
                      g_cpu.r[31].w[0], static_cast<unsigned long long>(frames_run()));
@@ -48,7 +44,7 @@ void report(const char *what, std::uint32_t a, std::uint64_t v) {
 
 struct Timer {
     std::uint32_t mode = 0, comp = 0, hold = 0;
-    std::uint32_t reserved = 0;  // initialize the serialized alignment gap
+    std::uint32_t reserved = 0;
     std::uint64_t base = 0;
     std::uint32_t frozen = 0;
     std::uint32_t tail = 0;
@@ -57,25 +53,17 @@ static_assert(sizeof(Timer) == 32);
 
 Timer g_timers[4];
 
-// Tn_MODE bits, from the public EE User's Manual (timer chapter): CLKS 0-1, GATE 2, GATS 3 (0 H-blank, 1 V-blank), GATM 4-5, ZRET 6,
-// CUE 7, CMPE 8, OVFE 9, EQUF 10 and OVFF 11 (both cleared by writing 1).
 constexpr std::uint32_t kGate = 0x4u, kGats = 0x8u, kGatm = 0x30u, kZret = 0x40u, kCue = 0x80u, kCmpe = 0x100u, kOvfe = 0x200u,
                         kEquf = 0x400u, kOvff = 0x800u;
 
-// PS2_TIMER_SIMPLE=1 brings back the earlier model: no V-blank gate, an interrupt at every match even while its flag
-// is still set, and no timer events while both interrupt enables are off. Read on first use, so switches.txt can set it.
 bool timer_simple() {
     static const bool simple = std::getenv("PS2_TIMER_SIMPLE") != nullptr;
     return simple;
 }
 
-// The V-blank gate (GATE=1, GATS=1). Our V-blank lasts from vblank_start() until the kEventVblankEnd event has run, so "inside the
-// V-blank" is "that event is still waiting", which a save state carries too.
 bool vblank_gate(const Timer &t) { return !timer_simple() && (t.mode & (kGate | kGats)) == (kGate | kGats); }
 bool inside_vblank() { return scheduled_at(kEventVblankEnd) != UINT64_MAX; }
 
-// GATM 0 counts only while the gate signal is low; the V-blank signal is high during the V-blank, so the counter stops there and keeps
-// its value in `frozen`, as with CUE off.
 bool counting(const Timer &t) {
     if (!(t.mode & kCue)) return false;
     return !(vblank_gate(t) && !(t.mode & kGatm) && inside_vblank());
@@ -115,8 +103,6 @@ void timer_event(int n, std::uint64_t at) {
     Timer &t = g_timers[n];
     if (!counting(t)) return;
     const std::uint32_t count = static_cast<std::uint32_t>(((at - t.base) / timer_divider(t)) & 0xFFFFu);
-    // The timer's interrupt request comes when EQUF or OVFF goes from 0 to 1 (the INTC takes edges); while the game has not
-    // written the flag back, a new match sets nothing new and raises nothing (EE User's Manual, timer chapter).
     const bool simple = timer_simple();
     if (count == (t.comp & 0xFFFFu)) {
         const bool was = t.mode & kEquf;
@@ -134,8 +120,6 @@ void timer_event(int n, std::uint64_t at) {
 
 void timer_schedule(int n) {
     Timer &t = g_timers[n];
-    // A match matters when it raises an interrupt, resets the counter (ZRET) or sets a flag the game may poll; with all of that
-    // already done, no event is needed.
     const bool simple = timer_simple();
     const bool want_compare = simple ? (t.mode & kCmpe) != 0 : (t.mode & (kCmpe | kZret)) || !(t.mode & kEquf);
     const bool want_overflow = simple ? (t.mode & kOvfe) != 0 : (t.mode & kOvfe) || !(t.mode & kOvff);
@@ -159,15 +143,12 @@ int timer_index(std::uint32_t a) { return static_cast<int>((a >> 11) & 3u); }
 
 bool is_timer(std::uint32_t a) { return a >= 0x10000000u && a < 0x10002000u && (a & 0x7FFu) < 0x40u; }
 
-// An edge of the V-blank gate signal (rising = the V-blank starts). GATM 1 resets the counter at the rising edge, 2 at the falling
-// edge, 3 at both; GATM 0 stops the counter for the V-blank (counting() above) and goes on from the same value after it. The H-blank
-// gate (GATS 0) is not modelled: it would need the line timing inside a frame.
 void timer_gate_edge(bool rising) {
     for (int n = 0; n < 4; ++n) {
         Timer &t = g_timers[n];
         if (!vblank_gate(t) || !(t.mode & kCue)) continue;
         const std::uint32_t gatm = (t.mode & kGatm) >> 4;
-        if (gatm == 0) timer_set_count(n, t.frozen);  // the value it stopped at (rising: set just before the V-blank began)
+        if (gatm == 0) timer_set_count(n, t.frozen);
         else if (gatm == 3 || gatm == (rising ? 1u : 2u)) timer_set_count(n, 0);
         else continue;
         timer_schedule(n);
@@ -179,8 +160,6 @@ void vblank_end() {
     timer_gate_edge(false);
 }
 
-// One line in the normal log for each new timer setting the game makes (a few per timer), so a tester's log shows how its clocks
-// are set up without a trace switch.
 void report_timer_mode(int n, std::uint32_t mode, std::uint32_t comp) {
     static std::uint32_t last[4] = {~0u, ~0u, ~0u, ~0u};
     static int shown[4] = {};
@@ -214,9 +193,6 @@ void reset() {
     ipu::reset();
     g_regs.clear();
     for (Timer &t : g_timers) t = Timer{};
-    // T2 starts out counting (CUE | CLKS=2, bus clock / 256) because a game needs it: Ape Escape 2 reads T2_COUNT at
-    // start-up without programming T2_MODE to seed its VU0 random number generator, and a seed of 0 is a fixed point of
-    // VRNEXT, so its first level hangs. T3 runs for the kernel's alarms (CMPE | CUE | CLKS=3).
     g_timers[2].mode = 0x082u;
     g_timers[3].mode = 0x183u;
 }
@@ -226,7 +202,7 @@ void vblank_start() {
     intc_raise(2);
     gs::vblank(true);
     std::uint32_t counts[4];
-    for (int n = 0; n < 4; ++n) counts[n] = timer_count(n);  // before the V-blank begins: a GATM 0 counter stops at this value
+    for (int n = 0; n < 4; ++n) counts[n] = timer_count(n);
     schedule(kEventVblankEnd, now() + hblank_cycles() * 22u, vblank_end);
     for (int n = 0; n < 4; ++n)
         if (vblank_gate(g_timers[n]) && !(g_timers[n].mode & kGatm)) g_timers[n].frozen = counts[n];
@@ -278,13 +254,9 @@ std::uint32_t crt_mode() { return __atomic_load_n(&g_crt[1], __ATOMIC_RELAXED); 
 
 void gs_set_crt(std::uint32_t interlace, std::uint32_t mode, std::uint32_t field) {
     g_crt[0] = interlace;
-    __atomic_store_n(&g_crt[1], mode, __ATOMIC_RELAXED); // the window or render thread reads it (crt_mode)
+    __atomic_store_n(&g_crt[1], mode, __ATOMIC_RELAXED);
     g_crt[2] = field;
     std::fprintf(stderr, "[gs] SetGsCrt interlace %u mode 0x%X field %u\n", interlace, mode, field);
-    // The BIOS call programs the video output: SMODE2 gets INT (bit 0, interlace) and FFMD (bit 1, 1 = frame mode: both fields read the
-    // same lines, so a 224 line buffer fills a 448 line picture), and the game cannot read it back (the GS registers are write-only).
-    // Games made with Sony's libgraph write SMODE2 themselves with the same value after the call (checked in Devil May Cry, Gran Turismo 4,
-    // Resident Evil 4 and Silent Hill 2); Zone of the Enders does not, it relies on the call, and showed two buffers stacked without this.
     gs::write_privileged(0x12000020u, (interlace & 1u) | ((field & 1u) << 1));
     if (!g_options.rate_forced) g_options.pal = mode == 3u;
 }
@@ -300,14 +272,6 @@ std::uint64_t g_span_seq = 0;
 
 namespace {
 
-// Skipping a waiting loop. A game that waits for the next picture reads INTC_STAT again and again in a loop of a few instructions
-// (sceGsSyncV): on the real console it just burns the time, here it burned half of the emulation thread (about 5 ms of every
-// 20 ms frame in Robotech, about 4 ms in God of War II). When the loop is a fixed point (the same value read, the same registers
-// and the same number of cycles between three reads in a row, and no other hardware access or system call in between) every
-// further turn would do exactly the same, so the clock is moved forward by whole turns instead of running them. The budget of
-// the slice never goes past the next event, so the clock never passes one; the registers, the memory and the hardware are the
-// same as after running the turns, which makes the result the same (cycle for cycle) as without the skip. The skip is a
-// multiple of four turns, so a loop with two reads of INTC_STAT in a turn keeps its phase. PS2_NO_SPIN_SKIP=1 switches it off.
 struct RegSnapshot {
     Reg128 r[32], hi, lo;
     std::uint32_t sa, f[32], facc, fcr31;
@@ -335,14 +299,14 @@ struct SpinWatch {
 };
 SpinWatch g_spin;
 
-constexpr std::uint32_t kSpinAfter = 24;  // reads in a row with the same value before the registers are looked at
+constexpr std::uint32_t kSpinAfter = 24;
 
 void spin_watch(std::uint32_t value) {
     SpinWatch &w = g_spin;
-    static const bool off = std::getenv("PS2_NO_SPIN_SKIP") != nullptr;  // read on first use, so switches.txt can set it
+    static const bool off = std::getenv("PS2_NO_SPIN_SKIP") != nullptr;
     if (off) return;
     const std::uint64_t t = now();
-    if (value != w.value || g_slow_seq != w.seq || t < w.at) {  // something else happened since the last read: start counting again
+    if (value != w.value || g_slow_seq != w.seq || t < w.at) {
         w.value = value;
         w.seq = g_slow_seq;
         w.streak = 0;
@@ -352,18 +316,18 @@ void spin_watch(std::uint32_t value) {
     const std::uint64_t delta = t - w.at;
     w.at = t;
     if (++w.streak < kSpinAfter) return;
-    if (w.streak == kSpinAfter) {  // first look: take the registers and the time between two reads
+    if (w.streak == kSpinAfter) {
         snapshot(w.regs);
         w.delta = delta;
         return;
     }
-    if (delta != w.delta || !same_registers(w.regs)) {  // not a fixed point (a counter runs, or the loop is longer): look again later
+    if (delta != w.delta || !same_registers(w.regs)) {
         snapshot(w.regs);
         w.delta = delta;
         w.streak = kSpinAfter;
         return;
     }
-    if (w.streak < kSpinAfter + 2) return;  // three reads in a row looked the same
+    if (w.streak < kSpinAfter + 2) return;
     const std::int64_t left = g_cpu.budget;
     const std::uint64_t step = 4u * delta;
     if (delta == 0 || left <= static_cast<std::int64_t>(step) + 1) return;
@@ -374,14 +338,6 @@ void spin_watch(std::uint32_t value) {
     w.streak = 0;
 }
 
-// The same for a waiting loop on a timer's count: a game that waits a number of ticks reads Tn_COUNT again and again (Atlus's SDF
-// library, sdfGetRunTimeCount: Digital Devil Saga waits 100 H-blank ticks after every chunk its disc stream copies in, and the
-// first visit to an area streams many). A counter of H-blanks keeps its value for thousands of
-// cycles, and between two ticks the loop is the same fixed point as above: the same value read, the same registers, the same number
-// of cycles between the reads, nothing else read or written slowly and no system call in between (the timer read itself moves
-// g_slow_seq once). The clock then moves forward by whole turns, but never so far that a skipped read would come at or after the next
-// tick, so every read the game makes gives what it gives without the skip. The turns are counted in the slice's own cycles, which
-// stay exact where the clock's may not (an EE that runs faster than the console). PS2_NO_SPIN_SKIP=1 switches it off too.
 struct TimerSpin {
     int timer = -1;
     std::uint32_t value = 0, streak = 0;
@@ -422,17 +378,15 @@ void timer_spin_watch(int n, std::uint32_t value) {
         return;
     }
     if (w.streak < kSpinAfter + 2) return;
-    // whole turns the slice still holds (never past the next event), a multiple of four as above
     const std::int64_t left = g_cpu.budget;
     std::int64_t turns = left > 1 ? (left - 1) / delta : 0;
     turns -= turns % 4;
-    // the last skipped read must still come before the count changes
     const Timer &t = g_timers[n];
     if (counting(t) && turns > 0) {
         const std::uint64_t div = timer_divider(t);
         const std::uint64_t change = t.base + ((now() - t.base) / div + 1) * div;
         if (now_at(at + turns * delta) >= change) {
-            std::int64_t lo = 0, hi = turns / 4;  // in fours: lo fits, hi does not
+            std::int64_t lo = 0, hi = turns / 4;
             while (hi - lo > 1) {
                 const std::int64_t mid = (lo + hi) / 2;
                 if (now_at(at + mid * 4 * delta) < change) lo = mid;
@@ -449,7 +403,7 @@ void timer_spin_watch(int n, std::uint32_t value) {
     w.streak = 0;
 }
 
-}  // namespace
+}
 
 std::uint64_t spin_skipped_cycles() { return g_spin.skipped + g_timer_spin.skipped; }
 
@@ -512,11 +466,6 @@ void write32(std::uint32_t a, std::uint32_t v) {
         return;
     }
     if (a == kDmacStat) {
-        // A channel end that is enabled while interrupts are on is taken by the console as soon as the channel ends, so a program can
-        // never clear one before its handler ran. Here the handler waits for the next safe point, and a program that acknowledges in
-        // between erased it: Airblade (issue #110) starts a GIF transfer and then resets the DMAC (D_STAT 0xFF1F, then the masks off),
-        // and its graphics library's handler for that transfer never ran. So what is pending runs first, as at EI.
-        // (take_pending does nothing inside a handler or with interrupts off.)
         if (v & dmac_pending()) kernel::take_pending(g_cpu);
         const std::uint32_t before = g_dmac_stat;
         g_dmac_stat &= ~(v & 0xFFFFu);
@@ -529,7 +478,7 @@ void write32(std::uint32_t a, std::uint32_t v) {
         return;
     }
     if (dmac::owns(a)) { dmac::write(a, v); return; }
-    if (a == 0x1000F590u) dmac::enable_write(v);  // D_ENABLEW: stored below, read back through 0x1000F520
+    if (a == 0x1000F590u) dmac::enable_write(v);
     if (a >= 0x10003000u && a < 0x10003800u) { gif::write(a, v); return; }
     if (a >= 0x10003800u && a < 0x10003C00u) { vif::write(0, a & 0x3FFu, v); return; }
     if (a >= 0x10003C00u && a < 0x10004000u) {

@@ -12,20 +12,11 @@
 
 namespace recomp {
 
-constexpr std::uint32_t kXff2Magic = 0x32666678u;  // "xff2"
-// The value of an external jump link that is no symbol but an absolute address
+constexpr std::uint32_t kXff2Magic = 0x32666678u;
 constexpr std::uint32_t kAbsolute = 1;
-
-// The "xff2" format is worked out from the files of one game and from the code
-// of its loader, both in the owner's disc image; no other source was read. It
-// is an ELF REL object whose tables the loader keeps in memory next to the
-// code (docs/sotc.md). The relocation rules (R_MIPS_32, _26, _HI16, _LO16, a
-// HI16 paired with the next LO16) are the MIPS ELF ABI's, which is public.
-// This file is a header only so that no build file has to list it.
 
 namespace xff2_detail {
 
-// The file's pointers are file offsets plus this.
 constexpr std::uint32_t kLinkBase = 0x40010000u;
 constexpr std::uint32_t kProgbits = 1u;
 constexpr std::uint32_t kOverlayTable = 0x7FFFF420u;
@@ -44,7 +35,7 @@ inline void put32(std::vector<std::uint8_t> &b, std::uint32_t o, std::uint32_t v
 struct Section {
     std::uint32_t addr{}, size{}, type{}, offset{};
     std::string name;
-    bool placed{};  // part of the image at its own file offset
+    bool placed{};
     std::uint32_t rel() const { return addr - kLinkBase; }
 };
 
@@ -63,12 +54,6 @@ inline std::string clean_name(const std::string &name) {
 
 }
 
-// Reads one .XFF file, with the name the module is known by. The module comes
-// back the way a relocatable module of the SNR2 kind does: its image is the
-// file as it lies in memory when the loader reads it to some base, relocated to
-// base 0. Only references the file resolves itself are rebased; the rest
-// (symbols the loader links to other modules, and its .bss) stay links that
-// read the word the loader left in memory.
 inline std::optional<Snr2Module> read_xff2_module(std::vector<std::uint8_t> bytes, const std::string &name) {
     using namespace xff2_detail;
     if (bytes.size() < 0x100 || u32(bytes, 0) != kXff2Magic) return std::nullopt;
@@ -110,8 +95,6 @@ inline std::optional<Snr2Module> read_xff2_module(std::vector<std::uint8_t> byte
     m.code_end = sections[text].offset + sections[text].size;
     const auto in_text = [&](std::uint32_t a) { return a >= m.code_begin && a < m.code_end && !(a & 3u); };
 
-    // A symbol is defined in a section of the file (an address relative to the file's base), is absolute (the
-    // boot program's own symbols, which the file's linker knew the addresses of), or is left to the loader.
     struct Target {
         bool internal{};
         bool absolute{};
@@ -202,11 +185,6 @@ inline std::optional<Snr2Module> read_xff2_module(std::vector<std::uint8_t> byte
         }
     }
 
-    // The linker of these files resolved calls into the game's boot program
-    // itself: a j or jal that carries no relocation holds an absolute address
-    // that is the same wherever the file is loaded, so it is a call out of the
-    // module like one to a symbol the loader links, and the word in memory is
-    // the one to follow.
     for (std::uint32_t site = m.code_begin; site + 4 <= m.code_end; site += 4)
         if (const std::uint32_t op = u32(bytes, site) >> 26; (op == 2u || op == 3u) && !m.links.count(site)) m.links[site] = {Fix::Jump, true, kAbsolute};
 

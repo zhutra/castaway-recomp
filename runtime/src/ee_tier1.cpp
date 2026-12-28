@@ -30,20 +30,14 @@ Stats counters;
 bool available = true;
 int override_enabled = -1;
 
-// Four blocks share a page (a block has some 300 bytes on average, and a longer one is cut in two). Only the EE thread
-// changes permissions and only while no block is on the stack. A call out of generated code is restricted to register arithmetic.
-// Never freed: the emulation thread may still be in a block while the program ends.
 struct Pages {
 #ifdef _WIN32
     static constexpr Word kCode = kSlot * kWays * kSets, kTable = kWays * kSets * sizeof(RUNTIME_FUNCTION);
     std::uint8_t *base = static_cast<std::uint8_t *>(VirtualAlloc(nullptr, kCode + kTable + kPage, MEM_RESERVE, PAGE_NOACCESS));
-    // Windows looks for the handler of a fault by walking the stack with unwind information, the crash report (host/crash.cpp) too. A frame it
-    // knows nothing of ends the program without a word, so every slot is announced as one function with the frame of begin().
     Pages() {
         if (!base) return;
         auto *table = static_cast<RUNTIME_FUNCTION *>(static_cast<void *>(VirtualAlloc(base + kCode, kTable + kPage, MEM_COMMIT, PAGE_READWRITE)));
         if (!table) return;
-        // version 1, the prologue is 9 bytes, 2 codes: at 9 "sub rsp, 32" (UWOP_ALLOC_SMALL, 32 / 8 - 1), at 5 "push rbx" (UWOP_PUSH_NONVOL, register 3)
         constexpr std::uint8_t info[] = {1, 9, 2, 0, 9, 3 << 4 | 2, 5, 3 << 4 | 0};
         std::memcpy(base + kCode + kTable, info, sizeof info);
         for (Word i = 0; i < kWays * kSets; ++i) {
@@ -78,9 +72,6 @@ struct Pages {
     }
 };
 
-// RBX holds &Cpu across calls. RAX, RCX, RDX and XMM0 are scratch on both ABIs.
-// Only constants from the translator choose instructions and call destinations.
-// Guest immediates are data, and register indices are five-bit fields.
 struct Emitter {
     std::uint8_t buf[kSlot];
     Word size = 0;
@@ -94,11 +85,11 @@ struct Emitter {
     static Word fpr(Word i) { return offsetof(Cpu, f) + 4 * i; }
     static Word vf(Word i) { return offsetof(Cpu, vu0) + offsetof(Vu0Regs, vf) + 16 * i; }
     void begin() {
-        emit(0xf3, 0x0f, 0x1e, 0xfa, 0x53);  // endbr64, push rbx (align RSP)
+        emit(0xf3, 0x0f, 0x1e, 0xfa, 0x53);
 #ifdef _WIN32
-        emit(0x48, 0x83, 0xec, 32, 0x48, 0x89, 0xcb);  // shadow space (the frame is described in Pages), mov rbx,rcx
+        emit(0x48, 0x83, 0xec, 32, 0x48, 0x89, 0xcb);
 #else
-        emit(0x48, 0x89, 0xfb);  // mov rbx,rdi
+        emit(0x48, 0x89, 0xfb);
 #endif
     }
     void end() {
@@ -109,13 +100,13 @@ struct Emitter {
     }
     void helper(Helper fn, Word word) {
 #ifdef _WIN32
-        emit(0x48, 0x89, 0xd9, 0xba);  // rcx = rbx, edx = word
+        emit(0x48, 0x89, 0xd9, 0xba);
 #else
-        emit(0x48, 0x89, 0xdf, 0xbe);  // rdi = rbx, esi = word
+        emit(0x48, 0x89, 0xdf, 0xbe);
 #endif
         imm(word);
         emit(0x48, 0xb8); wide(reinterpret_cast<Wide>(fn));
-        emit(0xff, 0xd0);  // call rax
+        emit(0xff, 0xd0);
     }
     void load(Word offset) { emit(0x48, 0x8b, 0x83); imm(offset); }
     void store(Word offset) { emit(0x48, 0x89, 0x83); imm(offset); }
@@ -125,22 +116,20 @@ struct Emitter {
     }
     void dst(Word r, bool sign = false) {
         if (!r) return;
-        if (sign) emit(0x48, 0x63, 0xc0);  // movsxd rax,eax
+        if (sign) emit(0x48, 0x63, 0xc0);
         store(reg(r));
     }
     void compare(Word r) {
         if (r) { emit(0x48, 0x3b, 0x83); imm(reg(r)); }
         else emit(0x48, 0x85, 0xc0);
     }
-    void flag(Word cc) { emit(0x0f, 0x90 | cc, 0xc0, 0x0f, 0xb6, 0xc0); } // setcc al, movzx eax,al
+    void flag(Word cc) { emit(0x0f, 0x90 | cc, 0xc0, 0x0f, 0xb6, 0xc0); }
     void packed(Word dest, Word left, Word op = 0, Word right = 0) {
         emit(0x66, 0x0f, 0x6f, 0x83); imm(left);
         if (op) { emit(0x66, 0x0f, op, 0x83); imm(right); }
         emit(0x66, 0x0f, 0x7f, 0x83); imm(dest);
     }
 
-    // Return the number of completed words on an exceptional access. The caller runs
-    // that one instruction via the normal memory helpers, then checks the code afresh.
     void guard(Word ok, Word n) {
         emit(0x70 | ok, 0);
         const Word start = size;
@@ -153,25 +142,23 @@ struct Emitter {
         const bool fp = i.op == Lwc1 || i.op == Swc1, vu = i.op == Lqc2 || i.op == Sqc2;
         const Word offset = fp ? fpr(rt) : vu ? vf(rt) : reg(rt);
         src(i.rs());
-        emit(0x05); imm(i.simm());  // add eax,imm32 (zero-extend address)
+        emit(0x05); imm(i.simm());
         if (width == 16) emit(0x83, 0xe0, 0xf0);
         emit(0x3d); imm(kRamSize - width);
-        guard(6, n); // jbe
+        guard(6, n);
         if (write) {
             emit(0x48, 0xb9); wide(reinterpret_cast<Wide>(&g_store_ram_end));
-            emit(0x3b, 0x01);  // cmp eax,[rcx] (store watch)
+            emit(0x3b, 0x01);
             guard(2, n);
-            // Any overlap with a later instruction, even an unaligned store that
-            // straddles the boundary, must invalidate before we execute that word.
-            emit(0x8d, 0x90); imm(width - 1u - (i.pc + 4));  // lea edx,[rax + disp32]
+            emit(0x8d, 0x90); imm(width - 1u - (i.pc + 4));
             emit(0x81, 0xfa); imm(4 * kMaxWords + width - 1);
-            guard(3, n); // jae
+            guard(3, n);
         }
         emit(0x48, 0xb9); wide(reinterpret_cast<Wide>(g_ram));
         if (width == 16) {
             if (write) {
                 emit(0x66, 0x0f, 0x6f, 0x83); imm(offset);
-                emit(0xf3, 0x0f, 0x7f, 0x04, 0x01); // movdqu [rcx+rax],xmm0
+                emit(0xf3, 0x0f, 0x7f, 0x04, 0x01);
             } else if (rt) {
                 emit(0xf3, 0x0f, 0x6f, 0x04, 0x01);
                 emit(0x66, 0x0f, 0x7f, 0x83); imm(offset);
@@ -184,7 +171,7 @@ struct Emitter {
             }
             if (width == 8) emit(0x48);
             if (width == 2) emit(0x66);
-            emit(width == 1 ? 0x88 : 0x89, 0x14, 0x01);  // [rcx+rax] = rdx
+            emit(width == 1 ? 0x88 : 0x89, 0x14, 0x01);
         } else if (fp || rt) {
             if (width == 1 || width == 2) emit(0x48, 0x0f, (sign ? 0xbe : 0xb6) + width - 1);
             else if (width == 8) emit(0x48, 0x8b);
@@ -196,8 +183,6 @@ struct Emitter {
         }
     }
 
-    // At a branch return the decision or register target in EAX. The shared loop
-    // handles links, slots (including nested branches), preemption and tail calls.
     bool branch(const Insn &i) {
         Word cc;
         switch (i.op) {
@@ -271,7 +256,7 @@ struct Emitter {
             if (rd) {
                 src(rs);
                 emit(0x48, 0x83, 0xbb); imm(reg(rt)); emit(0);
-                emit(0x48, 0x0f, op == Movz ? 0x45 : 0x44, 0x83); imm(reg(rd)); // cmovne/cmove
+                emit(0x48, 0x0f, op == Movz ? 0x45 : 0x44, 0x83); imm(reg(rd));
                 dst(rd);
             }
             break;
@@ -319,7 +304,7 @@ struct Emitter {
             emit(0x89, 0x83); imm(fpr(i.fd()));
             break;
         case Qmfc2: case Qmtc2:
-            if (i.word & 1) return false; // VU0 interlock
+            if (i.word & 1) return false;
             if (op == Qmfc2 && rt) packed(reg(rt), vf(i.fs()));
             if (op == Qmtc2 && i.fs()) packed(vf(i.fs()), reg(rt));
             break;
@@ -378,8 +363,6 @@ struct BlockCache {
         b.count = 0;
         b.result = {};
         b.result.slow = false;
-        // Never cross a 16 KiB unit or a charge point. Leave room for the longest
-        // instruction (a guarded store) and the epilogue before starting each word.
         while (b.count < kMaxWords && out.size + 160 < kSlot) {
             const Word at = pc + b.count * 4;
             const Word bit = (at & 0x3fffu) >> 2;
@@ -402,8 +385,6 @@ struct BlockCache {
             ++b.result.plain;
         }
         if (!b.count) {
-            // Remember a slow first word too. Polling a COP0 register in a loop
-            // must not continually decode it or evict another block in this set.
             std::memcpy(b.words, g_ram + pc, 4);
             b.count = 1;
             return nullptr;
@@ -422,7 +403,7 @@ struct BlockCache {
     }
 };
 
-}  // namespace
+}
 
 Stats stats() { return counters; }
 void set_enabled(bool on) { override_enabled = on; }
@@ -451,7 +432,7 @@ Result run(Cpu &c, Word pc, const Wide *labels, Wide generation) {
     return result;
 }
 
-}  // namespace ps2::ee::tier1
+}
 #else
 namespace ps2::ee::tier1 {
 Stats stats() { return {}; }

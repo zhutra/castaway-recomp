@@ -22,8 +22,6 @@ T read(std::span<const std::uint8_t> data, std::size_t offset) {
     return value;
 }
 
-
-// The NUL-terminated string at `offset`, cut at the end of the file.
 std::string_view cstr(std::span<const std::uint8_t> data, std::size_t offset) {
     if (offset >= data.size()) return {};
     const char *begin = reinterpret_cast<const char *>(data.data()) + offset;
@@ -31,8 +29,6 @@ std::string_view cstr(std::span<const std::uint8_t> data, std::size_t offset) {
     return {begin, end ? static_cast<std::size_t>(static_cast<const char *>(end) - begin) : data.size() - offset};
 }
 
-// Marker symbols of the tables. ee-gcc: __CTOR_LIST__ is the first word of the table ({-1} or a count) and __CTOR_END__ the last one ({0}),
-// so the table runs to the end of the end marker. The array symbols of newer toolchains end one word after the last pointer.
 struct Markers {
     const char *family, *first, *last;
     bool last_is_word;
@@ -46,7 +42,6 @@ constexpr Markers kMarkers[] = {
 };
 constexpr std::uint32_t kMaxTableBytes = 1u << 20;
 
-// The family of a section that holds such a table, or null.
 const char *table_family(std::string_view name, std::uint32_t type) {
     if (name == ".ctors") return "ctors";
     if (name == ".dtors") return "dtors";
@@ -80,8 +75,6 @@ bool is_code_window_phdr(std::span<const std::uint8_t> elf, std::uint32_t phoff,
     const auto flags = read<std::uint32_t>(elf, at + 24);
     if (type != 1u || !(flags & 1u) || !memsz || vaddr >= 0x02000000u) return false;
     if (no_file_code(elf, offset, filesz)) return true;
-    // Distinct file-backed executable images linked at the same address are swapped in RAM
-    // (e.g. Final Fantasy XII). An empty window can surround ordinary executable code (Tekken 5).
     for (std::uint32_t j = 0; j < phnum; ++j) {
         if (j == index) continue;
         const std::size_t other = static_cast<std::size_t>(phoff) + static_cast<std::size_t>(j) * phentsize;
@@ -116,14 +109,8 @@ Image Image::load(std::span<const std::uint8_t> data) {
         const auto filesz = read<std::uint32_t>(data, ph + 16), memsz = read<std::uint32_t>(data, ph + 20);
         const auto flags = read<std::uint32_t>(data, ph + 24);
         if (offset + filesz > data.size()) throw std::runtime_error("segment outside the file");
-        // An executable segment with no file code or linked at the same address as another file-backed image
-        // is a code window: the game rewrites it at runtime, so it holds no fixed code to translate here
-        // and any call into it goes through dynamic dispatch to whichever overlay is currently in RAM.
         if (is_code_window_phdr(data, phoff, phentsize, phnum, i)) continue;
         if (!filesz && !memsz) continue;
-        // Segments outside the 32 MiB of main memory (the scratchpad at
-        // 0x70000000, or an empty marker at 0x03000000..0x04000000) hold no
-        // main-memory code or data for the static translator.
         if (vaddr >= 0x02000000u) continue;
         if (!filesz) {
             bool merged = false;
@@ -160,7 +147,7 @@ Image Image::load(std::span<const std::uint8_t> data) {
             const auto name = read<std::uint32_t>(data, s), value = read<std::uint32_t>(data, s + 4);
             if (!value) continue;
             const unsigned type = data[s + 12] & 15u;
-            if (type == 0u || type == 1u) {   // no type or an object: the markers of the constructor tables
+            if (type == 0u || type == 1u) {
                 const std::string_view symbol = cstr(data, static_cast<std::size_t>(stroff) + name);
                 if (symbol.starts_with("__"))
                     for (const Markers &m : kMarkers) {
@@ -173,12 +160,11 @@ Image Image::load(std::span<const std::uint8_t> data) {
         }
     }
 
-    // The tables of constructors and destructors: sections first, then the marker symbols of a family without a section.
     std::set<std::string> found;
     for (std::uint32_t i = 0; shoff && i < shnum && shstrndx < shnum; ++i) {
         const std::size_t sh = shoff + i * shentsize;
         const auto type = read<std::uint32_t>(data, sh + 4);
-        if (type == 8) continue;   // NOBITS
+        if (type == 8) continue;
         const std::string_view name = cstr(data, static_cast<std::size_t>(read<std::uint32_t>(data, shoff + shstrndx * shentsize + 16)) + read<std::uint32_t>(data, sh));
         const char *family = table_family(name, type);
         const auto address = read<std::uint32_t>(data, sh + 12), size = read<std::uint32_t>(data, sh + 20);
@@ -216,8 +202,6 @@ std::optional<std::uint32_t> Image::word(std::uint32_t address) const {
 }
 
 bool Image::executable(std::uint32_t address) const {
-    // Zero-filled memory is data until the game loads code there. Translating its
-    // initial zeroes would mask a fixed-address overlay loaded into that space.
     for (const auto &segment : segments_)
         if (segment.executable && address >= segment.address && address - segment.address < segment.initialized_size)
             return true;

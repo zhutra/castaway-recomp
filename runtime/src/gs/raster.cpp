@@ -28,8 +28,6 @@ struct Setup {
     std::uint32_t tbp, tbw, tpsm, tw, th, cpsm, csa;
     bool tcc, bilinear;
     int tfx, wms, wmt;
-    // Mipmapping (TEX1, MIPTBP1/2; docs/mipmap.md). `mip` is false when the level and the filter cannot depend on the pixel (one level
-    // and the same filter for magnification and reduction): then the texture is sampled as before, level 0 with `bilinear`.
     bool mip;
     int lcm, mxl, mmag, mmin, lodl, lodk16;
     std::uint32_t lbp[7], lbw[7];
@@ -90,8 +88,6 @@ std::uint32_t sample(const Setup &s, float u, float v) {
     return sample_with(s, u, v, s.bilinear);
 }
 
-// The texture as mip level `n` sees it: its base pointer and buffer width (from MIPTBP1/2 or worked out, make_setup), its size (TW and TH
-// shifted by the level, at least one texel) and the region of the clamp modes 2 and 3 shifted the same way.
 Setup level_setup(const Setup &s, int n) {
     Setup l = s;
     l.tbp = s.lbp[n];
@@ -105,10 +101,9 @@ Setup level_setup(const Setup &s, int n) {
     return l;
 }
 
-// MMIN 2 and 4 round to the nearer level. MMIN 3 and 5 use the low four bits as the weight of the next level.
 struct Pick {
     int level;
-    int frac;  // weight of level + 1 in sixteenths
+    int frac;
     bool linear;
 };
 
@@ -131,7 +126,6 @@ std::uint32_t blend_levels(std::uint32_t a, std::uint32_t b, int f) {
     return out;
 }
 
-// u, v: texel coordinates of level 0; nu, nv: the normalized coordinates S/Q and T/Q (STQ) that the levels scale by their own size.
 std::uint32_t sample_mip(const Setup &s, float u, float v, float nu, float nv, float q) {
     const Pick p = pick_level(s, q);
     const auto at = [&](int n) {
@@ -211,7 +205,6 @@ std::uint32_t z_max(std::uint32_t psm) {
     }
 }
 
-// Returns what became of the pixel, for the pixel history.
 const char *shade(const Setup &s, int x, int y, const Attr &at) {
     if (x < s.scax0 || x > s.scax1 || y < s.scay0 || y > s.scay1) return "outside the scissor";
     if (s.scanmsk == 2 && !(y & 1)) return "scanmsk";
@@ -427,7 +420,7 @@ Setup make_setup(const State &st) {
     s.lodl = static_cast<int>(c.tex1 >> 19) & 3;
     s.lodk16 = static_cast<std::int32_t>(static_cast<std::uint32_t>(c.tex1 >> 32) << 20) >> 20;
     const bool min_linear = s.mmin == 1 || s.mmin >= 4;
-    static const bool off = std::getenv("PS2_MIPMAP") && std::getenv("PS2_MIPMAP")[0] == '0';  // as in gpu.cpp make_mip
+    static const bool off = std::getenv("PS2_MIPMAP") && std::getenv("PS2_MIPMAP")[0] == '0';
     s.mip = !off && (s.mmag != static_cast<int>(min_linear) || (s.mxl > 0 && s.mmin >= 2));
     mip_levels(c, s.lbp, s.lbw);
     s.wms = static_cast<int>(c.clamp) & 3;
@@ -465,10 +458,6 @@ Attr attr_of(const Setup &s, const Vertex &v) {
     return a;
 }
 
-// Colour, fog and depth are the first vertex's value plus the weighted differences to the others, so a value that is the
-// same at all three vertices (flat shading, one colour, no fog) comes out exactly, as on the GS. Summing a*wa + b*wb + c*wc
-// instead gives 254.99 for 255 now and then, which truncates to 254: God of War II counts its shadow volumes with +1 and -1
-// (0x01 and 0xFF) colours added into the green channel, and those slips left dots in every shadow.
 Attr lerp3(const Attr &a, const Attr &b, const Attr &c, float wa, float wb, float wc) {
     Attr r;
     r.r = a.r + (b.r - a.r) * wb + (c.r - a.r) * wc;
@@ -548,9 +537,6 @@ void sprite(const Setup &s, const Vertex *v) {
 }
 
 void line(const Setup &s, const Vertex *v) {
-    // A line whose two ends are the same point covers no pixel: the GS draws a line from its first pixel up to, but not including, its
-    // last (the loop below does the same), and here the first is the last. A report for Ace Combat 04 (no disc here, not checked) says
-    // it draws twenty such lines over its briefing's "NOW LOADING" screen, which came out as five white dots.
     if (v[0].x == v[1].x && v[0].y == v[1].y) return;
     const float x0 = (static_cast<float>(v[0].x) - static_cast<float>(s.ofx)) / 16.0f, y0 = (static_cast<float>(v[0].y) - static_cast<float>(s.ofy)) / 16.0f;
     const float x1 = (static_cast<float>(v[1].x) - static_cast<float>(s.ofx)) / 16.0f, y1 = (static_cast<float>(v[1].y) - static_cast<float>(s.ofy)) / 16.0f;

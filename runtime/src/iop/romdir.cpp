@@ -8,8 +8,8 @@ namespace ps2::iop::romdir {
 
 namespace {
 
-constexpr std::size_t kEntry = 16;        // one directory entry: name (10 bytes), extended-info size (u16), file size (u32)
-constexpr std::size_t kMaxFiles = 1024;   // a real image has about 20; more means we are reading something else
+constexpr std::size_t kEntry = 16;
+constexpr std::size_t kMaxFiles = 1024;
 
 std::uint32_t u32(const std::uint8_t *p) { return static_cast<std::uint32_t>(p[0] | p[1] << 8 | p[2] << 16 | static_cast<std::uint32_t>(p[3]) << 24); }
 
@@ -23,10 +23,6 @@ bool name_is(const std::uint8_t *entry, const char *name) {
 
 }
 
-// The layout follows ps2sdk's romimg tool and its rom0 reader (AFL-2.0): the directory is a list of 16-byte entries that starts with
-// RESET and ROMDIR and ends at an entry whose name is empty; the files' data lie one after the other from the start of the image, each
-// rounded up to 16 bytes, in directory order (so ROMDIR's own data is the directory). In a reboot image RESET is empty and the
-// directory sits at offset 0; in a console ROM it follows the boot code.
 Image parse(const std::uint8_t *data, std::size_t size) {
     Image out;
     if (!data || size < 2 * kEntry) {
@@ -79,7 +75,6 @@ Image parse(const std::uint8_t *data, std::size_t size) {
     for (const File &f : out.files) {
         if (f.name != "IOPBTCONF") continue;
         out.has_boot_list = true;
-        // One name per line; lines that start with '@' (a load address), '!' (a directive) or '#' (a comment) are not module names.
         std::string line;
         const auto take = [&] {
             const auto first = line.find_first_not_of(" \t\r");
@@ -103,8 +98,6 @@ Image parse(const std::uint8_t *data, std::size_t size) {
 }
 
 bool stood_in(const std::string &name) {
-    // Sony's IOP kernel and the system services our runtime implements natively (iop/libs.cpp, iop/io.cpp, iop/cdvd.cpp,
-    // iop/cdvdfsv.cpp, iop/sif.cpp: the FILEIO, LOADFILE, heap and CDVD servers). Every reboot image on our own discs holds only these.
     static const char *const kOurs[] = {
         "SYSMEM",  "LOADCORE", "EXCEPMAN", "INTRMANP", "INTRMANI", "SSBUSC",   "DMACMAN", "TIMEMANI", "TIMRMAN", "SYSCLIB",
         "HEAPLIB", "EECONF",   "THREADMAN", "THBASE",  "VBLANK",   "IOMAN",    "MODLOAD", "ROMDRV",   "STDIO",   "SIFMAN",
@@ -116,7 +109,6 @@ bool stood_in(const std::string &name) {
 std::string describe(const Image &image, const std::string &path) {
     std::string out;
     if (image.files.empty() || !image.ok) {
-        // An odd image: say so in one line; the files read before the problem are not listed, they could be anything.
         out = "[sif] the IOP image " + path + " could not be listed: " + (image.problem.empty() ? "unknown layout" : image.problem) + "\n";
         return out;
     }
@@ -147,7 +139,6 @@ std::string describe(const Image &image, const std::string &path) {
         else { list += '?'; rom_mark = true; }
     }
     out += "[sif]   its boot list (IOPBTCONF, " + std::to_string(image.boot.size()) + " names): " + (list.empty() ? "empty" : list);
-    // the marks: names we do not stand in for, which the console starts at the reboot and we do not
     if (in_image_mark && rom_mark) out += "  (not started by us; *: in the image, ?: from the console's ROM)";
     else if (in_image_mark) out += "  (not started by us; *: in the image)";
     else if (rom_mark) out += "  (not started by us; ?: from the console's ROM)";

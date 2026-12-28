@@ -74,27 +74,20 @@ bool frame_capture_requested(std::uint64_t frame) {
     return std::binary_search(g_options.frame_capture_frames.begin(), g_options.frame_capture_frames.end(), frame);
 }
 
-// What the game's controller port gets: the pad state of one port as the host tells it. The host (window thread) writes g_pad_in at any
-// time; the emulation takes it over once per frame (latch_pads), so a run is the same however the host's timing falls. The recording
-// (quick_keys.inc) notes what was taken over.
-constexpr int kPads = 4;  // the host's controllers; the second pair fills a multitap's slots when PS2_MULTITAP=1
+constexpr int kPads = 4;
 
 struct PadSample {
     std::uint16_t buttons = 0;
-    std::uint8_t axes[4] = {0x80, 0x80, 0x80, 0x80};  // right x, right y, left x, left y (as set_pad_axis numbers them)
-    std::uint8_t l2 = 0xFF, r2 = 0xFF;                // pressure of L2 and R2
+    std::uint8_t axes[4] = {0x80, 0x80, 0x80, 0x80};
+    std::uint8_t l2 = 0xFF, r2 = 0xFF;
     bool connected = false;
     bool operator==(const PadSample &o) const {
         return buttons == o.buttons && std::memcmp(axes, o.axes, 4) == 0 && l2 == o.l2 && r2 == o.r2 && connected == o.connected;
     }
 };
 
-// the quick keys F5, F8 and F9 (quick_keys.inc, further down in this file)
 namespace quick {
-// Called by vblank with the pad state the host asked for; a recording notes it, a replay replaces it by the recorded one. `apply` is the
-// set of ports (bit 0 = port 1) that must be given to the game: the ones the host changed, and all of them at the first frame.
 void pads_hook(PadSample (&pads)[kPads], unsigned &apply);
-// every frame: the checkpoints of a recording or a replay
 void frame_check();
 bool vblank_tick();
 void service();
@@ -115,14 +108,10 @@ struct Event {
 
 std::uint64_t g_base = 0;
 std::int64_t g_given = 0;
-std::uint64_t g_slices = 0;  // slices begun (slice_number)
-// The EE's speed against the console's clock, in percent (PS2_EE_SPEED, 50 to 400; 100 = the console). The budget counts
-// guest cycles; now() moves on by (cycles given - budget left) * 100 / speed, so at 200 the EE does twice the work per
-// vblank (a game that drops frames because its frame takes longer than the console allows, e.g. a 60 fps patch, keeps up).
-// Everything else (vblank, timers, DMA, IOP, sound) keeps the console's timing. 100 is the console exactly.
+std::uint64_t g_slices = 0;
 std::int64_t g_ee_speed = 100;
 std::vector<Event> g_events;
-std::atomic<bool> g_halted{false};  // set by the window thread when it is closed, read by the emulation thread (and the vector unit loops)
+std::atomic<bool> g_halted{false};
 std::string g_halt_reason;
 std::uint64_t g_frames = 0;
 bool g_rollback_replay = false;
@@ -131,7 +120,7 @@ bool g_rollback_changed = false;
 bool g_rollback_lockstep = false;
 std::uint64_t g_iop_synced = 0;
 bool g_state_request = false;
-bool g_file_state_request = false;  // the request is for --save-state, not (only) for a key
+bool g_file_state_request = false;
 bool g_resumed = false;
 bool g_preempting = false;
 bool g_prediction_done = false;
@@ -166,7 +155,7 @@ void run_due_events() {
         if (it == g_events.end() || it->at > t) return;
         auto action = std::move(it->action);
         g_events.erase(it);
-        ++hw::g_span_seq;  // the action may write to main memory
+        ++hw::g_span_seq;
         action();
         if (g_prediction_done || g_rollback_yield) return;
     }
@@ -180,15 +169,10 @@ void refill(Cpu &c) {
     set_budget(c, slice);
 }
 
-// The EE cycles from the start of field `field` (the count of V-blanks before it) to the next V-blank. PAL is 50 fields a second;
-// every other mode (NTSC, the progressive and HD ones) is 60000/1001, 59.94, as on the console: a field is kEeClock * 1001 / 60000 =
-// 4,920,115.2 cycles, and the fifth left over is carried, so every fifth field is a cycle longer and five fields are exactly
-// 24,600,576 cycles. At 60 the pictures ran 0.1 % ahead of the sound the SPU2 makes at 48000 Hz of IOP time, and a film whose
-// pictures a game counts in fields drifted against its own sound stream by about a millisecond a second.
 std::uint64_t frame_cycles(std::uint64_t field) {
     if (g_options.pal) return kEeClock / 50u;
     constexpr std::uint64_t num = kEeClock * 1001u, den = 60000u;
-    const std::uint64_t phase = field % 5u;  // num * 5 / den is whole, so the pattern repeats every five fields
+    const std::uint64_t phase = field % 5u;
     return (phase + 1u) * num / den - phase * num / den;
 }
 
@@ -209,7 +193,6 @@ void dump_frame() {
 }
 
 void apply_presses() {
-    // Once the last press is over the pad is left alone, so the web page's live input works after a scripted start.
     std::uint64_t last = 0;
     for (const Press &p : g_options.presses) last = std::max<std::uint64_t>(last, p.frame + p.frames);
     if (!g_options.presses.empty() && g_frames <= last) {
@@ -218,21 +201,20 @@ void apply_presses() {
         bool scripted[kPads] = {};
         for (const Press &p : g_options.presses) {
             if (p.pad < 0 || p.pad >= kPads) continue;
-            scripted[p.pad] = true;  // the pad is released between its presses too, not left holding the last one
+            scripted[p.pad] = true;
             if (g_frames < p.frame || g_frames >= p.frame + p.frames) continue;
             masks[p.pad] |= p.buttons;
             sticks[p.pad] |= p.stick;
         }
         for (int pad = 0; pad < kPads; ++pad) {
             if (!scripted[pad]) continue;
-            set_pad_connected(pad, true);  // a pad a script presses is plugged in for the whole run
+            set_pad_connected(pad, true);
             set_pad_buttons(masks[pad], pad);
             set_pad_axis(2, (sticks[pad] & 4u) ? 0x00 : (sticks[pad] & 8u) ? 0xFF : 0x80, pad);
             set_pad_axis(3, (sticks[pad] & 1u) ? 0x00 : (sticks[pad] & 2u) ? 0xFF : 0x80, pad);
         }
     }
     if (!g_options.axis_presses.empty()) {
-        // Outside a hold the stick rests; within one it takes the given tilt.
         std::uint8_t axes[4] = {0x80, 0x80, 0x80, 0x80};
         for (const AxisPress &p : g_options.axis_presses)
             if (g_frames >= p.frame && g_frames < p.frame + p.frames) axes[p.axis] = p.value;
@@ -242,11 +224,11 @@ void apply_presses() {
 
 std::mutex g_pad_lock;
 PadSample g_pad_in[kPads];
-unsigned g_pad_dirty = 0;  // ports whose state the host changed since the last frame
+unsigned g_pad_dirty = 0;
 
 void pad_init() {
     static const bool once = [] {
-        g_pad_in[0].connected = true;  // port 1 is plugged in from the start (g_plugged in sio2.cpp), the other pad slots are not
+        g_pad_in[0].connected = true;
         return true;
     }();
     (void)once;
@@ -300,15 +282,12 @@ void apply_netplay_pads(const NetplayPad &local, const NetplayPad &remote) {
     apply(remote_slot, remote);
 }
 
-// PS2_TIME=<from>[,<count>] (count 500 if not given): the wall time per frame of frames <from> to <from>+<count>, as one [time] line.
-// The frame numbers are those of --press and PS2_TRACE_DRAWS, which go on after --load-state; a <from> below the run's first frame
-// counts from that frame instead, so PS2_TIME=1 means "from the start of this run" with a state as without (issue #122).
 void time_frames() {
-    static const char *spec = std::getenv("PS2_TIME");  // read on the first frame, after switches.txt is applied
+    static const char *spec = std::getenv("PS2_TIME");
     if (!spec) return;
     static const std::uint64_t asked = std::strtoull(spec, nullptr, 10);
-    static const std::uint64_t first = g_frames;  // the frame of the first call: 1 on a run from the start, the state's frame + 1 after --load-state
-    static const std::uint64_t from = asked < first ? first + (asked ? asked - 1 : 0) : asked;  // 0 and 1 both: the first frame
+    static const std::uint64_t first = g_frames;
+    static const std::uint64_t from = asked < first ? first + (asked ? asked - 1 : 0) : asked;
     static const std::uint64_t count = std::strchr(spec, ',') ? std::strtoull(std::strchr(spec, ',') + 1, nullptr, 10) : 500;
     static const bool said = [] {
         std::fprintf(stderr, "[time] window frames %llu-%llu (PS2_TIME=%s, this run's first frame %llu)\n", static_cast<unsigned long long>(from),
@@ -327,7 +306,6 @@ void time_frames() {
     }
 }
 
-// A program the boot program started (LoadExecPS2, ExecPS2) runs: the boot program's translation is off.
 bool g_other_program = false;
 void program_after_load();
 
@@ -349,10 +327,8 @@ std::uint64_t read_patch_word(std::uint32_t address, std::uint8_t bytes) {
     }
 }
 
-// The widescreen switch (Options::wide_patches). The window thread only sets the request; the emulation thread takes it in
-// apply_patches, so the picture's stretch and the game's words change between the same two frames.
-std::atomic<int> g_wide_request{-1};             // -1 nothing asked, 0 off, 1 on
-std::vector<std::uint64_t> g_wide_original;      // per line of wide_patches: the word at boot, before any patch
+std::atomic<int> g_wide_request{-1};
+std::vector<std::uint64_t> g_wide_original;
 
 void apply_patches(bool boot) {
     const int wide = snapshot::speculating() ? -1 : g_wide_request.exchange(-1);
@@ -360,7 +336,7 @@ void apply_patches(bool boot) {
         g_options.widescreen = wide != 0;
         std::fprintf(stderr, "[wide] frame %llu: widescreen %s\n", static_cast<unsigned long long>(g_frames), wide ? "on" : "off");
     }
-    if (g_other_program) return;   // the patches are for the boot program's memory
+    if (g_other_program) return;
     if (boot && g_wide_original.size() != g_options.wide_patches.size()) {
         g_wide_original.clear();
         for (const Patch &p : g_options.wide_patches) g_wide_original.push_back(read_patch_word(p.address, p.bytes));
@@ -369,7 +345,6 @@ void apply_patches(bool boot) {
         if (boot ? p.place == 1 : p.place == 0) continue;
         write_patch_word(p.address, p.bytes, p.value);
     }
-    // after the plain patches, so a widescreen word wins over a plain patch of the same word (an old patches.txt with the 16:9 line)
     if (g_wide_original.size() == g_options.wide_patches.size())
         for (std::size_t i = 0; i < g_options.wide_patches.size(); ++i) {
             const Patch &p = g_options.wide_patches[i];
@@ -377,11 +352,9 @@ void apply_patches(bool boot) {
         }
 }
 
-// PS2_TRACK=address,length (hex, bytes of main memory): at every frame print the words of that range that changed since the
-// last frame ("[track] frame N addr value"), the first frame prints them all. For finding what a game keeps in a state variable.
 void track_words() {
     static const char *spec = std::getenv("PS2_TRACK");
-    static const bool small_only = std::getenv("PS2_TRACK_SMALL") != nullptr;  // only changes between two values below 256 (state numbers, flags)
+    static const bool small_only = std::getenv("PS2_TRACK_SMALL") != nullptr;
     static std::uint32_t base = 0, len = 0;
     static std::vector<std::uint32_t> last;
     static bool first = true;
@@ -402,7 +375,6 @@ void track_words() {
     }
 }
 
-// PS2_IOP_LOAD=1: every 100 frames, the real time per frame the emulation thread spent on the IOP side (see load_stats.hpp)
 void report_load() {
     if (!cost::on() || g_frames % 100 != 0) return;
     static std::uint64_t last_ns[cost::kParts] = {}, last_count[cost::kParts] = {}, last_cycles = 0, last_bytes = 0, last_frame = 0;
@@ -440,8 +412,6 @@ void vblank() {
     ++g_frames;
     if (g_options.netplay_frame) g_rollback_yield = true;
     if (snapshot::speculating()) {
-        // Continue with the pads latched on the real frame. Never consume a
-        // future replay input, poll the window, flush a card or tick a recorder.
         apply_patches(false);
         path1_vblank_fence();
         if (g_frames == g_prediction_target) {
@@ -465,8 +435,6 @@ void vblank() {
         if (!g_rollback_replay) {
             g_rollback_changed |= rollback_from < g_frames;
             if (g_rollback_lockstep) {
-                // We cannot undo this turn. Wait here, then latch the actual
-                // sample without polling the local controller a second time.
                 bool changed = false;
                 if (!g_options.netplay_confirm(g_frames, g_frames, changed) ||
                     !g_options.netplay_frame(g_frames, true, local, remote, rollback_from)) {
@@ -477,9 +445,6 @@ void vblank() {
         }
         apply_netplay_pads(local, remote);
     }
-    // Offline EE cache preparation: capture only explicitly requested frames.
-    // Disabled for normal runs; the filenames retain the frame and address so
-    // a headless preparer can associate each image with the scripted input.
     static const auto aot_capture = [] {
         struct Config {
             std::string dir;
@@ -572,7 +537,7 @@ void vblank() {
     }
     apply_patches(false);
     track_words();
-    ee::live::frame_tick();   // code windows that settled are translated in the background, finished libraries come in here (docs/gvz.md)
+    ee::live::frame_tick();
     path1_vblank_fence();
     if (g_options.run_ahead && !g_halted && !g_options.netplay_frame) predict();
     if (g_options.on_vblank && !g_rollback_replay) g_options.on_vblank();
@@ -585,13 +550,12 @@ void vblank() {
     if (!g_options.netplay_frame && g_options.max_frames && g_frames >= g_options.max_frames) halt("frame limit reached");
     if (!g_options.netplay_frame) {
         if (g_options.save_state_frame && g_frames == g_options.save_state_frame) g_state_request = g_file_state_request = true;
-        if (quick::vblank_tick()) g_state_request = true;  // F5, F8 or F9 was pressed: served at the same safe point
+        if (quick::vblank_tick()) g_state_request = true;
     }
     schedule(hw::kEventVblank, now() + frame_cycles(g_frames), vblank);
 }
 
 void idle(Cpu &c) {
-    // A game that waits for a SIGNAL or FINISH interrupt from PATH1 gets it here (gif.hpp): then its handler runs before the clock moves on
     if (gif::path1_live() && gs::path1_may_interrupt() && gif::deliver_path1_live()) return;
     std::uint64_t next = next_event_time();
     if (next == UINT64_MAX && iop::idle()) {
@@ -601,9 +565,6 @@ void idle(Cpu &c) {
     const std::uint64_t start = now();
     next = std::min(next, start + kEeClock / 2000);
     std::uint64_t target = std::max(start, next);
-    // Stop advancing the IOP as soon as it raises a new EE interrupt (e.g. SIF0 RPC_END)
-    // so an idle EE wakes immediately instead of letting the IOP run for the rest of the
-    // 500 us idle quantum and queue follow-up commands behind RPC_END (issue #332).
     if (target > g_iop_synced) {
         const fp::HostFloats host;
         const cost::Timer whole(cost::kSync);
@@ -651,14 +612,13 @@ std::uint64_t rtc_seconds() {
     return static_cast<std::uint64_t>(std::time(nullptr));
 }
 
-// A line: 625 lines in two PAL fields, 525 in two NTSC ones (15,734 lines a second, the field rate above times 262.5)
 std::uint64_t hblank_cycles() { return g_options.pal ? kEeClock * 2u / (50u * 625u) : kEeClock * 1001u * 2u / (60000u * 525u); }
 
 void set_budget(Cpu &c, std::int64_t cycles) {
     ++g_slices;
     g_base = now();
     g_given = cycles * g_ee_speed / 100;
-    if (cycles > 0 && g_given < 1) g_given = 1;  // below 100 % a slice of one cycle must still run something
+    if (cycles > 0 && g_given < 1) g_given = 1;
     c.budget = static_cast<std::int32_t>(g_given);
 }
 
@@ -676,7 +636,7 @@ std::uint64_t scheduled_at(int event) {
 }
 
 bool preempt(Cpu &c) {
-    const fp::HostFloats host;  // (ps2/fpu.hpp)
+    const fp::HostFloats host;
     const bool outer = g_preempting;
     g_preempting = true;
     run_due_events();
@@ -698,7 +658,7 @@ void halt(const std::string &reason) {
 
 bool halted() { return g_halted || (snapshot::speculating() && g_prediction_done); }
 namespace vu {
-const std::atomic<bool> *g_stop = &g_halted;  // compiled VU1 loops read the flag itself (vu_ops.hpp)
+const std::atomic<bool> *g_stop = &g_halted;
 }
 const std::string &halt_reason() { return g_halt_reason; }
 
@@ -737,16 +697,14 @@ std::function<void()> event_action(int id, std::uint64_t at) {
     return hw::event_action(id, at);
 }
 
-std::atomic<std::uint32_t> g_vu_fence{0};  // fences the vector thread has passed (counted here in its place without it)
-std::uint32_t g_fences_posted = 0;         // the emulation thread's: fences it has posted (or counted)
+std::atomic<std::uint32_t> g_vu_fence{0};
+std::uint32_t g_fences_posted = 0;
 
 void wait_vu_fence(std::uint32_t fence) {
     for (std::uint32_t passed = g_vu_fence.load(); static_cast<std::int32_t>(passed - fence) < 0; passed = g_vu_fence.load())
         gs::queue::wait(g_vu_fence, passed);
 }
 
-// A fence behind everything sent to the vector thread so far; returns its number. Without the thread VU1 runs here and has passed it
-// at once. The thread that runs VU1 counts it for PATH1 too (gif::path1_fence).
 std::uint32_t post_fence() {
     const std::uint32_t fence = ++g_fences_posted;
     if (gs::queue::vu_active()) {
@@ -760,17 +718,11 @@ std::uint32_t post_fence() {
 
 void sync_vu_thread() {
     if (!gs::queue::vu_active()) return;
-    const std::uint32_t fence = post_fence();  // its own fence: the vblank's (below) may still be on the way
-    gs::queue::vu().show();                    // in the middle of a DMA chain the fence and what is before it are in a held batch (vif::Batch)
+    const std::uint32_t fence = post_fence();
+    gs::queue::vu().show();
     wait_vu_fence(fence);
 }
 
-// PATH1's SIGNAL, FINISH and LABEL at a vblank (gif.hpp): a fence closes what was sent before it, and what the fence of two vblanks ago
-// closed is handed on. post_present (on_vblank) returns only once the drawing thread has shown all but the last two pictures, so the
-// vector thread, which hands the drawing thread its pictures, has passed the fence posted just before the picture of two vblanks ago: the
-// wait below only matters without a drawing thread to pace it (tests), where it costs nothing to speak of. The fence of the vblank before
-// is not that far yet: handing on what it closed waited for the vector thread at one vblank in six in Silent Hill 2.
-// [0] two vblanks ago, [1] the last vblank, [2] this one.
 std::uint32_t g_path1_fences[3] = {0, 0, 0};
 
 void path1_vblank_fence() {
@@ -785,7 +737,7 @@ void path1_vblank_hand_on() {
     gif::deliver_path1_before(g_path1_fences[0]);
 }
 
-} // namespace
+}
 
 void machine_state(state::Stream &s) {
     if (s.loading() && !s.transient()) snapshot::discard();
@@ -795,19 +747,7 @@ void machine_state(state::Stream &s) {
     std::uint32_t version = kStateVersion;
     s.pod(version);
     if (std::memcmp(magic, kStateMagic, sizeof magic) != 0) throw std::runtime_error("not a state file");
-    // A state has no room for PATH1 SIGNAL, FINISH and LABEL writes not yet handed on (gif.hpp): a save hands them on first, before anything
-    // is written, and a load forgets those of the run it leaves (after the vector thread below has finished its old work).
     if (s.saving() && !s.transient()) gif::save_path1();
-    // Our version 4 differs from upstream's 4 (Cpu and thread layouts); 5 adds upstream's waiting HLE RPC replies; 6 adds the disc stream
-    // of the IOP (sceCdSt*, where it is and whether it runs), so a state saved while a film or a music stream plays goes on streaming;
-    // 7 adds the SIF RPC endpoints kept per server (guest servers, their order) and the IOP-to-EE request packet ring (SIF RPC rework, PR #27);
-    // 8 adds the IOP's low-level hardware timers (AllocHardTimer, SetTimerCompare, SetTimerMode) that raise an interrupt;
-    // 9 adds the count of GS FINISH events that wait until the game has cleared CSR.FINISH;
-    // 10 adds the picture pace's last picture and a hold that is due (kernel.cpp, ps2/pace.hpp).
-    // 11 preserves a VU0 program waiting for a VI write from the EE.
-    // 12 adds the four host pads and the selected slot of the multitap (sio2.cpp); an older state has two pads and no slot.
-    // 13 adds the HLE RPC calls that wait for their server's IOP thread (sif.cpp, g_hle_waiting); an older state has none.
-    // 14 saves controller pressure values, which rollback restores with the rest of SIO2 state.
     if (version != kStateVersion && !(s.loading() && (version >= 4 && version < kStateVersion))) throw std::runtime_error("state file from another version");
     s.set_version(version);
     s.tag("ee");
@@ -822,9 +762,8 @@ void machine_state(state::Stream &s) {
     s.pod(g_iop_synced);
     const bool forced_rate = g_options.rate_forced, forced_pal = g_options.pal;
     s.pod(g_options.pal);
-    if (forced_rate) g_options.pal = forced_pal;  // --pal / --ntsc win over the state (a 50 Hz disc can be run at 60 Hz to see what a 60 Hz one asks)
+    if (forced_rate) g_options.pal = forced_pal;
     if (s.transient()) {
-        // In-process events may carry closures that have no file-state id.
         static std::vector<Event> saved;
         if (s.saving()) saved = g_events;
         else g_events.swap(saved);
@@ -882,7 +821,6 @@ bool save_state(const std::string &path) {
     try {
         state::Writer w;
         machine_state(w);
-        // temp file + rename: a crash, a kill or a full disk during the write keeps the state that was there before
         std::string why;
         if (!os::replace_file(path, w.out.data(), w.out.size(), &why)) throw std::runtime_error(why);
         std::fprintf(stderr, "[state] saved frame %llu to %s (%zu KB)\n", static_cast<unsigned long long>(g_frames), path.c_str(), w.out.size() >> 10);
@@ -898,11 +836,7 @@ bool load_state(const std::uint8_t *data, std::size_t size) {
         state::Reader r(data, size);
         machine_state(r);
         program_after_load();
-        // The state's memory may come from a build with other patches (a cave's data words, a table): put the patches that hold
-        // every frame back now, before the first frame runs, not at its end.
         apply_patches(false);
-        // The memory was set from the state before the patches went back, and the program's units were looked at then (machine_state):
-        // a state from a build with other code patches had other words at the units' sample points, and those units stayed off.
         check_program_units();
         g_resumed = true;
         std::fprintf(stderr, "[state] loaded frame %llu\n", static_cast<unsigned long long>(g_frames));
@@ -921,7 +855,7 @@ bool load_state(const std::string &path) {
     }
     const std::vector<std::uint8_t> data{std::istreambuf_iterator<char>(in), {}};
     if (!load_state(data.data(), data.size())) return false;
-    quick::card_note(os::path(path));  // a state made by a quick key has a copy of its memory card beside it; says so if the card differs
+    quick::card_note(os::path(path));
     return true;
 }
 
@@ -959,15 +893,14 @@ bool load_elf(const std::string &path, std::uint32_t &entry) {
 
 namespace {
 
-// What is known of the program the console booted (the first load_elf), to tell it from a program it starts later.
 struct BootProgram {
     bool known = false;
-    std::uint64_t hash = 0;   // of the whole file
+    std::uint64_t hash = 0;
     struct Code {
         std::uint32_t address, size;
-        std::uint64_t hash;   // of the segment's file contents
+        std::uint64_t hash;
     };
-    std::vector<Code> code;   // its executable segments in main memory
+    std::vector<Code> code;
 };
 BootProgram g_boot_program;
 
@@ -1001,22 +934,14 @@ bool load_elf(std::span<const std::uint8_t> data, std::uint32_t &entry) {
     if (boot_program) note_boot_program(data);
     entry = u32(24);
     const std::uint32_t phoff = u32(28);
-    // The zero fill of every segment comes first and the file contents after it, so a later segment's zero fill (Tekken 5's
-    // overlay area is a 24 MiB segment with no file contents that lies over its own loader code) never wipes the contents of an
-    // earlier one. Memory is zero at power-on, so this is what a loader that only copies the file contents gives.
     for (const bool copy : {false, true}) {
         for (std::uint32_t i = 0; i < u16(44); ++i) {
             const std::uint64_t ph = phoff + std::uint64_t{i} * u16(42);
-            // The ELF comes from the disc: a program header past the end of the file, or a segment whose sums wrap round 4 GiB,
-            // would read past the file or write past the 32 MiB of memory. ELF spec: p_offset + p_filesz lies inside the file and
-            // the segment (p_vaddr up to p_memsz, and the p_filesz bytes copied) inside memory.
             if (ph > data.size() || data.size() - ph < 24) {
                 std::fprintf(stderr, "[elf] damaged ELF: program header %u lies past the end of the file\n", i);
                 return false;
             }
             if (u32(ph) != 1) continue;
-            // A segment placed in the scratchpad (0x70000000..0x70003FFF) loads there instead of into main memory
-            // (follows upstream 8ebb09b); the same checks apply, against the 16 KiB.
             if (const std::uint32_t at = u32(ph + 8); (at >> 14) == (kScratchpadBase >> 14)) {
                 const std::uint32_t offset = u32(ph + 4), filesz = u32(ph + 16), memsz = u32(ph + 20);
                 const std::uint32_t start = at & (kScratchpadSize - 1);
@@ -1029,9 +954,6 @@ bool load_elf(std::span<const std::uint8_t> data, std::uint32_t &entry) {
                 continue;
             }
             const std::uint32_t offset = u32(ph + 4), vaddr = physical(u32(ph + 8)), filesz = u32(ph + 16), memsz = u32(ph + 20);
-            // A segment with no file contents that starts wholly outside main memory has nothing to load and nothing to clear
-            // (Pro Evolution Soccer's boot ELFs end with an empty 0x800 byte entry at 0x03000000 or 0x04000000): it is left out,
-            // before any write. One that has contents, or one that starts inside memory and runs past its end, stays refused.
             if (filesz == 0 && vaddr >= kRamSize) {
                 if (!copy) std::fprintf(stderr, "[elf] segment %u (empty, %u bytes at 0x%08X) lies outside main memory: ignored\n", i, memsz, vaddr);
                 continue;
@@ -1053,7 +975,7 @@ bool load_elf(std::span<const std::uint8_t> data, std::uint32_t &entry) {
 }
 
 void sync_iop() {
-    const fp::HostFloats host;  // (ps2/fpu.hpp)
+    const fp::HostFloats host;
     const cost::Timer whole(cost::kSync);
     const std::uint64_t t = now();
     if (t > g_iop_synced) {
@@ -1064,16 +986,11 @@ void sync_iop() {
     sif::pump();
 }
 
-// Before the EE reads main memory through an uncached mirror (memory.cpp, load_fast). Bringing the IOP up to date costs a call
-// into its interpreter, and a film player reads through the mirrors thousands of times a frame, so nothing is done while the
-// IOP is at most kReadLag EE cycles (32 of its own) behind: no two writes of its code can be told apart at that distance.
 void sync_iop_for_read() {
     constexpr std::uint64_t kReadLag = 256;
     if (now() > g_iop_synced + kReadLag) sync_iop();
 }
 
-// The slice in hand was cut to the event that was next when it began. An event the program itself causes in the middle of it is seen
-// at its end, up to kMaxSlice cycles late, unless the slice is cut again. A slice that ends sooner stays as it is.
 void cut_slice(std::int64_t cycles) {
     if (g_cpu.budget > cycles * g_ee_speed / 100) set_budget(g_cpu, cycles);
 }
@@ -1093,8 +1010,6 @@ static void setup_ee_speed() {
     std::fprintf(stderr, "[ee] speed %ld %% of the console's clock (PS2_EE_SPEED)\n", v);
 }
 
-// The picture pace (ps2/pace.hpp): PS2_PACE (a window run sets it from the game's keys.ini, PS2_PACE_FROM names the
-// file) wins over the built-in list of serials. A replay takes it from the recording instead (quick_keys.inc).
 static void setup_pace() {
     const std::string serial = pace::serial_of(g_options.program_path);
     if (const std::string setting = os::env("PS2_PACE"); !setting.empty()) {
@@ -1112,27 +1027,12 @@ static void setup_pace() {
     kernel::pace_setup({1}, "");
 }
 
-// ---------------------------------------------------------------------------------------------------------------------
-// Another program: LoadExecPS2 and ExecPS2 (EE system calls 0x06 and 0x07).
-//
-// On the console both end the running program: the kernel stops every thread and forgets its semaphores, handlers and alarms, and
-// starts the new program's main thread with the arguments. LoadExecPS2 also clears user memory and loads the ELF from the disc (that is
-// why ps2sdk's wrapper copies the file name and the arguments into kernel memory first, ee/kernel/src/exit.c, AFL-2.0). The IOP keeps
-// running as it is here, as it does when a game reboots it with an IOPRP image (iop/sif.cpp); the new program's start-up reboots it
-// and loads its modules again.
-//
-// The build's units serve the boot program's addresses without looking at memory, so they are switched off while another program runs
-// (set_program_units): its code is served by the build's module for it (port.sh translates a program the exploring runs saw started,
-// scripts/port.sh, recomp/main.cpp --programs), translated live (ee_live.cpp) or interpreted. Which program runs is part of a save state
-// without a new field: the argument list of a program another one started sits at kExecArgv, the boot program's at kBootArgv.
-
 namespace {
 
 constexpr std::uint32_t kBootArgv = 0x00000800u;
 constexpr std::uint32_t kExecArgv = 0x00002000u;
-constexpr std::uint32_t kUserMemory = 0x00080000u;   // below it: the kernel's own memory, which LoadExecPS2 keeps
+constexpr std::uint32_t kUserMemory = 0x00080000u;
 
-// The arguments as boot() lays them out: the pointers, a null, then the strings. Returns argc.
 std::uint32_t write_args(std::uint32_t argv, const std::vector<std::string> &args) {
     std::uint32_t payload = argv + 4u * static_cast<std::uint32_t>(args.size() + 1);
     for (std::size_t i = 0; i < args.size(); ++i) {
@@ -1149,8 +1049,6 @@ std::string upper_text(std::string s) {
     return s;
 }
 
-// The name the build gives a program on the disc (scripts/port.sh, recomp/main.cpp --programs): prog_ and the file name, every
-// character that is not a letter or digit made '_' ("cdrom0:\DATA\MAIN.ELF;1" is prog_MAIN_ELF).
 std::string program_module_name(const std::string &path) {
     std::string name = path.substr(path.find_last_of(":\\/") + 1);
     name = upper_text(name.substr(0, name.find(';')));
@@ -1159,7 +1057,6 @@ std::string program_module_name(const std::string &path) {
     return "prog_" + name;
 }
 
-// A file of the disc (cdrom0:\...), whole. False with why set when it is not there or is no program.
 bool read_disc_program(const std::string &path, std::vector<std::uint8_t> &bytes, std::string &why) {
     const auto colon = path.find(':');
     const std::string device = colon == std::string::npos ? std::string() : upper_text(path.substr(0, colon));
@@ -1194,8 +1091,6 @@ bool read_disc_program(const std::string &path, std::vector<std::uint8_t> &bytes
     return true;
 }
 
-// A copy of a started program in the game folder's programs\ (made when there is a game folder), so that the next port.sh build
-// translates it ahead of time like the code windows the runner saves into overlays\ (ee_live.cpp). Game data: the folder stays local.
 void keep_program_copy(const std::string &module, const std::string &path, const std::vector<std::uint8_t> &bytes) {
     if (g_options.game_dir.empty()) return;
     std::error_code error;
@@ -1208,7 +1103,6 @@ void keep_program_copy(const std::string &module, const std::string &path, const
     std::fprintf(stderr, "[exec] kept a copy of %s in %s for the next build (%s)\n", path.c_str(), os::utf8(dir).c_str(), module.c_str());
 }
 
-// Is the boot program's code what memory holds now, word for word? (ExecPS2 of code already in memory: the boot program itself, or not.)
 bool boot_code_in_memory() {
     if (!g_boot_program.known || g_boot_program.code.empty()) return false;
     for (const BootProgram::Code &c : g_boot_program.code)
@@ -1221,8 +1115,6 @@ bool inside_boot_code(std::uint32_t pc) {
     return std::any_of(g_boot_program.code.begin(), g_boot_program.code.end(), [&](const BootProgram::Code &c) { return pc - c.address < c.size; });
 }
 
-// Which program's translation serves from now on: the boot program's (its units), or another's (ee_live is told its ELF, empty when
-// only memory knows it, and the build's module name for it).
 void switch_program(bool boot_itself, std::span<const std::uint8_t> elf, const std::string &module) {
     set_program_units(boot_itself);
     invalidate_window_instances();
@@ -1232,7 +1124,7 @@ void switch_program(bool boot_itself, std::span<const std::uint8_t> elf, const s
 }
 
 void start_program(Cpu &c, std::uint32_t entry, std::uint32_t gp, const std::vector<std::string> &args, bool boot_itself) {
-    const std::int32_t budget = c.budget;   // the time of this slice goes on (now() counts from it)
+    const std::int32_t budget = c.budget;
     const std::uint64_t pcr_at = c.pcr_at;
     kernel::reset();
     const std::uint32_t argv = boot_itself ? kBootArgv : kExecArgv;
@@ -1241,10 +1133,10 @@ void start_program(Cpu &c, std::uint32_t entry, std::uint32_t gp, const std::vec
     if (&c != &g_cpu) c = g_cpu;
     c.budget = budget;
     c.pcr_at = pcr_at;
-    c.pc = entry | kUnwind;   // the old program's code returns to the main loop, which runs the new one from its entry
+    c.pc = entry | kUnwind;
 }
 
-}  // namespace
+}
 
 bool exec_file(Cpu &c, const std::string &path, const std::vector<std::string> &args, std::string &why) {
     if (snapshot::speculating()) {
@@ -1280,7 +1172,6 @@ void exec_entry(Cpu &c, std::uint32_t entry, std::uint32_t gp, const std::vector
     std::fprintf(stderr, "[exec] ExecPS2 starts the code at 0x%08X (gp 0x%08X, %zu arguments)%s\n", entry, gp, args.size(),
                  boot_itself ? ": the boot program itself" : ": the boot program's translation is off");
     start_program(c, entry, gp, args, boot_itself);
-    // The argument list a loader passes usually names the program it loaded; a disc path gives the live translation its segments.
     std::vector<std::uint8_t> bytes;
     std::string why;
     if (!boot_itself && !args.empty() && read_disc_program(args[0], bytes, why)) switch_program(false, bytes, program_module_name(args[0]));
@@ -1289,10 +1180,9 @@ void exec_entry(Cpu &c, std::uint32_t entry, std::uint32_t gp, const std::vector
 
 namespace {
 
-// After a save state is loaded: the program it was saved in decides which translation serves (the address of its argument list).
 void program_after_load() {
     const bool other = kernel::boot_argv() == kExecArgv;
-    if (!other && !g_other_program) return;   // the boot program, as before: nothing to do
+    if (!other && !g_other_program) return;
     if (!other) {
         switch_program(true, {}, std::string());
         std::fprintf(stderr, "[exec] the state was saved in the boot program: its translation is on again\n");
@@ -1311,7 +1201,7 @@ void program_after_load() {
     std::fprintf(stderr, "[exec] the state was saved in a program the boot program started (%s): the boot program's translation is off\n", path.empty() ? "code in memory" : path.c_str());
 }
 
-}  // namespace
+}
 
 void boot(std::uint32_t entry, const std::vector<std::string> &args) {
     init_watch();
@@ -1345,14 +1235,6 @@ void boot(std::uint32_t entry, const std::vector<std::string> &args) {
     schedule(hw::kEventVblank, frame_cycles(g_frames), vblank);
 }
 
-// ---------------------------------------------------------------------------------------------------------------------
-// Where the three threads run (Windows). The laptop has 2 fast cores (4 logical processors, 0 to 3) and 8 small ones; the
-// switches below are for trying placements without a new build, and PS2_CORES=1 shows where each thread really ran.
-//   PS2_QOS=1          the runner opts out of Windows' power throttling (EcoQoS) for the process and for each of its three threads
-//   PS2_IDEAL=a,b,c    ideal logical processor of the emulation, vector-unit and window threads ('-' leaves one alone)
-//   PS2_AFFINITY=a,b,c hex masks of the logical processors each of the same three threads may use ('-' leaves one alone)
-//   PS2_PRIO=a,b,c     thread priority (-2 to 2) of the same three
-//   PS2_CORES=1        every 3 s: on which logical processors each thread was, from samples taken once per frame or work item
 #ifdef _WIN32
 extern "C" {
 void *__stdcall GetCurrentThread(void);
@@ -1396,10 +1278,10 @@ void thread_tune(Who who) {
         unsigned long version, control, state;
     };
     if (!os::env("PS2_QOS").empty()) {
-        Throttling t{1, 1, 0};  // control EXECUTION_SPEED, state 0: never throttle
-        static const bool process = SetProcessInformation(GetCurrentProcess(), 4, &t, sizeof t) != 0;  // ProcessPowerThrottling
+        Throttling t{1, 1, 0};
+        static const bool process = SetProcessInformation(GetCurrentProcess(), 4, &t, sizeof t) != 0;
         (void)process;
-        SetThreadInformation(GetCurrentThread(), 4, &t, sizeof t);  // ThreadPowerThrottling
+        SetThreadInformation(GetCurrentThread(), 4, &t, sizeof t);
     }
     const std::string ideal = tune_item("PS2_IDEAL", static_cast<int>(who));
     if (!ideal.empty() && ideal != "-") SetThreadIdealProcessor(GetCurrentThread(), static_cast<unsigned long>(std::atoi(ideal.c_str())));
@@ -1412,7 +1294,6 @@ void thread_tune(Who who) {
 #endif
 }
 
-// Called once per frame (emulation thread), per work item (vector-unit thread) or per loop (window thread); cheap.
 void core_sample(Who who) {
 #ifdef _WIN32
     static const bool on = !os::env("PS2_CORES").empty();
@@ -1440,7 +1321,6 @@ void core_sample(Who who) {
 #endif
 }
 
-// One scheduler turn. Both timelines run the same EE, interrupts and IOP.
 void step(Cpu &c) {
     g_rollback_yield = false;
     c.pc &= ~kUnwind;
@@ -1450,7 +1330,7 @@ void step(Cpu &c) {
     if (halted()) return;
     if (c.pc == kIdle) return idle(c);
     if (c.budget <= 0) refill(c);
-    const fp::GuestFloats guest;  // the float settings translated code runs with (ps2/fpu.hpp)
+    const fp::GuestFloats guest;
     for (;;) {
         hw::g_store_probe.live = false;
         dispatch(c, 0, 0);
@@ -1460,9 +1340,6 @@ void step(Cpu &c) {
     }
 }
 
-// A translated function can straddle vblank. Save only between calls to
-// step(), then replay the same scheduler turns, including the first latch.
-// One reversible window bounds memory independently of the input delay.
 bool run_window_checked() {
     const auto first = g_frames + 1;
     const auto rate = g_options.pal ? 50u : 60u;
@@ -1497,7 +1374,7 @@ bool run_window_checked() {
         }
     }
     if (g_halted) return false;
-#ifndef __EMSCRIPTEN__  // the web build has no netplay, and leaves these hashes out (quick_keys.inc)
+#ifndef __EMSCRIPTEN__
     if (g_frames % rate == 0 && g_options.netplay_check) {
         auto digest = quick::mix(quick::frame_digest(), quick::hash_bytes(g_ram, kRamSize));
         digest = quick::mix(digest, quick::hash_bytes(iop::ram_ptr(0), iop::kRamSize));
@@ -1511,8 +1388,6 @@ bool run_window_checked() {
 }
 
 void predict() {
-    // Older compiled units did not supply the branch target. Never guess a
-    // continuation from a stale dispatch PC, or unwind a real interrupt.
     if (kernel::in_handler() || (g_preempting && !g_cpu.resume_pc)) return;
     if (!snapshot::save()) {
         std::fprintf(stderr, "[run-ahead] checkpoint failed, continuing without prediction\n");
@@ -1529,27 +1404,24 @@ void predict() {
     snapshot::restore();
 }
 
-} // namespace
+}
 
 int run() {
     crash::enter_thread(crash::Thread::Game);
     thread_tune(Who::Emulation);
     Cpu &c = g_cpu;
-    const std::uint64_t started_at = now();  // for the share of waiting loops skipped (hw.cpp)
+    const std::uint64_t started_at = now();
     if (g_options.run_ahead)
         std::fprintf(stderr, "[run-ahead] %d frame(s), single-threaded CPU graphics\n", g_options.run_ahead);
     if (!g_resumed) set_budget(c, kMaxSlice);
     while (!g_halted) {
         core_sample(Who::Emulation);
         if (const int operation = g_state_operation.load(std::memory_order_acquire)) {
-            // Request fields stay immutable until completion; never serialize
-            // from the browser thread while the emulated CPUs are running.
             const bool loading = operation == 2;
             const bool success = loading ? load_state(g_state_path) : save_state(g_state_path);
             const auto complete = g_state_complete;
             g_state_operation.store(0, std::memory_order_release);
             if (complete) complete(loading, success);
-            // A malformed state may have partially replaced machine memory.
             if (loading && !success) halt("Quick load failed. Reload the player to continue safely.");
             if (g_halted) break;
         }
@@ -1568,7 +1440,7 @@ int run() {
         step(c);
     }
     snapshot::discard();
-    quick::finish();  // a quick save or a report that is still being written to the disk
+    quick::finish();
     kernel::dump();
     iop::dump();
     sif::dump();
@@ -1620,12 +1492,12 @@ bool attach_window(const WindowTarget &t) { return gs::attach_window(static_cast
 void resize_window(std::uint32_t width, std::uint32_t height) { gs::resize_window(width, height); }
 bool present_frame() { return gs::present(); }
 void read_switches() {
-    kernel::g_trace_irq = std::getenv("PS2_TRACE_INTC") != nullptr;  // PS2_TRACE_INTC=1: the interrupt trace
-    read_dispatch_switches();                                          // PS2_INTERP_RANGE
+    kernel::g_trace_irq = std::getenv("PS2_TRACE_INTC") != nullptr;
+    read_dispatch_switches();
 #ifdef PS2_GPU
-    gs::gpu::hw::read_switches();                                      // PS2_GPU_HW_MEMLOG
+    gs::gpu::hw::read_switches();
 #endif
-    iop::sio2::read_switches();                                        // PS2_MULTITAP
+    iop::sio2::read_switches();
 }
 void init_graphics() { gs::init(); }
 void start_render_thread() { gs::start_thread(); }
@@ -1646,15 +1518,9 @@ void run_vu_thread() {
     gs::queue::Ring &in = gs::queue::vu();
     crash::enter_thread(crash::Thread::VectorUnit);
     thread_tune(Who::Vu);
-    // PS2_VU_SPIN=<microseconds>: look for new work this long before going to sleep (a sleep and a wake-up cost a system call each)
     static const long spin_us = std::atol(os::env("PS2_VU_SPIN").c_str());
-    // What this thread hands to the drawing thread goes in batches: the packets of the vector programs and of
-    // PATH2/3 are published together when the batch reaches Ring::kBatchBytes or this thread runs out of work, every other message
-    // (present, download, state, reset, ...) at once with what came before it. The order of the messages stays as it was.
     gs::queue::Ring &out = gs::queue::render();
     static const int batch = [] { const std::string v = os::env("PS2_HANDOVER_BATCH"); return v.empty() ? 2 : std::atoi(v.c_str()); }();
-    // PATH3 textures and VIF1 DIRECT data go on to the drawing thread as a pointer into this thread's own queue instead of a copy;
-    // PS2_HANDOVER_LEND=0 copies them as before.
     if (os::env("PS2_HANDOVER_LEND") != "0") in.lend_into(out);
     for (;;) {
         gs::queue::Header h;
@@ -1720,7 +1586,7 @@ Rendered render_pending(bool surface, const std::function<void(const std::uint32
     core_sample(Who::Render);
     crash::test_poll(crash::Thread::Gpu);
     return gs::render_pending([&](const gs::DisplayRegs &regs) {
-        quick::on_present(regs);  // the picture for an F9 report is taken here, on the thread that may read the GPU
+        quick::on_present(regs);
         if (before_present) before_present();
         if (surface) {
             gs::present(regs);
@@ -1738,7 +1604,6 @@ bool copy_frame(std::vector<std::uint32_t> &rgba, std::uint32_t &width, std::uin
 bool parse_press(const std::string &spec, Press &press) {
     static const char *const kNames[16] = {"select", "l3", "r3", "start", "up", "right", "down", "left",
                                            "l2", "r2", "l1", "r1", "triangle", "circle", "cross", "square"};
-    // "p2:" first picks one of the host's pads; without it the press is for pad 1
     press.pad = 0;
     std::string text = spec;
     if (text.size() > 2 && text[0] == 'p' && text[1] >= '1' && text[1] <= '4' && text[2] == ':') {
@@ -1802,7 +1667,7 @@ bool load_widescreen_patches(const std::string &path) {
 }
 
 void set_widescreen(bool on) {
-    if (g_options.widescreen_built) return;   // the 16:9 patch is part of the game: only the picture would change
+    if (g_options.widescreen_built) return;
     g_wide_request.store(on ? 1 : 0);
 }
 
@@ -1855,9 +1720,7 @@ void browser_yield() {}
 
 std::uint64_t frames_run() { return g_frames; }
 std::uint64_t primitives_drawn() { return gs::primitives_drawn(); }
-// The host's pads: two controller ports, or four slots when PS2_MULTITAP=1 (the second pair fills the first port's multitap).
 int pad_count() { return iop::sio2::multitap_enabled() ? kPads : 2; }
-// The host's pad state waits in g_pad_in until the next frame (latch_pads); only the values that change mark a port as changed.
 void set_pad_buttons(std::uint16_t pressed, int pad) {
     if (pad < 0 || pad >= kPads) return;
     std::lock_guard<std::mutex> hold(g_pad_lock);
@@ -1887,16 +1750,12 @@ void set_pad_connected(int pad, bool connected) {
     if (g_pad_in[pad].connected != connected) g_pad_dirty |= 1u << pad;
     g_pad_in[pad].connected = connected;
 }
-// For tests without a running emulation (host/pad_test.cpp): take over the host's pad state now, as the next frame boundary would.
 void latch_pads_now() { latch_pads(); }
 std::uint16_t pad_rumble(int pad) {
     if (g_options.netplay_frame && g_options.netplay_player == 2 && pad == 0) return iop::sio2::rumble(1);
     return iop::sio2::rumble(pad);
 }
 void set_audio_sink(std::function<void(const std::int16_t *, std::size_t)> sink) { iop::spu2::set_sink(std::move(sink)); }
-
-
-// ---------------------------------------------------------------------------------------------------------------- crash information
 
 #ifdef _WIN32
 extern "C" {
@@ -1910,11 +1769,10 @@ namespace crash {
 
 namespace {
 
-// the name for the crash report and the shorter one the system shows (Linux keeps 15 characters)
 struct ThreadInfo {
     const char *report;
     const char *system;
-    const char *test;  // the name PS2_CRASH_TEST uses
+    const char *test;
 };
 constexpr ThreadInfo kThreads[] = {
     {"main (window)", "ps2 main", "main"},
@@ -1936,17 +1794,15 @@ void (*g_hook)() = nullptr;
 enum class Kind { access, read, stack, divide, illegal, abort, thrown, param, live };
 std::uint64_t g_test_frame = 0;
 Kind g_test_kind = Kind::access;
-std::string g_test_here;  // main, emu or tee: PS2_CRASH_TEST's thread when it is one of the fixed places
+std::string g_test_here;
 
 constexpr int kMaxLive = 1024;
 LiveLibrary g_live[kMaxLive];
 std::atomic<int> g_live_count{0};
-std::mutex g_live_mutex;  // only between two loaders; the report reads without it
+std::mutex g_live_mutex;
 
 [[gnu::noinline]] int recurse(int depth) {
-    // A frame this big is probed from the top down, so the overflow is found while most of a page is still left (under Wine the
-    // handler has no room at all when the last bytes are used up one small frame after the other).
-    volatile char pad[1000000];  // not a power of two: the last level then ends well above the limit
+    volatile char pad[1000000];
     pad[0] = static_cast<char>(depth);
     return recurse(depth + 1) + pad[0];
 }
@@ -1961,7 +1817,7 @@ std::mutex g_live_mutex;  // only between two loaders; the report reads without 
     }
     case Kind::stack: std::exit(recurse(0)); break;
     case Kind::divide: {
-        volatile int zero = 0, some = 7;  // both unknown: 1 / x alone is turned into a comparison by the compiler, without a division
+        volatile int zero = 0, some = 7;
         std::exit(some / zero);
         break;
     }
@@ -1969,8 +1825,6 @@ std::mutex g_live_mutex;  // only between two loaders; the report reads without 
     case Kind::abort: std::abort();
     case Kind::thrown: throw std::runtime_error("PS2_CRASH_TEST");
     case Kind::live: {
-        // a fault inside live-compiled code: the newest live library's init function (ps2_ee_live_init / ps2_vu_live_init) is called
-        // with null pointers, which it writes through (test_fire waits until a library is loaded)
         int count = 0;
         const LiveLibrary *libraries = live_libraries(count);
         if (count > 0) {
@@ -1981,14 +1835,14 @@ std::mutex g_live_mutex;  // only between two loaders; the report reads without 
     }
     case Kind::param:
 #ifdef _WIN32
-        _close(12345);  // the C runtime calls its invalid-parameter handler for a file number that is not open
+        _close(12345);
 #endif
         break;
     }
-    std::abort();  // a kind that did not end the program here (param outside Windows)
+    std::abort();
 }
 
-}  // namespace
+}
 
 int g_test_thread = -1;
 std::atomic<std::uint64_t> g_last_syscall{0};
@@ -2001,7 +1855,6 @@ void enter_thread(Thread thread) {
     const ThreadInfo &info = kThreads[static_cast<std::size_t>(thread)];
     t_name = info.report;
 #ifdef _WIN32
-    // SetThreadDescription (Windows 10 1607 on) names the thread for debuggers and profilers; looked up so older systems still start
     using SetDescription = long(__stdcall *)(void *, const wchar_t *);
     if (void *kernel = GetModuleHandleW(L"kernel32.dll"))
         if (const auto set = reinterpret_cast<SetDescription>(GetProcAddress(kernel, "SetThreadDescription"))) {
@@ -2014,7 +1867,7 @@ void enter_thread(Thread thread) {
 #elif !defined(__EMSCRIPTEN__) && defined(__linux__)
     pthread_setname_np(pthread_self(), info.system);
 #elif defined(__APPLE__)
-    pthread_setname_np(info.system);  // macOS names only the calling thread
+    pthread_setname_np(info.system);
 #endif
     if (g_hook) g_hook();
 }
@@ -2080,8 +1933,8 @@ void test_parse(const char *spec) {
 
 void test_fire(Thread thread) {
     if (g_frames < g_test_frame) return;
-    if (g_test_kind == Kind::live && g_live_count.load(std::memory_order_acquire) == 0) return;  // no live library yet
-    g_test_thread = -1;  // once
+    if (g_test_kind == Kind::live && g_live_count.load(std::memory_order_acquire) == 0) return;
+    g_test_thread = -1;
     std::fprintf(stderr, "[crash-test] the %s thread fails on purpose now, frame %llu\n", kThreads[static_cast<std::size_t>(thread)].report,
                  static_cast<unsigned long long>(g_frames));
     std::fflush(stderr);
@@ -2097,6 +1950,5 @@ void test_here(const char *where) {
 }
 
 }
-
 
 }

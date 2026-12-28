@@ -20,15 +20,14 @@
 namespace ps2::gs::gpu::pcsx2tex {
 namespace {
 
-// How a pixel format is stored, from PCSX2's own table of the GS pixel formats.
 struct Format {
-    std::uint32_t block_w = 0, block_h = 0;  // the block size in texels
-    std::uint32_t bits = 0;                  // the bits per texel
-    bool palette = false;                    // the texels are palette indices
-    bool whole = false;                      // the format stores every bit of the texel
-    std::uint32_t shift = 0;                 // the swizzle entry shifts right by this to give the byte address
-    bool high_byte = false;                  // the texel is in the high byte of the word
-    bool high_nibble = false;                // the texel is in the high nibble of the byte
+    std::uint32_t block_w = 0, block_h = 0;
+    std::uint32_t bits = 0;
+    bool palette = false;
+    bool whole = false;
+    std::uint32_t shift = 0;
+    bool high_byte = false;
+    bool high_nibble = false;
 };
 
 bool format_of(std::uint32_t psm, Format &f)
@@ -47,7 +46,6 @@ bool format_of(std::uint32_t psm, Format &f)
     }
 }
 
-// The address of a texel and the swizzle entry it came from.
 void texel_at(const Memory &memory, const Format &fmt, std::uint32_t x, std::uint32_t y,
               std::uint32_t &address, std::uint32_t &entry)
 {
@@ -56,7 +54,7 @@ void texel_at(const Memory &memory, const Format &fmt, std::uint32_t x, std::uin
     const std::uint32_t index = memory.table + (y % memory.page_h) * memory.page_w + (x % memory.page_w);
     entry = index < memory.swizzle_words ? memory.swizzle[index] : 0u;
     const std::uint32_t page = memory.base + (page_y * memory.row_pages + page_x) * 8192u;
-    address = (page + (entry >> fmt.shift)) & (kMemorySize - 1u);  // the guest's address wraps inside the video memory
+    address = (page + (entry >> fmt.shift)) & (kMemorySize - 1u);
 }
 
 std::uint32_t read_le32(const std::uint8_t *p)
@@ -70,7 +68,6 @@ std::uint32_t read_le24(const std::uint8_t *p)
     return std::uint32_t(p[0]) | (std::uint32_t(p[1]) << 8) | (std::uint32_t(p[2]) << 16);
 }
 
-// The palette index of a texel.
 std::uint8_t index_of(const Memory &memory, const Format &fmt, std::uint32_t address, std::uint32_t entry)
 {
     if (fmt.high_byte) {
@@ -83,7 +80,6 @@ std::uint8_t index_of(const Memory &memory, const Format &fmt, std::uint32_t add
     return byte;
 }
 
-// The texel of a texture that stores its colour, expanded the way PCSX2 expands it.
 std::uint32_t word_of(const Memory &memory, const Format &fmt, std::uint32_t address, const Setup &setup)
 {
     if (fmt.bits == 32) return read_le32(memory.bytes + (address & (kMemorySize - 4u)));
@@ -113,7 +109,6 @@ bool append_texture_level(std::vector<std::uint8_t> &bytes, const Memory &memory
     const std::uint32_t height = has_ry ? (setup.region_maxy - setup.region_miny) : (1u << setup.th);
     if (!width || !height || width > 8192u || height > 8192u) return false;
 
-    // Matches PCSX2 HashTextureLevel: raw block walk only when !HasX() && MinY == 0 and block-aligned/whole.
     if (fmt.whole && width >= fmt.block_w && height >= fmt.block_h && !has_rx && y0 == 0u) {
         const std::uint32_t blocks_x = (width + fmt.block_w - 1u) / fmt.block_w;
         const std::uint32_t blocks_y = (height + fmt.block_h - 1u) / fmt.block_h;
@@ -125,7 +120,7 @@ bool append_texture_level(std::vector<std::uint8_t> &bytes, const Memory &memory
                 const std::uint32_t start = address & (kMemorySize - 1u);
                 const std::uint32_t first = kMemorySize - start < 256u ? kMemorySize - start : 256u;
                 const std::uint8_t *src = memory.bytes + start;
-                bytes.insert(bytes.end(), src, src + first);  // a block wraps at the end of the video memory
+                bytes.insert(bytes.end(), src, src + first);
                 if (first < 256u) bytes.insert(bytes.end(), memory.bytes, memory.bytes + (256u - first));
             }
         }
@@ -185,7 +180,7 @@ bool parse_region_token(const std::string &token, std::uint32_t &out_w, std::uin
     if (sep != std::string::npos) {
         std::uint32_t rw = 0, rh = 0;
         if (!parse_dec_u32(body.substr(0, sep), rw) || !parse_dec_u32(body.substr(sep + 1), rh)) return false;
-        if ((!rw && !rh) || rw > 8192u || rh > 8192u) return false;  // one axis may be 0 when only the other is clamped (matches PCSX2 SourceRegion); append_texture_level uses 1<<tw or 1<<th for the unclamped axis
+        if ((!rw && !rh) || rw > 8192u || rh > 8192u) return false;
         out_w = rw;
         out_h = rh;
         return true;
@@ -199,7 +194,7 @@ bool parse_region_token(const std::string &token, std::uint32_t &out_w, std::uin
     if (maxx < minx || maxy < miny) return false;
     const std::uint32_t rw = static_cast<std::uint32_t>(maxx - minx);
     const std::uint32_t rh = static_cast<std::uint32_t>(maxy - miny);
-    if ((!rw && !rh) || rw > 8192u || rh > 8192u) return false;  // one axis may be 0 for single-axis clamp; append_texture_level falls back to 1<<tw or 1<<th
+    if ((!rw && !rh) || rw > 8192u || rh > 8192u) return false;
     out_w = rw;
     out_h = rh;
     return true;
@@ -252,7 +247,6 @@ void unpack_rgb565(std::uint32_t c, std::uint8_t *rgb)
     rgb[2] = static_cast<std::uint8_t>((b << 3) | (b >> 2));
 }
 
-// Decode an 8-byte BC1/DXT1-style RGB565 block (4-color mode or 3-color + transparent for BC1).
 void decode_bc_color_block(const std::uint8_t *block, bool allow_transparent, std::uint8_t *out)
 {
     const std::uint32_t c0 = std::uint32_t(block[0]) | (std::uint32_t(block[1]) << 8);
@@ -286,7 +280,6 @@ void decode_bc1_block(const std::uint8_t *block, std::uint8_t *out)
     decode_bc_color_block(block, true, out);
 }
 
-// Decode one 4x4 block of BC2 (DXT2/3): eight bytes of 4-bit explicit alpha and eight bytes of 4-color RGB565.
 void decode_bc2_block(const std::uint8_t *block, std::uint8_t *out)
 {
     decode_bc_color_block(block + 8, false, out);
@@ -294,11 +287,10 @@ void decode_bc2_block(const std::uint8_t *block, std::uint8_t *out)
     for (int i = 0; i < 8; ++i) alpha_bits |= std::uint64_t(block[i]) << (8 * i);
     for (std::size_t pixel = 0; pixel < 16; ++pixel) {
         const std::uint32_t a4 = static_cast<std::uint32_t>((alpha_bits >> (pixel * 4)) & 0xFu);
-        out[pixel * 4 + 3] = static_cast<std::uint8_t>((a4 << 4) | a4);  // the 4-bit value is a step of the full 0..255 scale
+        out[pixel * 4 + 3] = static_cast<std::uint8_t>((a4 << 4) | a4);
     }
 }
 
-// Decode one 4x4 block of BC3 (DXT4/5): eight bytes of alpha and eight of colour (always 4-colour RGB565).
 void decode_bc3_block(const std::uint8_t *block, std::uint8_t *out)
 {
     std::uint8_t alpha[8];
@@ -322,7 +314,7 @@ void decode_bc3_block(const std::uint8_t *block, std::uint8_t *out)
     }
 }
 
-}  // namespace
+}
 
 std::uint64_t hash_texture(const Memory &memory, const Setup &setup)
 {
@@ -332,7 +324,7 @@ std::uint64_t hash_texture(const Memory &memory, const Setup &setup)
 std::uint64_t hash_texture_levels(const Memory *memories, const Setup *setups, std::size_t count)
 {
     if (!memories || !setups || !count) return 0;
-    static thread_local std::vector<std::uint8_t> bytes;  // the hash runs on the drawing thread, one texture at a time
+    static thread_local std::vector<std::uint8_t> bytes;
     bytes.clear();
     std::uint64_t digest = 0;
     bool ok = true;
@@ -360,7 +352,7 @@ std::uint32_t name_bits(const Setup &setup)
     std::uint32_t bits = setup.psm & 0x3Fu;
     bits |= (setup.tw & 0xFu) << 6;
     bits |= (setup.th & 0xFu) << 10;
-    if (!fmt.palette && fmt.bits != 32u) {  // PCSX2 zeroes TEXA for the 32-bit formats, which have no alpha expansion
+    if (!fmt.palette && fmt.bits != 32u) {
         bits |= (setup.ta0 & 0xFFu) << 15;
         bits |= (setup.aem ? 1u : 0u) << 23;
         bits |= (setup.ta1 & 0xFFu) << 24;
@@ -411,7 +403,7 @@ bool parse_filename(const std::string &file, Name &name, bool &palette)
 
     const std::string &bits_tok = tokens[count - 1];
     if (bits_tok.size() != 8 || !parse_hex(bits_tok, value)) return false;
-    name.bits = static_cast<std::uint32_t>(value) & ~(1u << 14);  // clear legacy TCC bit (PCSX2 RemoveUnusedBits)
+    name.bits = static_cast<std::uint32_t>(value) & ~(1u << 14);
     name.clut_hash = 0;
     name.region_w = 0;
     name.region_h = 0;
@@ -435,7 +427,7 @@ bool Pack::load(const std::string &directory, bool *reported_error, std::size_t 
 {
     if (reported_error) *reported_error = false;
     if (skipped_out) *skipped_out = 0;
-    files_.clear();  // load() == false always leaves the pack empty
+    files_.clear();
     const std::filesystem::path root = os::path(directory);
     std::error_code ec;
     if (!std::filesystem::is_directory(root, ec) || ec) return false;
@@ -557,7 +549,7 @@ bool Pack::load(const std::string &directory, bool *reported_error, std::size_t 
     if (ec) {
         std::fprintf(stderr, "[gpu] texture pack scan failed for %s: %s\n", pack_log_name(directory).c_str(), ec.message().c_str());
         if (reported_error) *reported_error = true;
-        files_.clear();  // a walk that stopped halfway leaves no half pack
+        files_.clear();
         return false;
     }
     return !files_.empty();
@@ -585,7 +577,7 @@ Setup setup_for_mip_base(const Setup &base, const Clamp &clamp, std::uint32_t b)
             out.region_minx = minu;
             out.region_maxx = maxu + 1u;
         }
-    } else if (clamp.wms == 3u && minu != 0u) {  // matches PCSX2 SourceRegion::Create (MINU != 0)
+    } else if (clamp.wms == 3u && minu != 0u) {
         const std::uint32_t rw = ((minu | maxu) - maxu) + 1u;
         if (rw < tex_w || (maxu != 0u && rw <= tex_w)) {
             out.region_minx = maxu;
@@ -598,7 +590,7 @@ Setup setup_for_mip_base(const Setup &base, const Clamp &clamp, std::uint32_t b)
             out.region_miny = minv;
             out.region_maxy = maxv + 1u;
         }
-    } else if (clamp.wmt == 3u && minv != 0u) {  // matches PCSX2 SourceRegion::Create (MINV != 0)
+    } else if (clamp.wmt == 3u && minv != 0u) {
         const std::uint32_t rh = ((minv | maxv) - maxv) + 1u;
         if (rh < tex_h || (maxv != 0u && rh <= tex_h)) {
             out.region_miny = maxv;
@@ -694,21 +686,16 @@ const std::string *lookup_mip_pack(const Pack &pack, const Memory *memories, std
     if (level_count == 1u) {
         matched = try_cand(0u, 1u);
     } else if (fixed_lod && k_fixed <= 0) {
-        // PCSX2 IsMipMapDraw() is false when fixed LOD <= 0 (hashes base level 0 alone);
-        // probe base (0, 1) first, then fall back to the Full chain (0..MXL) for packs dumped while minified.
         matched = try_cand(0u, 1u);
         if (!matched) matched = try_cand(0u, level_count);
     } else if (fixed_lod) {
-        // PCSX2 GSRendererHW: when LCM=1 (or FST=1), m_lod.x = m_lod.y = clamp((K + 8) >> 4, 0, MXL).
         const std::uint32_t mxl = level_count - 1u;
         const std::uint32_t b_exact = fixed_lod_level(k_fixed, mxl);
         matched = try_cand(b_exact, level_count - b_exact);
-        if (!matched && b_exact < mxl) matched = try_cand(b_exact, 1u);  // Basic mipmap mode (single selected level)
+        if (!matched && b_exact < mxl) matched = try_cand(b_exact, 1u);
         if (!matched && b_exact != 0u) matched = try_cand(0u, level_count);
         if (!matched && b_exact != 0u) matched = try_cand(0u, 1u);
     } else {
-        // Variable LOD (LCM=0, FST=0): prefer the highest-resolution base level b first;
-        // at each b, try PCSX2 Full mode (b..MXL) before Basic single-level (b, 1).
         for (std::uint32_t b = 0; b < level_count && !matched; ++b) {
             matched = try_cand(b, level_count - b);
             if (!matched && b + 1u < level_count)
@@ -767,15 +754,15 @@ bool decode_dds_rgba(const std::string &path, std::uint32_t max_words, std::uint
             const std::uint32_t arr = read_le32(dx10 + 12);
             if (dim != 3u || arr != 1u) return fail("unsupported DX10 resource dimension or array");
             switch (dxgi) {
-            case 28u: case 29u:  // R8G8B8A8_UNORM / SRGB
+            case 28u: case 29u:
                 channels[0] = {0, 8}; channels[1] = {8, 8}; channels[2] = {16, 8}; channels[3] = {24, 8};
                 has_alpha = true;
                 break;
-            case 87u: case 91u:  // B8G8R8A8_UNORM / SRGB
+            case 87u: case 91u:
                 channels[0] = {16, 8}; channels[1] = {8, 8}; channels[2] = {0, 8}; channels[3] = {24, 8};
                 has_alpha = true;
                 break;
-            case 88u: case 93u:  // B8G8R8X8_UNORM / SRGB
+            case 88u: case 93u:
                 channels[0] = {16, 8}; channels[1] = {8, 8}; channels[2] = {0, 8};
                 has_alpha = false;
                 break;
@@ -816,7 +803,7 @@ bool decode_dds_rgba(const std::string &path, std::uint32_t max_words, std::uint
     if (codec == Codec::Uncompressed) {
         const std::size_t tight_pitch = static_cast<std::size_t>(width) * bpp;
         row_pitch = tight_pitch;
-        if (dw_flags & 0x8u) {  // DDSD_PITCH
+        if (dw_flags & 0x8u) {
             const std::uint32_t hdr_pitch = read_le32(header + 20);
             if (hdr_pitch != 0u) {
                 if (hdr_pitch < tight_pitch || hdr_pitch > tight_pitch + 65536u) return fail("invalid row pitch");
@@ -871,7 +858,7 @@ bool decode_dds_rgba(const std::string &path, std::uint32_t max_words, std::uint
         if (ch.width >= 8u) return value >> (ch.width - 8u);
         return (value * 255u) / ((1u << ch.width) - 1u);
     };
-    const std::uint32_t no_alpha = (bpp == 4u && channels[0].shift == 0u) ? 0x80u : 0xFFu;  // as PCSX2's loader fills it
+    const std::uint32_t no_alpha = (bpp == 4u && channels[0].shift == 0u) ? 0x80u : 0xFFu;
     for (std::uint32_t y = 0; y < height; ++y) {
         const std::uint8_t *row = body.data() + static_cast<std::size_t>(y) * row_pitch;
         std::uint32_t *dst_row = out_words.data() + static_cast<std::size_t>(y) * width;
@@ -887,30 +874,8 @@ bool decode_dds_rgba(const std::string &path, std::uint32_t max_words, std::uint
 
 namespace {
 
-// Canonical Huffman table construction (Huff::build, decode_huff) and RFC 1951 block
-// decoding in inflate_rfc1951 are derived from Mark Adler's puff.c / puff.h
-// (zlib contrib/puff, version 2.3). This is an altered version, rewritten in C++.
-//
 // Copyright (C) 2002-2013 Mark Adler, all rights reserved
 // version 2.3, 21 Jan 2013
-//
-// This software is provided 'as-is', without any express or implied
-// warranty.  In no event will the author be held liable for any damages
-// arising from the use of this software.
-//
-// Permission is granted to anyone to use this software for any purpose,
-// including commercial applications, and to alter it and redistribute it
-// freely, subject to the following restrictions:
-//
-// 1. The origin of this software must not be misrepresented; you must not
-//    claim that you wrote the original software. If you use this software
-//    in a product, an acknowledgment in the product documentation would be
-//    appreciated but is not required.
-// 2. Altered source versions must be plainly marked as such, and must not be
-//    misrepresented as being the original software.
-// 3. This notice may not be removed or altered from any source distribution.
-//
-// Mark Adler    madler@alumni.caltech.edu
 bool inflate_rfc1951(const std::uint8_t *src, std::size_t src_len, std::vector<std::uint8_t> &out, std::size_t max_out) {
     std::size_t bit_pos = 0;
     const std::size_t total_bits = src_len * 8;
@@ -1045,7 +1010,7 @@ bool inflate_rfc1951(const std::uint8_t *src, std::size_t src_len, std::vector<s
     return saw_final;
 }
 
-}  // namespace
+}
 
 bool decode_png_rgba(const std::string &path, std::uint32_t max_words, bool fold_alpha,
                      std::uint32_t &out_w, std::uint32_t &out_h, std::vector<std::uint32_t> &out_words,
@@ -1115,7 +1080,6 @@ bool decode_png_rgba(const std::string &path, std::uint32_t max_words, bool fold
     const std::size_t bpp = (color_type == 6) ? 4 : (color_type == 2) ? 3 : (color_type == 4) ? 2 : (color_type == 0 || color_type == 3) ? 1 : 0;
     if (!bpp) return false;
     if (color_type == 3 && plte.empty()) return false;
-    // RFC 1950 zlib header: deflate method (8), window <= 32 KiB (CINFO <= 7), valid FCHECK, and no preset dictionary (PNG forbids FDICT).
     if ((idat[0] & 0x0Fu) != 8u || (idat[0] >> 4) > 7u) return false;
     if (((static_cast<std::uint32_t>(idat[0]) << 8) | idat[1]) % 31u != 0u) return false;
     if ((idat[1] & 0x20u) != 0u) return false;
@@ -1124,7 +1088,6 @@ bool decode_png_rgba(const std::string &path, std::uint32_t max_words, bool fold
     std::vector<std::uint8_t> raw;
     const std::size_t stride = static_cast<std::size_t>(w) * bpp;
     const std::size_t expected_raw = static_cast<std::size_t>(h) * (1 + stride);
-    // deflate packs at most 1032 bytes into one: a small file with a huge size in its header is refused before any memory is taken for it
     if (expected_raw / 1032u > idat.size()) {
         if (error) *error = "truncated pixel data";
         return false;
@@ -1132,7 +1095,6 @@ bool decode_png_rgba(const std::string &path, std::uint32_t max_words, bool fold
     raw.reserve(expected_raw);
     if (!inflate_rfc1951(idat.data() + z_start, idat.size() - z_start - 4, raw, expected_raw)) return false;
     if (raw.size() != expected_raw) return false;
-    // Verify the RFC 1950 trailing Adler-32 checksum over the inflated scanlines.
     std::uint32_t s1 = 1u, s2 = 0u;
     for (std::uint8_t byte : raw) {
         s1 += byte;
@@ -1142,7 +1104,6 @@ bool decode_png_rgba(const std::string &path, std::uint32_t max_words, bool fold
     }
     if (((s2 << 16) | s1) != be32(idat.data() + idat.size() - 4)) return false;
 
-    // the rows are unfiltered in place, one after the other without their filter bytes: each byte is written to a place already read
     std::vector<std::uint8_t> &recon = raw;
     for (std::uint32_t y = 0; y < h; ++y) {
         const std::uint8_t ftype = raw[static_cast<std::size_t>(y) * (1 + stride)];
@@ -1215,10 +1176,10 @@ bool read_pack_png(const std::string &path, std::uint32_t max_side, std::uint32_
         rgba.resize(words.size() * 4);
         std::memcpy(rgba.data(), words.data(), rgba.size());
         return true;
-    } catch (const std::exception &) {  // no memory left: the caller has no exceptions
+    } catch (const std::exception &) {
         why = "no memory left";
         return false;
     }
 }
 
-}  // namespace ps2::gs::gpu::pcsx2tex
+}

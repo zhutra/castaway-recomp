@@ -34,14 +34,9 @@ enum class Region { Ram, Scratchpad, Io, Vu, Rom, None };
 
 }
 
-// A watchpoint for porting work: PS2_WATCH=base,len makes every write into
-// that range of main memory print itself, guest store or bulk copy, with the
-// frame and the cpu state at the time.
 bool g_watch_on = false;
 std::uint32_t g_watch_base = 0, g_watch_end = 0;
 
-// PS2_WATCH_REGS=2 and 3 (loop_hit below): while a watched loop is looked at, loads that are not plain main memory (hardware registers, a
-// mirror of main memory, the scratchpad) are counted per address, so that a turn which polls a register shows it. Emulation thread only.
 static bool g_loop_reads = false;
 static std::map<std::uint32_t, std::uint32_t> g_loop_read_count;
 static void loop_read(std::uint32_t a) { ++g_loop_read_count[a]; }
@@ -50,11 +45,10 @@ void init_watch() {
     if (const char *spec = std::getenv("PS2_WATCH")) {
         std::uint32_t base = 0, len = 0;
         if (std::sscanf(spec, "%x,%x", &base, &len) == 2 && len) {
-            // a scratchpad range (0x70000000..0x70003FFF) stays as it is: its stores carry that address
             g_watch_base = (base >> 14) == (kScratchpadBase >> 14) ? base : base & (kRamSize - 1);
             g_watch_end = g_watch_base + len;
             g_watch_on = true;
-            g_store_ram_end = 0;  // every guest store takes st*_other, which checks the watch
+            g_store_ram_end = 0;
             std::fprintf(stderr, "[watch] writes to 0x%08X..0x%08X will print\n", g_watch_base, g_watch_end);
         }
     }
@@ -65,8 +59,6 @@ namespace {
 constexpr const char *kRegisterNames[32] = {"zero", "at", "v0", "v1", "a0", "a1", "a2", "a3", "t0", "t1", "t2", "t3", "t4", "t5", "t6", "t7",
                                             "s0", "s1", "s2", "s3", "s4", "s5", "s6", "s7", "t8", "t9", "k0", "k1", "gp", "sp", "fp", "ra"};
 
-// The return addresses found on the stack, innermost first (a word that points just behind a jal/jalr counts): the guest's call
-// chain. The scan is a guess: a left-over value on the stack can look like a return address.
 std::string return_addresses(std::uint32_t bytes) {
     std::string out;
     const std::uint32_t sp = g_cpu.r[29].w[0];
@@ -84,27 +76,21 @@ std::string return_addresses(std::uint32_t bytes) {
     return out;
 }
 
-// PS2_WATCH_REGS=2: what drives a loop that writes into the watched range again and again (a drawing list that outgrows its buffer).
-// The first write prints all registers, the call chain, the threads and the interrupts. Every later write of the same value from the
-// same place (pc, ra, sp) is the next turn of that loop: registers, main memory outside the range and the scratchpad are compared
-// with the turn before, and what changed is printed. What moves in every turn is the loop's counter or pointer; when nothing but the
-// place written to moves, the loop's end does not depend on memory (it waits for a register, or its test can never become true).
-// The single writes are not printed. Emulation thread only.
 constexpr int kLoopTurns = 8;
 constexpr std::size_t kLoopWords = 24;
 
 struct LoopView {
-    int turns = -1;  // -1: no write yet
+    int turns = -1;
     std::uint32_t pc = 0, ra = 0, sp = 0, value = 0, at = 0;
     std::uint32_t regs[32] = {};
-    std::uint32_t fpu[33] = {};              // f0-f31 and fcr31 at the last turn
-    std::uint32_t hilo[8] = {};              // hi and lo (128 bits each) at the last turn
-    std::uint8_t vu0[sizeof(Vu0Regs)] = {};  // the vector unit 0 registers at the last turn
-    std::vector<std::uint8_t> memory;   // main memory, then the scratchpad, as they were at the last turn
-    std::vector<std::uint32_t> always;  // addresses that changed in every turn so far
+    std::uint32_t fpu[33] = {};
+    std::uint32_t hilo[8] = {};
+    std::uint8_t vu0[sizeof(Vu0Regs)] = {};
+    std::vector<std::uint8_t> memory;
+    std::vector<std::uint32_t> always;
     std::uint32_t always_regs = ~0u;
-    std::vector<std::string> always_cop;     // floating point, hi/lo and vector unit values that changed in every turn so far
-    std::vector<std::uint32_t> always_reads; // addresses read outside plain main memory in every turn so far
+    std::vector<std::string> always_cop;
+    std::vector<std::uint32_t> always_reads;
     bool first_compare = true;
 };
 
@@ -116,8 +102,6 @@ void cop_remember(LoopView &l) {
     std::memcpy(l.vu0, &g_cpu.vu0, sizeof l.vu0);
 }
 
-// The floating point registers, hi/lo and the vector unit 0 registers that differ from the turn before: the text for the log, the names
-// for "changed in every turn". A loop can count in one of these and leave the integer registers and memory alone.
 std::vector<std::string> cop_changes(const LoopView &l, std::string &text) {
     std::vector<std::string> names;
     char b[96], n[24];
@@ -155,8 +139,6 @@ std::vector<std::string> cop_changes(const LoopView &l, std::string &text) {
     return names;
 }
 
-// The words around an address that moves in every turn: the loop's counter usually sits next to its limit, a write pointer next to the end
-// of its buffer.
 void loop_context(std::uint32_t address) {
     if (address < 0x40u || address >= kRamSize - 0x40u) return;
     const std::uint32_t from = (address & ~0xFu) - 0x20u;
@@ -172,7 +154,6 @@ void loop_context(std::uint32_t address) {
     }
 }
 
-// The thread and interrupt reports start every line with "[loop] ", so that grep '^\[loop\]' keeps them.
 std::string loop_lines(const std::string &text) {
     std::string out;
     for (std::size_t at = 0; at < text.size();) {
@@ -218,7 +199,7 @@ void loop_hit(std::uint32_t a, std::uint32_t v) {
         g_loop_read_count.clear();
         g_loop_reads = true;
         static const char *const mode = std::getenv("PS2_WATCH_REGS");
-        if (mode && !std::strcmp(mode, "3")) {  // the interpreter prints the branches, loads and system calls of the first two turns
+        if (mode && !std::strcmp(mode, "3")) {
             g_turn_trace = true;
             if (!interp_forced_any()) std::fprintf(stderr, "[loop] PS2_WATCH_REGS=3 traces the interpreter: start with PS2_INTERP_RANGE=all, or there is nothing to see\n");
         }
@@ -322,7 +303,7 @@ void loop_hit(std::uint32_t a, std::uint32_t v) {
     l.memory = {};
 }
 
-}  // namespace
+}
 
 void watch_hit(std::uint32_t a, std::uint32_t v, const char *via) {
     static const char *const setting = std::getenv("PS2_WATCH_REGS");
@@ -333,7 +314,7 @@ void watch_hit(std::uint32_t a, std::uint32_t v, const char *via) {
     if (at) std::memcpy(&was, at, 4);
     std::fprintf(stderr, "[watch] frame %llu: write %08X = %08X (was %08X) via %s, pc 0x%08X ra 0x%08X\n",
                  static_cast<unsigned long long>(frame_count()), a, v, was, via, g_cpu.pc, g_cpu.r[31].w[0]);
-    static const bool regs = setting != nullptr;  // PS2_WATCH_REGS=1: also a0-a3, s0-s7 and sp at each write
+    static const bool regs = setting != nullptr;
     if (regs) {
         std::fprintf(stderr, "[watch]   a0-a3");
         for (int i = 4; i < 8; ++i) std::fprintf(stderr, " %08X", g_cpu.r[i].w[0]);
@@ -343,10 +324,6 @@ void watch_hit(std::uint32_t a, std::uint32_t v, const char *via) {
     }
 }
 
-// The stores that are not a plain write to main memory (memory.hpp). While the watch is on, every store takes st*_watched: the
-// watch check, then main memory or scratchpad, then the slow path, as every store did before g_store_ram_end. The same path serves
-// a store probe (hw.hpp), which also sets g_store_ram_end to 0. With both
-// off an address here is at or above the end of main memory, so what is left of that is the scratchpad test and the slow path.
 namespace {
 
 inline bool scratchpad(std::uint32_t a) { return (a >> 14) == (kScratchpadBase >> 14); }
@@ -403,7 +380,7 @@ void probe_store(std::uint32_t a, const void *v, std::size_t n) {
     slow_st128(a, v);
 }
 
-}  // namespace
+}
 
 hw::StoreProbe hw::g_store_probe;
 
@@ -491,8 +468,6 @@ Target resolve(std::uint32_t a) {
     if (p < 0x10000000u) return {Region::Ram, g_ram + (p & (kRamSize - 1)), p};
     if (p >= 0x11000000u && p < 0x11010000u) {
         if (std::uint8_t *host = vu_memory(p)) {
-            // VU1 runs on its own thread beside the emulation: what the game wrote to it with the VIF1 must have landed before it
-            // reads or writes the memory itself, and VU1 must be done with it (a game asks the status registers, which say "idle").
             if (p & 0x8000u) {
                 static const bool trace = std::getenv("PS2_TRACE_VU_ACCESS") != nullptr;
                 static int shown = 0;
@@ -507,9 +482,6 @@ Target resolve(std::uint32_t a) {
     return {Region::None, nullptr, p};
 }
 
-// PS2_TRAP_UNMAPPED=1 (porting work): the first access to an address that is not memory also prints the main registers and the
-// return addresses found on the stack (return_addresses above), the guest's call chain, so one can see who handed the function its
-// bad pointer.
 void trap_unmapped(const char *what, std::uint32_t a) {
     static const bool on = std::getenv("PS2_TRAP_UNMAPPED") != nullptr;
     static int shown = 0;
@@ -519,9 +491,6 @@ void trap_unmapped(const char *what, std::uint32_t a) {
     std::fprintf(stderr, "\n[trap] return addresses on the stack:%s\n", return_addresses(0x800).c_str());
 }
 
-// An access to an address that is not memory: the first 20 print, then one at each power of two with the running count, and
-// unmapped_report gives the total at the end of the run. A game that repeats a bad store millions of times (WRC 4 in the interpreter,
-// issue #127) filled the runner's 64 MB log with this one line. Only the printing is limited; the access does the same as before.
 std::atomic<std::uint64_t> g_unmapped{0};
 
 void unmapped(const char *what, std::uint32_t a) {
@@ -542,7 +511,7 @@ T read_slow(std::uint32_t a) {
         return v;
     }
     if (t.region == Region::Io) {
-        const fp::HostFloats host;  // (ps2/fpu.hpp)
+        const fp::HostFloats host;
         if constexpr (sizeof(T) == 8) return hw::read64(t.address);
         else {
             const std::uint32_t word = hw::read32(t.address & ~3u);
@@ -566,16 +535,12 @@ void write_slow(std::uint32_t a, T v) {
         return;
     }
     if (t.region == Region::Io) {
-        const fp::HostFloats host;  // (ps2/fpu.hpp)
+        const fp::HostFloats host;
         if constexpr (sizeof(T) == 8) hw::write64(t.address, v);
         else if constexpr (sizeof(T) == 4) hw::write32(t.address, v);
         else if (const std::uint32_t aligned = t.address & ~3u; !(aligned >= 0x10008000u && aligned < 0x1000E000u)) {
-            // Registers where a write acts on bits (write 1 to clear or to toggle: INTC_STAT, INTC_MASK, D_STAT, timer flags) take the
-            // value as before; a read-modify-write would clear or toggle the bits of the lanes the store did not name.
             hw::write32(t.address, static_cast<std::uint32_t>(v));
         } else {
-            // Sub-word writes to a DMA channel's registers (e.g. sb to 0x10009001 clearing D1_CHCR.STR in Final Fantasy XII)
-            // modify only their byte/halfword lane within the aligned 32-bit register.
             const std::uint32_t shift = (t.address & 3u) * 8u;
             const std::uint32_t mask = (sizeof(T) == 1 ? 0xFFu : 0xFFFFu) << shift;
             const std::uint32_t word = (hw::read32(aligned) & ~mask) | ((static_cast<std::uint32_t>(v) << shift) & mask);
@@ -603,27 +568,17 @@ std::uint32_t physical(std::uint32_t a) {
 
 namespace {
 
-constexpr std::uint32_t kIpuBase = 0x10002000u;  // the IPU registers, 0x10002000..0x1000203F
+constexpr std::uint32_t kIpuBase = 0x10002000u;
 
-// Short ways for the two kinds of access a film player makes by the million (God of War II's opening film: 26 million accesses to the
-// RAM mirrors and 16 million to the IPU registers in a 2,600 frame run). They give what the long way through resolve() and hw::read32 /
-// hw::write32 gives, bit for bit; the access counter for the waiting-loop skip (hw::g_slow_seq) is still moved once per access.
-//  - RAM through a mirror: the inline path in memory.hpp only takes the first 32 MB at their own address; the same memory seen at
-//    0x20000000 / 0x30000000 (uncached), 0x80000000 / 0xA0000000 and so on comes here.
-//  - IPU registers, 32 and 64 bits: hw.cpp hands them to ipu::read32 / ipu::write32 after checks that no IPU address passes.
 inline std::uint8_t *ram_mirror(std::uint32_t p) { return p < 0x10000000u ? g_ram + (p & (kRamSize - 1)) : nullptr; }
 
-// The IPU registers, the same calls on both ways in: the first test in slow_ld32 / slow_ld64 / slow_st32 / slow_st64 below (the
-// address exactly as the game's code passes it, 0x10002000..0x1000203F: physical() leaves it as it is, it is no RAM mirror and not
-// INTC_STAT, so the long tests before the IPU's turn could only fall through) and load_fast / store_fast (the same registers seen
-// through a mirror such as 0xB0002000). God of War II's film makes about 20,000 of these accesses a frame.
 inline std::uint32_t ipu_load32(std::uint32_t p) {
     ++hw::g_slow_seq;
     return ipu::read32(p & ~3u) >> ((p & 3u) * 8u);
 }
 inline std::uint64_t ipu_load64(std::uint32_t p) {
     ++hw::g_slow_seq;
-    return ipu::read64(p);  // read32(p), read32(p + 4); reading a register changes nothing, so their order does not matter
+    return ipu::read64(p);
 }
 inline void ipu_store32(std::uint32_t p, std::uint32_t v) {
     ++hw::g_slow_seq;
@@ -635,14 +590,6 @@ inline void ipu_store64(std::uint32_t p, std::uint64_t v) {
     ipu::write32(p + 4, static_cast<std::uint32_t>(v >> 32));
 }
 
-// A few registers whose handler is a handful of whole-number steps: no float arithmetic and no call to anything that could do some (a transfer,
-// a vector unit, the sound processor, drawing). They are answered with the game's float settings left on; every other register goes through
-// read_slow() and write_slow(), which put the normal ones back first (fp::HostFloats), and that costs more than the access itself. God of
-// War II's film asks GIF_STAT 10,000 times a picture: libgraph's sceGsSyncPath waits for the GIF in a loop of seven instructions.
-//  - GIF_STAT (gif::read): the flags and one look at the clock.
-//  - The registers of the DMA channels (dmac::read and dmac::write), but not VIF1's (either may start a transfer that was put off) and not
-//    a write to a CHCR (it starts the transfer).
-// The counter for the waiting-loop skip (hw::g_slow_seq) is moved as resolve() moves it.
 constexpr std::uint32_t kGifStat = 0x10003020u;
 inline bool plain_channel(std::uint32_t a) { return a - 0x10008000u < 0x6000u && (a & 0xFF00u) != 0x9000u; }
 
@@ -651,10 +598,6 @@ inline T load_fast(std::uint32_t a) {
     const std::uint32_t p = physical(a);
     if (const std::uint8_t *host = ram_mirror(p)) {
         ++hw::g_slow_seq;
-        // A read through an uncached mirror is how a game looks at memory the IOP writes: what a SIF transfer delivers is read
-        // there, past the cache. The IOP runs behind the EE and catches up a slice at a time, so until now everything it wrote in
-        // a slice landed together and late; a loop that polls two transfers one after the other could find the second one done
-        // and the first one not. So the IOP is brought up to date before such a read (sync_iop_for_read: not when it is close).
         if ((a >> 29) == 1) sync_iop_for_read();
         return load<T>(host);
     }
@@ -702,7 +645,6 @@ std::uint16_t slow_ld16(std::uint32_t a) {
 std::uint32_t slow_ld32(std::uint32_t a) {
     if (g_loop_reads) [[unlikely]] loop_read(a);
     if (a - kIpuBase < 0x40u) return ipu_load32(a);
-    // INTC_STAT is read in a tight loop by every game that waits for the next picture (sceGsSyncV): a short way for it, same value
     if (a == 0x1000F000u || a == 0xB000F000u) return hw::read_intc_stat();
     if (a == kGifStat) {
         ++hw::g_slow_seq;
@@ -730,13 +672,12 @@ void slow_ld128(std::uint32_t a, Reg128 &out) {
     const Target t = resolve(a);
     if (t.host) std::memcpy(&out, t.host, 16);
     else if (t.region == Region::Io) {
-        const fp::HostFloats host;  // (ps2/fpu.hpp)
+        const fp::HostFloats host;
         hw::read128(t.address, out);
     }
     else std::memset(&out, 0, 16);
 }
 
-// Out of line (as when only memory.hpp called them), so that st*_other above stays a leaf with no stack frame.
 [[gnu::noinline]] void slow_st8(std::uint32_t a, std::uint8_t v) { store_fast(a, v); }
 [[gnu::noinline]] void slow_st16(std::uint32_t a, std::uint16_t v) { store_fast(a, v); }
 [[gnu::noinline]] void slow_st32(std::uint32_t a, std::uint32_t v) {
@@ -761,7 +702,7 @@ void slow_ld128(std::uint32_t a, Reg128 &out) {
     const Target t = resolve(a);
     if (t.host) std::memcpy(t.host, &v, 16);
     else if (t.region == Region::Io) {
-        const fp::HostFloats host;  // (ps2/fpu.hpp)
+        const fp::HostFloats host;
         hw::write128(t.address, v);
     }
     else unmapped("write128", a);

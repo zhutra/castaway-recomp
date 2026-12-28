@@ -19,11 +19,11 @@
 namespace ps2::gs::gpu {
 
 struct OverrideBlock {
-    std::uint32_t rel = 0;        // the first word of the block, counted from the start of the arena
+    std::uint32_t rel = 0;
     std::uint32_t words = 0;
-    std::uint64_t last_frame = 0; // the frame that last drew it; the block drawn least recently goes first
-    std::string pack_key;         // the pack file (plus region) the block belongs to ("" for a live .png override)
-    std::uint64_t tex_key = 0;    // the live .png texture the block belongs to (0 for a pack entry)
+    std::uint64_t last_frame = 0;
+    std::string pack_key;
+    std::uint64_t tex_key = 0;
 };
 
 class OverrideArena {
@@ -45,8 +45,6 @@ public:
     }
     std::size_t resident() const { return blocks_.size(); }
 
-    // Takes a range for a replacement: the first range of the free list that holds it. reused says the range comes from an evicted
-    // block, so the caller waits for the GPU before it writes over pixels a pending draw may still read.
     bool take(std::uint32_t words, std::uint32_t &out_rel, bool &reused) {
         reused = false;
         for (std::size_t i = 0; i < free_.size(); ++i) {
@@ -65,8 +63,6 @@ public:
         return false;
     }
 
-    // Frees a block; its range goes to the free list, joined with the ranges next to it, so the room of two evicted blocks can hold one
-    // block. The block itself is gone afterwards.
     void release(OverrideBlock *block) {
         if (!block) return;
         const std::uint32_t rel = block->rel, words = block->words;
@@ -78,7 +74,7 @@ public:
                 break;
             }
         }
-        if (!found) return;  // the block is not in the arena: its range must not go to the free list a second time
+        if (!found) return;
         std::size_t at = 0;
         while (at < free_.size() && free_[at].rel < rel) ++at;
         free_.insert(free_.begin() + static_cast<std::ptrdiff_t>(at), {rel, words, true});
@@ -95,13 +91,11 @@ public:
         }
     }
 
-    // Reserves room for a replacement: evicts the blocks drawn least recently (never one the frame in the making draws) until the room is
-    // there. The evicted blocks are reported so the caller can drop the replacements that pointed at them.
     bool reserve(std::uint32_t words, std::uint64_t frame, const std::string &pack_key, std::uint64_t tex_key,
                  OverrideBlock *&out_block, std::uint32_t &out_rel, bool &reused, std::vector<OverrideBlock> &evicted) {
-        if (words > capacity_) return false;  // it can never fit
+        if (words > capacity_) return false;
         if (!take(words, out_rel, reused)) {
-            if (!make_room(words, frame, evicted)) return false;  // the room cannot be made: the replacements that are there stay
+            if (!make_room(words, frame, evicted)) return false;
             if (!take(words, out_rel, reused)) return false;
         }
         auto block = std::make_unique<OverrideBlock>();
@@ -116,8 +110,6 @@ public:
     }
 
 private:
-    // Makes room for a request by evicting the blocks drawn least recently (never one the frame in the making draws). The victims are
-    // chosen before any of them is released: a request that cannot fit leaves the replacements that are there alone.
     bool make_room(std::uint32_t words, std::uint64_t frame, std::vector<OverrideBlock> &evicted) {
         std::vector<OverrideBlock *> victims;
         for (const auto &b : blocks_) {
@@ -125,7 +117,6 @@ private:
         }
         std::stable_sort(victims.begin(), victims.end(),
                          [](const OverrideBlock *a, const OverrideBlock *b) { return a->last_frame < b->last_frame; });
-        // Merge each victim into the interval map once: no re-sorting of the whole span list per victim.
         std::map<std::uint32_t, std::uint32_t> merged;
         std::uint32_t largest = 0;
         for (const auto &r : free_) {
@@ -155,7 +146,7 @@ private:
             add_span(victims[n]->rel, victims[n]->rel + victims[n]->words);
             if (largest >= words) { need = n + 1; break; }
         }
-        if (!need) return false;  // the room cannot be made
+        if (!need) return false;
         std::unordered_set<OverrideBlock *> gone;
         for (std::size_t n = 0; n < need; ++n) {
             evicted.push_back(*victims[n]);
@@ -182,11 +173,11 @@ private:
     struct FreeRange {
         std::uint32_t rel = 0;
         std::uint32_t words = 0;
-        bool written = false;  // the range holds pixels a pending draw may still read
+        bool written = false;
     };
     std::uint32_t capacity_ = 0;
     std::vector<std::unique_ptr<OverrideBlock>> blocks_;
-    std::vector<FreeRange> free_;  // the ranges the arena has left, sorted and joined
+    std::vector<FreeRange> free_;
 };
 
-}  // namespace ps2::gs::gpu
+}

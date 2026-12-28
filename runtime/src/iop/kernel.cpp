@@ -32,7 +32,6 @@ namespace kernel {
 
 bool g_trace_hle = false;
 bool g_trace_modules = false;
-// read by the interpreter's inline switch_pending() (kernel.hpp)
 bool g_switch = false;
 int g_nesting = 0;
 bool g_nested_done = false;
@@ -49,7 +48,7 @@ struct HleEntry {
     std::string library;
     std::uint32_t index;
     HleFunction function;
-    bool charged = false;  // PS2_IOP_HLE_CYCLES counts for it (g_hle_cycles)
+    bool charged = false;
 };
 
 struct Event {
@@ -68,8 +67,6 @@ struct Interrupt {
 
 std::vector<HleEntry> g_hle;
 
-// The library calls the IOP's own code made last (which, from where, by which thread), for the F9 report: a thread that asks the same
-// thing for ever shows here. Bookkeeping only, not in save states.
 struct RecentCall {
     std::uint32_t id = 0, ra = 0;
     int thread = 0;
@@ -79,12 +76,12 @@ RecentCall g_recent_calls[8];
 
 std::map<std::pair<std::string, std::uint32_t>, std::uint32_t> g_hle_ids;
 std::vector<std::pair<std::uint32_t, std::uint32_t>> g_hle_stubs;
-std::map<std::uint32_t, std::uint32_t> g_replaced;  // a loaded state's word at each stub place, before relink_hle_imports wrote the stub there
+std::map<std::uint32_t, std::uint32_t> g_replaced;
 std::map<std::string, std::uint32_t> g_hle_versions;
 std::map<std::string, std::uint32_t> g_libraries;
 std::map<std::string, HleModuleStart> g_hle_modules;
 std::map<int, Module> g_modules;
-std::map<int, std::string> g_module_paths;  // the path a module was linked from (argv[0] of its start routine); not part of a save state
+std::map<int, std::string> g_module_paths;
 int g_next_module = 1;
 
 std::map<int, Thread> g_threads;
@@ -92,11 +89,11 @@ int g_current = 0;
 Thread *g_current_thread = nullptr;
 int g_next_thread = 1;
 std::uint64_t g_order = 0;
-std::uint64_t g_switch_count = 0;  // thread switches so far (statistics for ReferSystemStatus; not part of the save state)
+std::uint64_t g_switch_count = 0;
 
 std::map<std::uint32_t, std::uint32_t> g_used;
 std::uint32_t g_kernel_top = kKernelBase;
-std::set<std::uint32_t> g_load_blocks;  // the blocks of g_used that came from modload's AllocLoadMemory: modules are placed inside them
+std::set<std::uint32_t> g_load_blocks;
 
 std::priority_queue<Event, std::vector<Event>, std::greater<Event>> g_events;
 std::uint64_t g_event_seq = 0;
@@ -104,20 +101,15 @@ std::uint64_t g_now = 0;
 std::uint64_t g_target = 0;
 std::uint64_t g_ee_remainder = 0;
 
-// The clock inside a slice (clock_now). g_now moves only when a slice of up to kSlice instructions has ended, so a driver that reads the
-// time twice in one slice saw no time pass. The interpreter counts `left` down from `given` and has it up to date whenever a library
-// function runs (op_hle in cpu.cpp; the compiled blocks never call one).
 struct Slice {
-    std::int64_t given = 0, left = 0;  // instructions of the running execute(); both 0 outside it
-    std::uint64_t ahead = 0;           // spent in call_guest before this execute(): g_now does not count a handler's instructions
-    std::uint64_t owed = 0;            // PS2_IOP_HLE_CYCLES: what a call took beyond the end of its slice
+    std::int64_t given = 0, left = 0;
+    std::uint64_t ahead = 0;
+    std::uint64_t owed = 0;
     std::uint64_t used() const { return static_cast<std::uint64_t>(given - std::max<std::int64_t>(0, left)) + owed; }
 };
 Slice g_slice;
-std::uint64_t g_clock_seen = 0;  // the largest time given out
+std::uint64_t g_clock_seen = 0;
 
-// PS2_IOP_HLE_CYCLES=<n>: a call into the IOP's kernel libraries (kChargedLibraries) takes n cycles. Off (0) by default: here a call takes
-// one instruction, on the console a few dozen to a few hundred. A test switch for a driver that times such calls; it moves every game's timing.
 std::int64_t g_hle_cycles = 0;
 bool charged_library(const std::string &name) {
     static const char *const kChargedLibraries[] = {"thbase", "thevent", "thsemap", "thmsgbx", "thfpool", "thvpool", "timrman", "intrman", "vblank"};
@@ -130,8 +122,6 @@ std::uint32_t g_return_stub = 0;
 std::uint32_t g_exit_stub = 0;
 std::set<std::pair<std::string, std::uint32_t>> g_missing_reported;
 
-// Most frames leave these hundreds of library functions untouched. A reboot
-// or a newly linked module can replace them during prediction.
 using Registry = std::tuple<decltype(g_hle), decltype(g_hle_ids), decltype(g_hle_stubs), decltype(g_hle_versions), decltype(g_hle_modules)>;
 std::optional<Registry> g_saved_registry;
 
@@ -233,8 +223,6 @@ void relink_hle_imports() {
     }
 }
 
-// A module comes from the disc or from the game's memory, so it is untrusted: every read is checked against the file, and a read
-// past its end gives 0 and marks the module bad (the loader then refuses it).
 struct Elf {
     const std::vector<std::uint8_t> &data;
     mutable bool bad = false;
@@ -254,8 +242,6 @@ struct Elf {
 void relocate(const Elf &elf, std::uint32_t base, std::uint32_t size, bool v2) {
     const std::uint32_t shoff = elf.u32(32);
     const std::uint16_t shentsize = elf.u16(46), shnum = elf.u16(48);
-    // The section headers and each relocation table (ELF spec, SHT_REL = 9: 8-byte entries) must lie inside the file; the loader
-    // refuses the module otherwise (elf.bad), before anything was relocated.
     for (std::uint32_t i = 0; i < shnum; ++i) {
         const std::uint64_t sh = shoff + std::uint64_t{i} * shentsize;
         if (!elf.has(sh, 24)) { elf.bad = true; return; }
@@ -350,11 +336,6 @@ void set_status(Cpu &c, std::uint32_t value) { c.status = value; }
 
 std::uint64_t now() { return g_now; }
 
-// What the console's timer shows: PCSX2 (IopCounters.cpp, psxRcntSync) and ps2sdk (threadman's thbase.c, GetSystemTime) both read a counter
-// that moves with every instruction. Two things need care. A handler's instructions are not part of g_now, so the thread it interrupted would read
-// less than the handler did: the largest value given out is the least the next read gets. And between two runs of the IOP the clock has to be
-// g_now again (a saved state and run-ahead's snapshot keep g_now only, and the EE must not hear of a time that has not come yet), so no
-// read gives more than the end of the run: a handler that is still busy then sees the clock wait there, for the rest of that handler.
 std::uint64_t clock_now() {
     const std::uint64_t t = g_now + g_slice.ahead + g_slice.used();
     g_clock_seen = std::max(g_clock_seen, std::min(t, std::max(g_now, g_target)));
@@ -419,9 +400,6 @@ int create_thread(std::uint32_t entry, std::uint32_t stack_size, int priority, s
     t.entry = entry;
     t.stack_size = (stack_size + 0xFFu) & ~0xFFu;
     t.stack = alloc(t.stack_size, 1);
-    // The console's thread manager fills a new stack with 0xFF, all but its top 0x30 bytes, unless the thread asks for no fill
-    // (TH_NO_FILLSTACK, 0x00100000): ps2sdk's thbase.h and threadman/src/thbase.c (AFL-2.0). A driver can read a stack word it never
-    // wrote and work only with the fill: Rayman 2: Revolution's UBISOUND.IRX left the sound muted without it (issue #256).
     constexpr std::uint32_t kNoFillStack = 0x00100000u;
     if (t.stack && t.stack_size > 0x30u && !(attr & kNoFillStack))
         for (std::uint32_t i = 0; i < t.stack_size - 0x30u; ++i) write8(t.stack + i, 0xFFu);
@@ -430,7 +408,6 @@ int create_thread(std::uint32_t entry, std::uint32_t stack_size, int priority, s
     t.attr = attr;
     t.option = option;
     g_threads[t.id] = t;
-    // A loaded current ID can name a thread that has not been created yet.
     if (t.id == g_current) set_current(g_current);
     if (g_trace_modules) std::fprintf(stderr, "[iop] thread %d entry 0x%08X prio %d\n", t.id, entry, priority);
     return t.id;
@@ -438,7 +415,6 @@ int create_thread(std::uint32_t entry, std::uint32_t stack_size, int priority, s
 
 bool delete_thread(int id) {
     auto it = g_threads.find(id);
-    // Other map nodes, including the cached current thread, survive this erase.
     if (it == g_threads.end() || it->second.status != kDormant || id == g_current) return false;
     if (it->second.stack) free(it->second.stack);
     g_threads.erase(it);
@@ -474,8 +450,6 @@ void ready(Thread &t) {
     g_switch = true;
 }
 
-// Among threads of one priority the smallest order runs. A thread keeps its order while it runs, so when something better or an interrupt
-// takes the processor away it is in front of its equals again, as on the console (ps2sdk thcommon.c, readyq_insert_front, AFL-2.0).
 void to_back(Thread &t) { t.order = ++g_order; }
 
 Thread *first_ready(int priority) {
@@ -528,7 +502,6 @@ std::uint32_t call_guest(std::uint32_t address, std::uint32_t a0, std::uint32_t 
     std::int64_t guard = 50'000'000;
     bool switch_wanted = g_switch;
     g_switch = false;
-    // the clock goes on from what the library call that led here has used of its slice, and comes back to it
     const Slice caller = g_slice;
     std::uint64_t ahead = caller.ahead + caller.used();
     while (!g_nested_done && guard > 0) {
@@ -625,9 +598,6 @@ std::uint32_t hle_stub(const HleFunction &function) {
     return at;
 }
 
-// A loaded state whose memory holds the stubs at other places than the ones they have now: put each stub where the state has it, and give
-// the old places back the words the state had there (they are data of the state, not stubs). All the old places are given back first and
-// the new ones written after, so a place that one stub leaves and another one takes ends up with the stub, in whatever order the moves come.
 void move_hle_stubs(const std::vector<std::pair<std::uint32_t, std::uint32_t>> &moves) {
     std::vector<std::pair<std::pair<std::uint32_t, std::uint32_t> *, std::uint32_t>> found;
     for (const auto &[from, to] : moves)
@@ -679,10 +649,6 @@ int module_at(std::uint32_t address) {
     return 0;
 }
 
-// ---- modload's load memory, stopping and unloading. Rules from ps2sdk (AFL-2.0): iop/system/modload/src/modload.c. ----
-
-// Every module in a block has 0x40 bytes in front of it (16 for the block's list, 0x30 for loadcore's record of the module). The block's own
-// list head takes its first 0x20 bytes. The console keeps the list in the block; here it follows from g_modules, and the bytes stay as they are.
 constexpr std::uint32_t kBlockHead = 0x20, kModuleHead = 0x40, kModuleRecord = 0x30;
 
 std::uint32_t module_end(const Module &m) { return m.base + ((m.size + 15u) & ~15u); }
@@ -707,7 +673,6 @@ std::int32_t free_load_memory(std::uint32_t address) {
     return 0;
 }
 
-// Where a module of `size` bytes goes in the block at `addr` (load_memory_helper there); a negative error when it cannot.
 std::int64_t place_in_block(std::uint32_t addr, std::uint32_t offset, std::uint32_t size) {
     const std::uint32_t block = phys(addr);
     if (!g_load_blocks.count(block)) return kErrorNoMemory;
@@ -723,15 +688,11 @@ std::int64_t place_in_block(std::uint32_t addr, std::uint32_t offset, std::uint3
     if (end > kRamSize) return kErrorNoMemory;
     for (const auto &[id, m] : g_modules)
         if (in_block(m, block) && at < module_end(m) && end > m.base - kModuleHead) return kErrorMemInUse;
-    // modload does not compare with the end of the block either: the game that places a module there has to know its size
     if (end > std::uint64_t{block} + g_used[block])
         std::fprintf(stderr, "[iop] a module placed at 0x%08X goes past the end of its block (0x%08X, 0x%X bytes)\n", static_cast<std::uint32_t>(at) + kModuleHead, block, g_used[block]);
     return static_cast<std::int64_t>(at + kModuleHead);
 }
 
-// A module goes: its libraries can no longer be linked against, its memory (or its place in a block) is free. Other modules' stubs that were
-// linked to it stay as they are, as on the console. Its code needs no hook: the interpreter and the compiled blocks compare every block
-// with RAM after a call into the kernel (cpu.cpp).
 void remove_module(int id) {
     const auto it = g_modules.find(id);
     if (it == g_modules.end()) return;
@@ -859,7 +820,7 @@ void call_hle(Cpu &c, std::uint32_t id) {
     }
     {
         using namespace kernel;
-        const int thread = g_nesting ? 0 : g_current;  // 0: an interrupt handler
+        const int thread = g_nesting ? 0 : g_current;
         RecentCall *slot = g_recent_calls;
         for (RecentCall &r : g_recent_calls) {
             if (r.id == id && r.ra == c.r[31] && r.thread == thread && r.count) { slot = &r; break; }
@@ -904,7 +865,6 @@ std::uint64_t run_impl(std::uint64_t ee_cycles, bool stop_on_ee_interrupt) {
     const std::uint64_t start_rem = g_ee_remainder;
     const std::uint32_t dmac0 = stop_on_ee_interrupt ? ps2::hw::dmac_pending() : 0u;
     const std::uint32_t intc0 = stop_on_ee_interrupt ? ps2::hw::intc_pending() : 0u;
-    // Not while a handler has been given a time that g_now has yet to reach (clock_now): between two runs the clock is g_now.
     auto ee_woken = [&]() {
         return stop_on_ee_interrupt && g_now > start_now && g_now >= g_clock_seen &&
                ((ps2::hw::dmac_pending() & ~dmac0) != 0u || (ps2::hw::intc_pending() & ~intc0) != 0u);
@@ -914,23 +874,16 @@ std::uint64_t run_impl(std::uint64_t ee_cycles, bool stop_on_ee_interrupt) {
     g_target = orig_target;
     g_ee_remainder %= kClockDivider;
     std::vector<Event> deferred;
-    const Slice outer = std::exchange(g_slice, Slice{});  // a SIF call answered inside a library call brings the IOP up to date: run() in run()
+    const Slice outer = std::exchange(g_slice, Slice{});
     bool stopped_early = false;
     while (g_now < g_target) {
         deferred.clear();
         const Thread *running = g_suspended ? current() : nullptr;
-        // A thread inside CpuSuspendIntr cannot be preempted: interrupt delivery and thread
-        // switching wait for CpuResumeIntr. The SPU2 and the DMA controller, however, keep
-        // running: a game that enters a critical section to wait for a voice transfer or a
-        // DMA to finish (Dynasty Warriors 4 does, polling a voice's NAX) must not deadlock.
         const bool deliverable = !running || running->status != kRun;
         while (!g_events.empty() && g_events.top().at <= g_now) {
             const Event due = g_events.top();
             const bool hardware = due.job.kind == kJobSpuTick || due.job.kind == kJobDmaDone;
             if (!deliverable && !hardware) {
-                // Software events wait for CpuResumeIntr; hardware that is independent of interrupts
-                // must not be stuck behind them, or a guest polling SPU2/DMA inside a critical section
-                // deadlocks (Dynasty Warriors 4 waits like that for a voice's NAX).
                 deferred.push_back(due);
                 g_events.pop();
                 continue;
@@ -949,7 +902,6 @@ std::uint64_t run_impl(std::uint64_t ee_cycles, bool stop_on_ee_interrupt) {
             stopped_early = true;
             break;
         }
-        // Jobs and interrupt handlers can fault or change the current thread.
         if (!current()) {
             const std::uint64_t next = g_events.empty() ? g_target : std::min(g_target, g_events.top().at);
             g_now = std::max(g_now, next);
@@ -982,7 +934,7 @@ std::uint64_t run_impl(std::uint64_t ee_cycles, bool stop_on_ee_interrupt) {
     return ee_cycles;
 }
 
-}  // namespace
+}
 
 void run(std::uint64_t ee_cycles) { (void)run_impl(ee_cycles, false); }
 
@@ -998,7 +950,6 @@ void dump() {
                      id == g_current ? g_cpu.pc : t.context.pc, wait_words(t).c_str());
 }
 
-// The name of the module whose code holds an address, for the thread list ("" when none does).
 static std::string module_of(std::uint32_t address) {
     for (const auto &[id, m] : kernel::g_modules)
         if (address >= m.base && address - m.base < m.size) return m.name;
@@ -1044,7 +995,6 @@ std::string thread_report() {
         out += '\n';
     }
     if (dormant) out += "    (IOP threads that exist but are not started: " + std::to_string(dormant) + ")\n";
-    // What the IOP's code did in the last 2 seconds of its own time: the loop of a thread that never stops is in these lines.
     constexpr std::uint64_t kSecond = 36864000;
     std::vector<const RecentCall *> calls;
     for (const RecentCall &r : g_recent_calls)
@@ -1086,7 +1036,6 @@ std::int32_t load_module_buffer(const std::vector<std::uint8_t> &data, const std
     return id;
 }
 
-// Link a module into IOP memory without running it (modload's LoadModuleBuffer links, StartModule runs it later).
 std::int32_t link_module(const std::vector<std::uint8_t> &data, const std::string &path, const Placement *place) {
     using namespace kernel;
     const std::int32_t not_a_module = place ? kErrorIllegalObject : -1;
@@ -1122,8 +1071,6 @@ std::int32_t link_module(const std::vector<std::uint8_t> &data, const std::strin
     const std::uint32_t entry = elf.u32(std::uint64_t{iopmod} + 4), gp = elf.u32(std::uint64_t{iopmod} + 8);
     const std::uint64_t sizes = std::uint64_t{elf.u32(std::uint64_t{iopmod} + 12)} + elf.u32(std::uint64_t{iopmod} + 16) + elf.u32(std::uint64_t{iopmod} + 20);
     const std::uint64_t whole = std::max<std::uint64_t>(mem_size, sizes);
-    // ELF spec: the file contents (p_filesz) lie inside the file and are no larger than the segment in memory; and the module has
-    // to fit in the IOP's 2 MiB. Anything else would copy past the module's block or wrap the sizes round 4 GiB.
     if (elf.bad) return refuse("its iopmod record lies past the end of the file");
     if (!elf.has(load_off, load_size)) return refuse("its contents lie past the end of the file");
     if (whole >= kRamSize) return refuse("it is larger than the IOP's memory");
@@ -1151,8 +1098,6 @@ std::int32_t link_module(const std::vector<std::uint8_t> &data, const std::strin
     }
     link_imports(base, total);
 
-    // A module the EE sent as a buffer has no file name: it is known by the name in its own header (the iopmod record, version first,
-    // then the name), which is what SearchModuleByName looks for (Tekken 5 asks the IOP for "mcserv" before it starts the memory card).
     std::string module_name = name;
     if (path == "buffer" && iopmod + 26 < data.size()) {
         const char *text = reinterpret_cast<const char *>(data.data() + iopmod + 26);
@@ -1167,9 +1112,6 @@ std::int32_t link_module(const std::vector<std::uint8_t> &data, const std::strin
 
 namespace {
 
-// Run a module's entry on a thread of its own, with `argv[0]` and the arguments behind it (one after the other, each with its 0). To stop a
-// module modload calls the same entry with the negative number of arguments. `done` is called when it returns, `after` when its stack and
-// arguments are free again; both get what it returned.
 void run_entry(int id, const std::string &name, const std::string &args, bool stop, std::function<void(std::uint32_t)> done,
                std::function<void(std::uint32_t)> after) {
     using namespace kernel;
@@ -1193,16 +1135,12 @@ void run_entry(int id, const std::string &name, const std::string &args, bool st
     }
     set_ram32(argv_at + 4u * static_cast<std::uint32_t>(argv.size()), 0);
 
-    // Real IOP LOADCORE runs module _start on a small temporary stack (4 KiB); keeping it at 4 KiB
-    // avoids overflowing tight IOP heap reservations (e.g. Ratchet: Deadlocked reserving top IOP RAM).
     const int tid = create_thread(module.entry, 0x1000u, kDefaultModulePriority, module.gp, 0x02000000u, 0);
     Thread *t = thread(tid);
     t->on_exit = [tid, argv_at, done = std::move(done), after = std::move(after)]() {
         const std::uint32_t result = thread(tid)->context.r[2];
         done(result);
         free(argv_at);
-        // Free the temporary module-start thread stack once _start returns so loading multiple
-        // modules does not leak IOP RAM (e.g. Ratchet: Deadlocked reserving top IOP RAM).
         if (Thread *mt = thread(tid); mt && mt->stack) {
             free(mt->stack);
             mt->stack = 0;
@@ -1220,8 +1158,6 @@ void set_module_state(int id, unsigned state) {
 
 }
 
-// Run the start routine of a linked module on a thread of its own; `done(module, result)` is called when it returns. False when there
-// is no such module or it has nothing to run (a module handled natively).
 bool start_module(int id, const std::string &args, std::function<void(int, int)> done) {
     using namespace kernel;
     const auto found = g_modules.find(id);
@@ -1237,7 +1173,6 @@ bool start_module(int id, const std::string &args, std::function<void(int, int)>
         if (g_trace_modules) std::fprintf(stderr, "[iop] module %d started, result %d\n", id, static_cast<std::int32_t>(result));
         const auto it = g_modules.find(id);
         if ((result & 3u) != 1u || it == g_modules.end()) return;
-        // It does not stay. Its place in a block has to be free for the next module; one with memory of its own stays in the list, as before.
         if (it->second.flags & kModuleInBlock) {
             remove_module(id);
         } else {
@@ -1263,7 +1198,6 @@ std::int32_t stop_module(int id, int caller, const std::string &args, std::funct
     if (caller == id) return kErrorCannotStop;
     set_module_state(id, kModuleStopping);
     run_entry(id, "other", args, true, [id, done = std::move(done)](std::uint32_t result) {
-        // 1: stopped. 0 and 2: it stays, and with 0 modload leaves the "may be stopped" flag as it was.
         const unsigned kind = result & 3u;
         set_module_state(id, kind == 1 ? kModuleStopped : kind == 3 ? 0u : static_cast<unsigned>(kModuleStarted));
         done(kind == 0 || kind == 2 ? static_cast<int>(kErrorCannotStop) : id, static_cast<int>(result));
@@ -1285,7 +1219,7 @@ void set_trace(bool modules_on, bool hle_on) {
 namespace ps2::iop::kernel {
 
 static void disk_objects(ps2::state::Stream &s) {
-    if (!s.saving()) {  // what ran before the load is not this machine's past
+    if (!s.saving()) {
         for (RecentCall &r : g_recent_calls) r = RecentCall{};
         for (hw::RecentRead &r : hw::g_recent_reads) r = hw::RecentRead{};
     }
@@ -1315,8 +1249,6 @@ static void disk_objects(ps2::state::Stream &s) {
         s.pod(t.suspended);
     };
     if (s.loading()) {
-        // Loading clears and rebuilds the map in place. If it stops halfway, look up
-        // the old ID in the part still present, just as on a successful map read.
         g_current_thread = nullptr;
         try {
             s.map(g_threads, thread_fields);
@@ -1328,8 +1260,6 @@ static void disk_objects(ps2::state::Stream &s) {
     } else {
         s.map(g_threads, thread_fields);
     }
-    // The flags lie in the upper half of the module's id, which a state always had as 0 there: the layout is the same, and a module of an
-    // older state has flags 0 (not known).
     s.map(g_modules, [&s](Module &m) {
         std::uint32_t id = (static_cast<std::uint32_t>(m.id) & 0xFFFFu) | static_cast<std::uint32_t>(m.flags) << 16;
         s.pod(id);
@@ -1343,7 +1273,6 @@ static void disk_objects(ps2::state::Stream &s) {
     if (s.loading())
         for (auto &[id, m] : g_modules) m.id = id;
     s.string_map(g_libraries, [&s](std::uint32_t &table) { s.pod(table); });
-    // A block's size is a multiple of 0x100: its lowest bit says that the block came from AllocLoadMemory. Older states have it 0.
     if (s.saving()) {
         auto used = g_used;
         for (const std::uint32_t block : g_load_blocks) if (const auto it = used.find(block); it != used.end()) it->second |= 1u;
@@ -1378,7 +1307,6 @@ void state(ps2::state::Stream &s) {
     s.tag("iopkern");
     if (s.saving() && g_nesting) throw std::runtime_error("the IOP is inside a guest call");
     if (s.transient()) {
-        // Keep on_exit and scheduled actions alive, even mid-module-start.
         checkpoint_object<g_threads>(s);
         checkpoint_object<g_modules>(s);
         checkpoint_object<g_module_paths>(s);
@@ -1403,7 +1331,6 @@ void state(ps2::state::Stream &s) {
     s.pod(g_next_thread);
     s.pod(g_next_module);
     s.pod(g_order);
-    // A state of an older build counts the places of rotated threads from 2^40, apart from the others: go on behind them.
     if (s.loading())
         for (const auto &[id, t] : g_threads) g_order = std::max(g_order, t.order);
     s.pod(g_switch);
@@ -1416,7 +1343,7 @@ void state(ps2::state::Stream &s) {
     s.pod(g_nested_done);
     s.pod(g_return_stub);
     s.pod(g_exit_stub);
-    if (s.loading()) g_clock_seen = g_now;  // no read before the save gave more (clock_now), and the state may be older than this run
+    if (s.loading()) g_clock_seen = g_now;
     if (s.loading() && !s.transient()) relink_hle_imports();
 }
 
@@ -1428,7 +1355,7 @@ void state(ps2::state::Stream &s) {
     s.tag("iop");
     s.pod(g_cpu);
     s.pages(g_ram, kRamSize);
-    if (s.transient()) s.bytes(g_ram + kRamSize, 16);  // unaligned accesses can reach the guard
+    if (s.transient()) s.bytes(g_ram + kRamSize, 16);
     kernel::state(s);
     kernel::libs_state(s);
     kernel::cdvd_state(s);

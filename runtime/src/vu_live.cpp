@@ -5,7 +5,6 @@
 
 #ifdef __EMSCRIPTEN__
 
-// The browser build has its own compiler for vector programs (vu_jit_web.cpp): nothing to do here.
 namespace ps2::vu::live {
 std::atomic<bool> g_ready{false};
 std::atomic<bool> g_ready_vu0{false};
@@ -16,7 +15,7 @@ void unknown_vu0(std::uint64_t, std::uint32_t, const std::uint8_t *) {}
 void note_call(std::uint64_t, int) {}
 std::vector<Program> take() { return {}; }
 std::vector<Program> take_vu0() { return {}; }
-}  // namespace ps2::vu::live
+}
 
 #else
 
@@ -39,12 +38,10 @@ std::vector<Program> take_vu0() { return {}; }
 #include <unordered_set>
 #include <vector>
 
-// The headers the generated code includes, embedded in the runner (cmake/embed.cmake) so the library is compiled against exactly the
-// layouts this runner has, whatever sits next to it.
 extern const char kLiveHdrCpu[], kLiveHdrFpu[], kLiveHdrVu[], kLiveHdrVuOps[];
 
 namespace fs = std::filesystem;
-namespace lb = ::ps2::live;  // what vector programs and main processor code share: compiler, processes, libraries (live_build.cpp)
+namespace lb = ::ps2::live;
 
 namespace ps2::vu::live {
 
@@ -58,7 +55,6 @@ using Clock = lb::Clock;
 constexpr std::size_t kCodeSize = 16384;
 constexpr std::size_t kVu0CodeSize = 4096;
 
-// Mix the unit bit into the dedup/priority key so VU0 and VU1 programs never collide in seen/calls.
 std::uint64_t unit_key(int unit, std::uint64_t key) {
     return unit == 0 ? (key ^ 0x9E3779B97F4A7C15ull) : key;
 }
@@ -70,8 +66,6 @@ struct Pending {
     std::vector<std::uint8_t> code;
 };
 
-// ---------------------------------------------------------------------------------------------------------------- state
-
 struct State {
     std::mutex mutex;
     std::condition_variable wake;
@@ -79,16 +73,16 @@ struct State {
     std::vector<Program> done;
     std::vector<Program> done_vu0;
     std::unordered_set<std::uint64_t> seen;
-    std::unordered_map<std::uint64_t, std::uint32_t> calls;  // interpreted calls of programs waiting to be built
-    std::size_t chunk = 24;      // programs in one library at most: the busiest go first, so a scene gets fast soon
-    std::size_t first_chunk = 2;  // the first library of a run is small: it is linked before a short run ends, and the next run loads it
+    std::unordered_map<std::uint64_t, std::uint32_t> calls;
+    std::size_t chunk = 24;
+    std::size_t first_chunk = 2;
     bool first_taken = false;
     bool with_targets = false;
     bool stopping = false;
-    bool end_asked = false;  // stop_at_run_end was called (the thread that ends the run)
+    bool end_asked = false;
     bool worker = false;
     bool busy = false;
-    std::atomic<bool> working{false};  // the worker makes a library (set under mutex)
+    std::atomic<bool> working{false};
     fs::path cache;
     fs::path compiler;
     std::uint64_t stamp = 0;
@@ -100,7 +94,7 @@ struct State {
     bool keep_work = false;
 };
 
-State *g = nullptr;  // never freed: the worker may still run while the process ends
+State *g = nullptr;
 
 double seconds_since(Clock::time_point t) { return lb::seconds_since(t); }
 
@@ -120,9 +114,6 @@ std::vector<std::string> compile_flags() {
     return lb::compile_flags(opt);
 }
 
-// ---------------------------------------------------------------------------------------------------------------- loading
-
-// Loads one library of the cache and queues its programs for the vector unit. False when it is not usable.
 bool load_library(const fs::path &path, std::size_t &count) {
     void *library = lb::open_library(path);
     if (!library) return false;
@@ -130,8 +121,8 @@ bool load_library(const fs::path &path, std::size_t &count) {
     using InitFn = const Program *(*)(const LiveHost *, std::uint32_t *);
     const auto stamp = reinterpret_cast<StampFn>(lb::find_symbol(library, "ps2_vu_live_stamp"));
     const auto init = reinterpret_cast<InitFn>(lb::find_symbol(library, "ps2_vu_live_init"));
-    if (!stamp || !init || stamp() != g->stamp) return false;  // stays loaded: it cannot be unloaded safely, and it is rare
-    crash::note_live_library(crash::Thread::LiveVu, reinterpret_cast<const void *>(init));  // a crash in it is named as live VU code
+    if (!stamp || !init || stamp() != g->stamp) return false;
+    crash::note_live_library(crash::Thread::LiveVu, reinterpret_cast<const void *>(init));
     static const LiveHost host = {
         &ps2::vu::interpret,
         &ps2::vu::interpret_pipe,
@@ -178,12 +169,8 @@ bool is_cache_library(const fs::path &p, std::string &prefix) {
     return true;
 }
 
-
-// ---------------------------------------------------------------------------------------------------------------- building
-
 using lb::Timing;
 
-// Makes the library for a batch and loads it. False when it could not be built (the reason is in the log).
 bool build(const std::vector<Pending> &batch, const std::string &id, Timing &timing, std::size_t &programs) {
     const fs::path work = g->cache / ("work-" + id);
     const fs::path src = work / "src";
@@ -193,15 +180,13 @@ bool build(const std::vector<Pending> &batch, const std::string &id, Timing &tim
 
     std::vector<vurecomp::Input> inputs;
     for (const Pending &p : batch) inputs.push_back({p.key, p.entry, p.code, p.unit});
-    // A few programs per file, so that the files can be compiled side by side: a file costs about the same however many programs it holds
-    // once it is large, but every file has to read the headers once.
     const std::size_t per_file = std::clamp<std::size_t>((batch.size() * 3 / 2 + g->jobs - 1) / g->jobs, 1, 8);
     const vurecomp::Result generated = vurecomp::generate_files(std::move(inputs), src, g->stamp, per_file, g->with_targets);
     programs = generated.programs;
     timing.generate = seconds_since(t);
     if (generated.programs == 0) {
         fs::remove_all(work, error);
-        return true;  // nothing the generator can compile: they stay with the interpreter
+        return true;
     }
 
     lb::Job job;
@@ -222,7 +207,6 @@ bool build(const std::vector<Pending> &batch, const std::string &id, Timing &tim
     }
     if (!lb::compile_and_link(job, timing)) return false;
 
-    // Into the cache under its final name (the stamp of this runner in front, so a runner of another version leaves it alone).
     const fs::path final_path = g->cache / (hex(g->stamp >> 32, 8) + "-" + id + lb::kLibraryExtension);
     fs::rename(job.library, final_path, error);
     if (error) {
@@ -250,12 +234,10 @@ void worker() {
             if (g->stopping) return;
             delay = !g->busy;
         }
-        // Wait a moment after a quiet time: a new scene brings its programs within a second or two, and one library for them is cheaper than many.
         if (delay) std::this_thread::sleep_for(std::chrono::milliseconds(g->delay_ms));
         {
             std::lock_guard lock(g->mutex);
             if (g->stopping) return;
-            // The busiest programs first (calls counted since they were met), a chunk at a time; the rest waits for the next round.
             std::sort(g->pending.begin(), g->pending.end(), [](const Pending &a, const Pending &b) {
                 const auto ca = g->calls.find(unit_key(a.unit, a.key)), cb = g->calls.find(unit_key(b.unit, b.key));
                 return (ca == g->calls.end() ? 0u : ca->second) > (cb == g->calls.end() ? 0u : cb->second);
@@ -270,7 +252,7 @@ void worker() {
         const auto began = Clock::now();
         {
             std::lock_guard lock(g->mutex);
-            g->busy = !g->pending.empty();  // more are waiting: the next chunk starts at once
+            g->busy = !g->pending.empty();
         }
         const std::string id = hex(static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::now().time_since_epoch()).count()), 11);
         Timing timing;
@@ -306,14 +288,13 @@ void stop() {
     g->wake.notify_all();
 }
 
-// os::at_run_end: true once the worker makes no library any more. One that only waits for programs uses nothing that goes with the process.
 bool stop_at_run_end() {
     if (!g->end_asked) stop();
     g->end_asked = true;
     return !g->working.load();
 }
 
-}  // namespace
+}
 
 void start(const std::string &cache) {
     if (g || cache.empty()) return;
@@ -327,9 +308,8 @@ void start(const std::string &cache) {
     if (const std::string v = ps2::os::env("PS2_VU_LIVE_CHUNK"); !v.empty()) g->chunk = std::clamp<std::size_t>(std::strtoul(v.c_str(), nullptr, 10), 1, 4096);
     if (const std::string v = ps2::os::env("PS2_VU_LIVE_FIRST_CHUNK"); !v.empty()) g->first_chunk = std::clamp<std::size_t>(std::strtoul(v.c_str(), nullptr, 10), 1, 4096);
     g->with_targets = ps2::os::env("PS2_VU_LIVE_TARGETS") == "1";
-    lb::use_environment();  // PS2_VU_LIVE_PRIORITY and PS2_VU_LIVE_STARVE_S, see docs/vu-live.md
+    lb::use_environment();
 
-    // The stamp says which libraries this runner may load: the generator, the headers and the flags that went into them.
     std::uint64_t h = 0xCBF29CE484222325ull;
     h = fnv(h, vurecomp::kGeneratorVersion, std::strlen(vurecomp::kGeneratorVersion));
     for (const char *text : {kLiveHdrCpu, kLiveHdrFpu, kLiveHdrVu, kLiveHdrVuOps}) h = fnv(h, text, std::strlen(text));
@@ -338,7 +318,6 @@ void start(const std::string &cache) {
     h = fnv(h, &regs, sizeof regs);
     g->stamp = h;
 
-    // What earlier runs left: load it now, and clear out what another version made.
     std::size_t loaded = 0, files = 0;
     std::error_code error;
     if (fs::is_directory(g->cache, error)) {
@@ -350,7 +329,7 @@ void start(const std::string &cache) {
                 if (prefix == mine) libraries.push_back(e.path());
                 else fs::remove(e.path(), error);
             } else if (e.is_directory() && ps2::os::utf8(e.path().filename()).rfind("work-", 0) == 0) {
-                fs::remove_all(e.path(), error);  // a build the last run did not finish
+                fs::remove_all(e.path(), error);
             }
         }
         std::sort(libraries.begin(), libraries.end());
@@ -368,7 +347,7 @@ void start(const std::string &cache) {
     }
     g->worker = true;
     say("compiling vector programs the build does not know with %s, into %s", ps2::os::utf8(g->compiler).c_str(), cache.c_str());
-    ps2::os::at_exit(stop);  // (lb::stop_all() is registered by the toolchain itself; this also wakes the worker)
+    ps2::os::at_exit(stop);
     ps2::os::at_run_end(stop_at_run_end);
     std::thread([] {
         if (!lb::write_headers(g->cache / "include", {{"cpu.hpp", kLiveHdrCpu}, {"fpu.hpp", kLiveHdrFpu}, {"vu.hpp", kLiveHdrVu}, {"vu_ops.hpp", kLiveHdrVuOps}})) {
@@ -433,6 +412,6 @@ std::vector<Program> take_vu0() {
     return out;
 }
 
-}  // namespace ps2::vu::live
+}
 
 #endif

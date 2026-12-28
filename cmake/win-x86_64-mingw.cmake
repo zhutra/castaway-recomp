@@ -8,7 +8,6 @@ set(CMAKE_C_COMPILER "${_LLVM_MINGW_ROOT}/bin/x86_64-w64-mingw32-clang")
 set(CMAKE_CXX_COMPILER "${_LLVM_MINGW_ROOT}/bin/x86_64-w64-mingw32-clang++")
 set(CMAKE_RC_COMPILER "${_LLVM_MINGW_ROOT}/bin/x86_64-w64-mingw32-windres")
 
-# Clear host environment flags (such as Conda's Linux ELF-only -Wl,-z,relro / -rpath-link)
 set(ENV{CFLAGS} "")
 set(ENV{CXXFLAGS} "")
 set(ENV{CPPFLAGS} "")
@@ -31,5 +30,4 @@ set(CMAKE_FIND_ROOT_PATH_MODE_LIBRARY ONLY)
 set(CMAKE_FIND_ROOT_PATH_MODE_INCLUDE ONLY)
 set(CMAKE_FIND_ROOT_PATH_MODE_PACKAGE ONLY)
 
-# The single-file pack has no DLL next to it: SDL2 and winpthread are linked in (see PS2_WIN_STATIC in CMakeLists.txt)
 set(PS2_WIN_STATIC ON CACHE BOOL "Link ps2run.exe fully static" FORCE)

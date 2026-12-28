@@ -15,8 +15,6 @@ def warn(message):
 
 
 def safe_name(name):
-    # An ISO 9660 name is raw bytes from the image: one that is "." or "..", or holds a path separator, a drive colon or a
-    # control byte, would make a path outside the destination folder. Real discs use only letters, digits, "_" and ".".
     return name not in ('', '.', '..') and not any(c in '/\\:' or ord(c) < 32 for c in name)
 
 
@@ -67,8 +65,6 @@ class Image:
             yield from self.walk(layer, lba, size, '', 0, set())
 
     def walk(self, layer, lba, size, prefix, depth, seen):
-        # A damaged or crafted image: a directory that points back at a parent is walked once, one that is too deep, too large or
-        # whose records run past its end is left out with a warning, and one past the end of the file stops with an error.
         if depth > 16 or layer.base + lba in seen:
             return
         seen.add(layer.base + lba)
@@ -84,7 +80,6 @@ class Image:
             if length == 0:
                 offset = (offset // SECTOR + 1) * SECTOR
                 continue
-            # ISO 9660 (ECMA-119 9.1): a directory record is 33 bytes plus the name, all inside the directory
             if length < 34 or offset + length > len(data) or 33 + data[offset + 32] > length:
                 warn('damaged directory %r at sector %d: a record runs past its end (left out)' % (prefix, layer.base + lba))
                 return
@@ -207,7 +202,6 @@ def open_source(source):
                 if not line.upper().startswith('FILE'):
                     continue
                 parts = line.split('"')
-                # FILE "name with spaces.bin" BINARY, or FILE name.bin BINARY
                 name = parts[1] if len(parts) >= 3 else (line.split()[1] if len(line.split()) >= 2 else '')
                 path = os.path.join(os.path.dirname(source), name.replace('\\', os.sep))
                 if not name or not os.path.isfile(path):
@@ -229,7 +223,6 @@ def to_iso(source, target):
                 dst.write(first)
                 shutil.copyfileobj(src, dst, 1 << 24)
             else:
-                # the mode byte of the header: 1 = 2048 bytes follow the header, 2 (XA) = an 8-byte subheader comes first
                 start = 16 if first[15] == 1 else 24
                 sector = first
                 while len(sector) == RAW_SECTOR and sector[:12] == SYNC:
@@ -251,7 +244,6 @@ def main():
     parser.add_argument('--limit', type=int, default=64, help='MiB; larger files stay in the image unless named')
     args = parser.parse_args()
     if args.command == 'iso':
-        # iso <source> <target.iso>: source is an .iso, .bin, .img, .cue or a .zip holding one (follows upstream 0d72093)
         if not args.destination:
             parser.error('iso needs the .iso file to write')
         to_iso(args.image, args.destination)
