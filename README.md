@@ -1,4 +1,7 @@
-# TS2 Castaway: Recompiled
+<p align="center">
+<img width="80" src="./castaway/icon.png" />
+<h1 align="center">TS2 Castaway: Recompiled</h1>
+</p>
 
 Play 💿 `SLUS-21664` (PlayStation 2, USA) natively on Windows, Linux and handheld PCs. This unofficial port statically recompiles the game's original code into C++, so it runs directly on your computer.
 
@@ -37,10 +40,11 @@ Play 💿 `SLUS-21664` (PlayStation 2, USA) natively on Windows, Linux and handh
 Get the **Windows** or **Linux** download from the [**Releases** page](https://github.com/zhutra/castaway-recomp/releases/latest).
 
 1. Unpack the download into a new folder
-2. Open the `.exe` file (Windows) or the `.sh` file (Linux)
+2. Run the `.exe`, or the `.sh` or `.AppImage` 
 3. Choose "**Select disc**" and pick your disc image
 
-> Works on **Windows** 10 or newer (tested through Wine), **Linux** with glibc 2.35 or newer (2022)
+> **Windows** 10 or newer (tested through Wine)  
+> **Linux** with glibc 2.35 or newer (2022)
 
 ## Controls
 
@@ -67,7 +71,11 @@ With the button layout **DualShock**, `Circle` is `B` and `Triangle` is `Y`, as 
 
 Saves and settings are in the `play` folder, next to the program. The memory card is in `play/castaway.ps2`.
 
+With [RecompLauncher](https://recomplauncher.com/), it's in `recompdata` inside the game's folder, and updates keep it.
+
 To update, unpack the new version into a **new** folder and copy your old `play` folder into it. Check that your save is there before you delete the old folder.
+
+If you open or install the AppImage, the `play` folder is in `~/.local/share/` instead. To update, just replace the `.AppImage` file.
 
 ## Credits
 
