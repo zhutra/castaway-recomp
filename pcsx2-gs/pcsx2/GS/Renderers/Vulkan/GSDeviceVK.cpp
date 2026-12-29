@@ -324,6 +324,55 @@ GSDeviceVK::GPUList GSDeviceVK::EnumerateGPUs(VkInstance instance)
 	return gpus;
 }
 
+#ifdef PCSX2_GS_LIBRARY // ps2-native-recomp: a dedicated graphics card before a built-in one, unless the player chose one for Vulkan
+static size_t s_gpu = 0;
+static size_t s_gpu_count = 0;
+
+bool GSDeviceVK::UseNextGPU()
+{
+	if (s_gpu + 1 >= s_gpu_count)
+		return false;
+	s_gpu++;
+	return true;
+}
+
+static VkPhysicalDevice FastestGPU(const GSDeviceVK::GPUList& gpus)
+{
+	const auto kind = [](VkPhysicalDevice device) {
+		VkPhysicalDeviceProperties props = {};
+		vkGetPhysicalDeviceProperties(device, &props);
+		return props.deviceType;
+	};
+	const auto rank = [&kind](const auto& gpu) {
+		switch (kind(gpu.first))
+		{
+			case VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU: return 0;
+			case VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU: return 1;
+			case VK_PHYSICAL_DEVICE_TYPE_VIRTUAL_GPU: return 2;
+			case VK_PHYSICAL_DEVICE_TYPE_CPU: return 4;
+			default: return 3;
+		}
+	};
+	bool chosen = false;
+	for (const char* name : {"MESA_VK_DEVICE_SELECT", "VK_LOADER_DEVICE_SELECT", "DRI_PRIME", "__NV_PRIME_RENDER_OFFLOAD"})
+	{
+		const char* value = std::getenv(name);
+		chosen |= value && *value;
+	}
+	GSDeviceVK::GPUList sorted = gpus;
+	if (!chosen)
+		std::stable_sort(sorted.begin(), sorted.end(), [&rank](const auto& a, const auto& b) { return rank(a) < rank(b); });
+	s_gpu_count = sorted.size();
+	const size_t use = std::min(s_gpu, sorted.size() - 1);
+	constexpr const char* kinds[] = {"dedicated", "built-in", "virtual", "other", "software"};
+	for (size_t i = 0; i < sorted.size(); i++)
+		Console.WriteLn(fmt::format("graphics card {} of {}: {}, {}", i + 1, sorted.size(), sorted[i].second.name, kinds[rank(sorted[i])]));
+	Console.WriteLn(fmt::format("using {}: {}", sorted[use].second.name, sorted.size() == 1 ? "the only one" :
+		use ? "the one before did not open" : chosen ? "chosen in the environment" : "dedicated first, then built-in, software last"));
+	return sorted[use].first;
+}
+#endif
+
 GSDeviceVK::GPUList GSDeviceVK::EnumerateGPUs()
 {
 	std::unique_lock lock(s_instance_mutex);
@@ -2684,8 +2733,12 @@ bool GSDeviceVK::CreateDeviceAndSwapChain()
 	}
 	else
 	{
+#ifdef PCSX2_GS_LIBRARY // ps2-native-recomp: see FastestGPU
+		m_physical_device = FastestGPU(gpus);
+#else
 		INFO_LOG("{} GPU requested, using first ({})", is_default_gpu ? "Default" : "No", gpus[0].second.name);
 		m_physical_device = gpus[0].first;
+#endif
 	}
 
 	// Read device physical memory properties, we need it for allocating buffers

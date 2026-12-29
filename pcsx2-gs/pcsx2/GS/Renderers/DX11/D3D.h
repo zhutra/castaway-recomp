@@ -33,6 +33,10 @@ namespace D3D
 	// returns the first adapter in the system
 	wil::com_ptr_nothrow<IDXGIAdapter1> GetFirstAdapter(IDXGIFactory5* factory);
 
+#ifdef PCSX2_GS_LIBRARY // ps2-native-recomp: for a card that cannot be opened
+	bool UseNextAdapter();
+#endif
+
 	// returns the adapter specified in the configuration, or the default
 	wil::com_ptr_nothrow<IDXGIAdapter1> GetChosenOrFirstAdapter(IDXGIFactory5* factory, const std::string_view name);
 

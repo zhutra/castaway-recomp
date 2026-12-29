@@ -545,6 +545,10 @@ public:
 	static GPUList EnumerateGPUs(VkInstance instance);
 	static std::vector<GSAdapterInfo> GetAdapterInfo();
 
+#ifdef PCSX2_GS_LIBRARY // ps2-native-recomp: for a card that cannot be opened
+	static bool UseNextGPU();
+#endif
+
 	/// Returns true if Vulkan is suitable as a default for the devices in the system.
 	static bool IsSuitableDefaultRenderer();
 

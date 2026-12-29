@@ -19,7 +19,7 @@ cp "$ROOT/runtime/src/ipu/NOTICE" "$L/Play-MPEG-tables.txt"
 top() { awk '/\*\//{print; exit} /^#(pragma|include|ifndef|define)/{exit} {print}' "$1"; }
 tail -n 45 "$ROOT/third_party/stb/stb_truetype.h" > "$L/stb_truetype.txt"
 top "$G/3rdparty/include/xxhash.h" > "$L/xxHash.txt"
-head -n 40 "$ROOT/runtime/src/gs/gpu/xxh3.hpp" | grep '^//' > "$L/xxHash-xxh3.txt"
+top "$ROOT/runtime/src/gs/gpu/xxh3.hpp" > "$L/xxHash-xxh3.txt"
 cp "$ROOT/third_party/sdl2-src/LICENSE.txt" "$L/SDL2.txt"
 cp -r "$ROOT/third_party/wgpu-licenses" "$L/wgpu-native"
 

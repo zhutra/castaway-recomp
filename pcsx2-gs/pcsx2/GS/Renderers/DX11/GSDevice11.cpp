@@ -116,7 +116,11 @@ bool GSDevice11::Create(GSVSyncMode vsync_mode, bool allow_present_throttle)
 	if (!m_dxgi_factory)
 		return false;
 
+#ifdef PCSX2_GS_LIBRARY // ps2-native-recomp: the fastest graphics card, the same one GetPreferredRenderer asked
+	wil::com_ptr_nothrow<IDXGIAdapter1> dxgi_adapter = D3D::GetChosenOrFirstAdapter(m_dxgi_factory.get(), GSConfig.Adapter);
+#else
 	wil::com_ptr_nothrow<IDXGIAdapter1> dxgi_adapter = D3D::GetAdapterByName(m_dxgi_factory.get(), GSConfig.Adapter);
+#endif
 
 	static constexpr std::array<D3D_FEATURE_LEVEL, 3> requested_feature_levels = {{
 		D3D_FEATURE_LEVEL_11_1,

@@ -79,6 +79,13 @@ For a graphics device that is lost (the calls are in runtime/src/gs/pcsx2/includ
                                     copies, uploads and readbacks past a texture's edge are cut to fit (Direct3D 12 refuses the whole command
                                     list for one of them) and named in the log
 
+For computers with two graphics cards (changed 2026-12-29 by castaway-recomp; the list of cards is in runtime/src/gs/pcsx2/include/graphics_cards.h)
+  pcsx2/GS/Renderers/DX11/D3D.cpp, D3D.h, GSDevice11.cpp, DX12/GSDevice12.cpp
+                                    the fastest card is used, not the first one in Windows' list, and all of them use the same one; when it
+                                    cannot be opened, the next one is tried (UseNextAdapter)
+  pcsx2/GS/Renderers/Vulkan/GSDeviceVK.cpp, GSDeviceVK.h
+                                    a dedicated card goes before a built-in one (FastestGPU, UseNextGPU)
+
 Mistakes in the original that only show in a build like ours
   pcsx2/GS/Renderers/DX11/D3D.cpp   includes the Vulkan header only when Vulkan is built
   pcsx2/GS/Renderers/Vulkan/VKSwapChain.cpp

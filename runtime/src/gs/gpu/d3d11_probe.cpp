@@ -7,7 +7,8 @@
 #ifdef _WIN32
 #include <windows.h>
 #include <d3d11.h>
-#include <dxgi.h>
+
+#include "../pcsx2/include/graphics_cards.h"
 
 namespace ps2::gs::gpu {
 
@@ -21,7 +22,15 @@ std::string utf8(const wchar_t *text) {
     return out;
 }
 
-bool software(const DXGI_ADAPTER_DESC1 &desc) { return (desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) || (desc.VendorId == 0x1414 && desc.DeviceId == 0x8c); }
+IDXGIAdapter1 *fastest(IDXGIFactory1 *factory) {
+    IDXGIAdapter1 *first = nullptr;
+    for (const graphics_cards::Card &card : graphics_cards::fastest_first(factory)) {
+        if (!first) first = card.adapter;
+        else card.adapter->Release();
+    }
+    if (!first && FAILED(factory->EnumAdapters1(0, &first))) first = nullptr;
+    return first;
+}
 
 template <typename T> void release(T *&p) {
     if (p) p->Release();
@@ -47,7 +56,7 @@ bool hardware_d3d11(std::string &adapter) {
     IDXGIAdapter1 *used1 = nullptr;
     if (!create_factory || !create_device) {
         std::fprintf(stderr, "[gpu] Direct3D 11 is not on this PC\n");
-    } else if (FAILED(create_factory(__uuidof(IDXGIFactory1), reinterpret_cast<void **>(&factory))) || (!warp && FAILED(factory->EnumAdapters1(0, &first)))) {
+    } else if (FAILED(create_factory(__uuidof(IDXGIFactory1), reinterpret_cast<void **>(&factory))) || (!warp && !(first = fastest(factory)))) {
         std::fprintf(stderr, "[gpu] Direct3D 11: no adapter\n");
     } else {
         const D3D_FEATURE_LEVEL levels[] = {D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_10_0};
@@ -63,7 +72,7 @@ bool hardware_d3d11(std::string &adapter) {
         } else if (SUCCEEDED(device->QueryInterface(__uuidof(IDXGIDevice), reinterpret_cast<void **>(&dxgi_device))) && SUCCEEDED(dxgi_device->GetAdapter(&used)) &&
                    SUCCEEDED(used->QueryInterface(__uuidof(IDXGIAdapter1), reinterpret_cast<void **>(&used1))) && SUCCEEDED(used1->GetDesc1(&desc))) {
             adapter = utf8(desc.Description);
-            hardware = !software(desc);
+            hardware = !graphics_cards::software(desc);
             std::fprintf(stderr, "[gpu] Direct3D 11: %s, feature level %u_%u, %s\n", adapter.c_str(), (static_cast<unsigned>(level) >> 12) & 0xFu, (static_cast<unsigned>(level) >> 8) & 0xFu,
                          hardware ? "a real graphics chip" : "a software adapter");
         }

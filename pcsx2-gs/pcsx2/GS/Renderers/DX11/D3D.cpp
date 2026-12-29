@@ -19,6 +19,7 @@
 #include "common/Path.h"
 
 #include "IconsFontAwesome.h"
+#include "graphics_cards.h"
 
 #include <array>
 #include <d3d11.h>
@@ -253,9 +254,49 @@ wil::com_ptr_nothrow<IDXGIAdapter1> D3D::GetAdapterByName(IDXGIFactory5* factory
 	return {};
 }
 
+#ifdef PCSX2_GS_LIBRARY // ps2-native-recomp: for a card that cannot be opened
+static size_t s_card = 0;
+static std::vector<std::string> s_card_names;
+
+bool D3D::UseNextAdapter()
+{
+	if (s_card + 1 >= s_card_names.size())
+		return false;
+	s_card++;
+	Console.WriteLn(fmt::format("trying the next graphics card: {}", s_card_names[s_card]));
+	return true;
+}
+#endif
+
 wil::com_ptr_nothrow<IDXGIAdapter1> D3D::GetFirstAdapter(IDXGIFactory5* factory)
 {
 	wil::com_ptr_nothrow<IDXGIAdapter1> adapter;
+#ifdef PCSX2_GS_LIBRARY // ps2-native-recomp: the fastest graphics card, not the first in Windows' list
+	bool windows_order = false;
+	const std::vector<graphics_cards::Card> cards = graphics_cards::fastest_first(factory, &windows_order);
+	s_card_names.clear();
+	for (const graphics_cards::Card& card : cards)
+		s_card_names.push_back(GetAdapterName(card.adapter));
+	if (s_card < cards.size())
+	{
+		if (static bool listed = false; !listed)
+		{
+			listed = true;
+			for (size_t i = 0; i < cards.size(); i++)
+			{
+				Console.WriteLn(fmt::format("graphics card {} of {}: {}, {} MB of its own", i + 1, cards.size(), s_card_names[i],
+					cards[i].desc.DedicatedVideoMemory >> 20));
+			}
+			Console.WriteLn(fmt::format("using {}: {}", s_card_names[s_card], cards.size() == 1 ? "the only one" :
+				windows_order ? "the fastest one, says Windows" : "it has the most memory of its own"));
+		}
+		adapter = cards[s_card].adapter;
+	}
+	for (const graphics_cards::Card& card : cards)
+		card.adapter->Release();
+	if (adapter)
+		return adapter;
+#endif
 	HRESULT hr = factory->EnumAdapters1(0, adapter.put());
 	if (FAILED(hr))
 		Console.Error(fmt::format("IDXGIFactory2::EnumAdapters() for first adapter returned %08X", hr));

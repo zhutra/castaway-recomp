@@ -12,6 +12,7 @@
 #ifdef _WIN32
 #include "GS/Renderers/DX11/D3D.h"
 #endif
+#include "GS/Renderers/Vulkan/GSDeviceVK.h"
 #include "Host.h"
 #include "VMManager.h"
 #include "common/Assertions.h"
@@ -299,18 +300,40 @@ extern "C" bool ps2_pcsx2_gs_open(const char* renderer, std::uint8_t* registers)
 		EmuConfig.GS.DisableFramebufferFetch = true;
 #endif
 	EmuConfig.GS.Renderer = type;
-	if (open_renderer(type, registers))
-	{
+	const auto open = [&](GSRendererType which) {
+		EmuConfig.GS.Renderer = which;
+		if (!open_renderer(which, registers))
+			return false;
 		if (automatic)
-			std::fprintf(stderr, "[gs] automatic choice: %s\n", Pcsx2Config::GSOptions::GetRendererName(type));
+			std::fprintf(stderr, "[gs] automatic choice: %s\n", Pcsx2Config::GSOptions::GetRendererName(which));
 		return true;
-	}
-#ifdef _WIN32
-	if (automatic && type != GSRendererType::DX11)
+	};
+	if (type == GSRendererType::VK)
 	{
-		std::fprintf(stderr, "[gs] %s did not open, trying Direct3D 11\n", Pcsx2Config::GSOptions::GetRendererName(type));
-		EmuConfig.GS.Renderer = GSRendererType::DX11;
-		return open_renderer(GSRendererType::DX11, registers);
+		do
+		{
+			if (open(type))
+				return true;
+		} while (GSDeviceVK::UseNextGPU());
+	}
+	else if (open(type))
+		return true;
+#ifdef _WIN32
+	while (automatic && D3D::HasShaderCompiler())
+	{
+		if (type != GSRendererType::DX11)
+		{
+			std::fprintf(stderr, "[gs] %s did not open, trying Direct3D 11\n", Pcsx2Config::GSOptions::GetRendererName(type));
+			if (open(GSRendererType::DX11))
+				return true;
+		}
+		if (!D3D::UseNextAdapter())
+			break;
+		type = D3D::GetPreferredRenderer();
+		if (type != GSRendererType::DX12)
+			type = GSRendererType::DX11;
+		if (open(type))
+			return true;
 	}
 #endif
 	return false;

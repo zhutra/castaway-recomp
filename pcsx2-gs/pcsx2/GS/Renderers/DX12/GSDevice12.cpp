@@ -265,7 +265,11 @@ bool GSDevice12::CreateDevice(u32& vendor_id)
 	if (!m_dxgi_factory)
 		return false;
 
+#ifdef PCSX2_GS_LIBRARY // ps2-native-recomp: the fastest graphics card, the same one GetPreferredRenderer asked
+	m_adapter = D3D::GetChosenOrFirstAdapter(m_dxgi_factory.get(), GSConfig.Adapter);
+#else
 	m_adapter = D3D::GetAdapterByName(m_dxgi_factory.get(), GSConfig.Adapter);
+#endif
 	vendor_id = GetAdapterVendorID();
 
 	HRESULT hr;

@@ -3,6 +3,7 @@
 #include "ps2/disc.hpp"
 #include "ps2/disc_bundle.hpp"
 #include "ps2/hide_home.hpp"
+#include "ps2/memory.hpp"
 #include "ps2/os.hpp"
 #include "ps2/system.hpp"
 #include "ps2/ee_live.hpp"
@@ -681,6 +682,13 @@ const int ps2run_compiled_for_fma = 1;
 const int ps2run_compiled_for_fma = 0;
 #endif
 
+#ifdef _WIN32
+extern "C" {
+__declspec(dllexport) unsigned long NvOptimusEnablement = 1;
+__declspec(dllexport) int AmdPowerXpressRequestHighPerformance = 1;
+}
+#endif
+
 int main(int argc, char **argv) {
 #ifdef _WIN32
     ps2::host::reserve_crash_stack();
@@ -1109,6 +1117,7 @@ int main(int argc, char **argv) {
         }
     }
     register_generated_code();
+    if (ps2::g_has_switched_code) std::fprintf(stderr, "[video] frame rate %d\n", ps2::switched_code() ? 60 : 30);
     register_generated_vu();
     {
         const std::string setting = ps2::os::env("PS2_EE_LIVE");
