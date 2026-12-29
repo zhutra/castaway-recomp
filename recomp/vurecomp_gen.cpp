@@ -1756,8 +1756,8 @@ ps2::vu::LiveHost g_host;
 }}
 
 namespace ps2::vu {{
-const std::atomic<bool> *g_stop = nullptr;  // host->stop, set below
-Entry *g_entry = nullptr;                   // host->entry, set below
+const std::atomic<bool> *g_stop = nullptr;
+Entry *g_entry = nullptr;
 void interpret(int unit, std::uint32_t pc) {{ g_host.interpret(unit, pc); }}
 void interpret_pipe(int unit, std::uint32_t pc, const ps2::vuops::FlagPipe *pipe) {{ g_host.interpret_pipe(unit, pc, pipe); }}
 void kick(Kick &packet, std::uint32_t limit) {{ g_host.kick(packet, limit); }}

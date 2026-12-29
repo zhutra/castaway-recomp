@@ -1,6 +1,4 @@
 // Part of ps2-native-recomp, GPL-3.0-or-later.
-// The three memory functions PCSX2's graphics part calls that came with Windows 10 1803 (April 2018). Looked up when they are called: imported the
-// usual way, they would keep the whole program from starting on an older Windows, also with the other renderer.
 #pragma once
 
 #ifdef _WIN32

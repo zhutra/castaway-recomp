@@ -1,13 +1,4 @@
 // Part of ps2-native-recomp, GPL-3.0-or-later. The vertex steps follow PCSX2's GSState.cpp and GSVertexTraceFMM.cpp (GPL-3.0+).
-// Triangle strips straight into PCSX2's vertex queue. PCSX2 takes a PACKED tag a register at a time: a call through a
-// pointer for each one, and at each vertex it loads and stores the whole state of the queue, looks up settings that cannot change inside a tag and
-// asks whether the draw reads its own target. Most of what a game's vector unit sends is one long strip per tag, so here the tag is looked at once
-// and its vertices go through one loop that keeps the state in registers. Everything that is not the plain case goes to PCSX2's own handlers, a
-// loop of the tag at a time, so what they do about a new draw stays in one place:
-//   - a register changed since the last draw's vertices: until the handlers have looked at it (GSState::CheckFlushes);
-//   - the first triangle of a draw (it takes the copy of the registers the draw goes by);
-//   - a vertex that makes the queue grow or fills it.
-// The queue, the indices, the last positions and the draw's rectangle are the same bits as after PCSX2's handlers: ps2pcsx2wiretest <api> strips.
 #pragma once
 
 struct PS2GSStateAccess::Strips

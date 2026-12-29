@@ -1,5 +1,5 @@
 #pragma once
-// Karla-Regular.ttf (SIL Open Font License 1.1, third_party/karla/Karla.txt) as an array, so the program needs no font file.
+// Karla-Regular.ttf, SIL Open Font License 1.1 (third_party/karla/Karla.txt)
 namespace settings_panel {
 inline constexpr unsigned char kKarla[] = {
 0,1,0,0,0,17,1,0,0,4,0,16,68,83,73,71,0,0,0,1,0,0,65,200,0,0,0,8,70,70,84,77,

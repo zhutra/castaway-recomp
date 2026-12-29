@@ -675,9 +675,6 @@ fn fs_scaled(in: VOut, @location(4) @interpolate(flat) bounds: vec2<u32>) -> @lo
 }
 
 //DUAL_BEGIN
-// Dual-source blending: output 0 is colour and the RAW alpha, output 1 is the card's blend factor in its three colour channels and the
-// "alpha is written" factor in its alpha channel (1 = new alpha, 0 = keep the old one: a pixel that failed an alpha test whose failure mode keeps the alpha).
-// The pipeline blends colour with Src1 / OneMinusSrc1 and alpha with Src1Alpha / OneMinusSrc1Alpha, so one draw does what the fallback needs two for.
 struct DualOut {
     @location(0) @blend_src(0) c: vec4<f32>,
     @location(0) @blend_src(1) f: vec4<f32>,

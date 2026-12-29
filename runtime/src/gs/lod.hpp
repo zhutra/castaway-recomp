@@ -5,11 +5,7 @@
 
 namespace ps2::gs {
 
-// The GS uses the exponent and the first seven mantissa bits of |Q|. Each word packs the four TEX1.L steps in sixteenths,
-// L = 0 in the low byte. Measured from the blue channel of the lod-grid and lod-grid-2 captures on a PS2:
-// https://github.com/ooPo/project-emotion/tree/b302c455454f970f456db4f93b184f3dc922196e/tests/hardware/results
-// The 128 values are the 512 steps of that project's docs/hardware/tables/gs-level-of-detail-steps.csv, packed four to a word.
-// That project is BSD-3-Clause licensed and carries this notice, which stays with the table:
+// The table comes from project-emotion (https://github.com/ooPo/project-emotion):
 //   Copyright (c) 2026, Naomi Peori
 //   All rights reserved.
 //   Redistribution and use in source and binary forms, with or without modification, are permitted provided that the following

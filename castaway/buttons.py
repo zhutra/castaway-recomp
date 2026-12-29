@@ -1,17 +1,4 @@
 #!/usr/bin/env python3
-"""Make the Xbox button pictures for The Sims 2: Castaway (USA, SLUS-21664) from the player's own disc.
-
-  python3 castaway/buttons.py <disc.iso> <folder>
-
-The PS2 disc still holds the button pictures of the Xbox version, which the game never shows. This writes them as a texture pack
-(PNG files under the names PCSX2 gives the PS2 pictures), so the PS2 buttons are drawn as Xbox buttons and the settings (F1) can
-switch between the two while the game runs.
-
-The settings also choose which button goes back (button_layout in keys.ini). The game's own texts always name Triangle for that and Circle
-for the inventory, so with the Xbox layout (B, or Circle, goes back) their pictures change places, in two more folders:
-<folder>-xbox-layout with the Xbox pictures and <folder>-ps-xbox-layout with the PlayStation ones. The disc has no LB, RB, LT and RT; those four are our own drawings (castaway/buttons,
-from s2pets-recomp). The folder holds pictures of the game: it must never be published.
-"""
 import os
 import shutil
 import struct
@@ -47,8 +34,6 @@ PICTURES = [
 
 
 class Archive:
-    """An .ARC file on the disc. It starts with the place of its directory; an entry there is 5 numbers and a name."""
-
     def __init__(self, image, path):
         entry = image.find(path)
         if not entry:
@@ -66,7 +51,6 @@ class Archive:
         return disc.read_at(self.image, self.sector, offset, size)
 
     def picture(self, name):
-        """A picture of 256 colors as (side, RGBA bytes). Its alpha is the PS2's: 128 is opaque, as a texture pack wants it."""
         if name not in self.files:
             sys.exit("the picture %s is not on this disc" % name)
         data = self.read(*self.files[name])
@@ -87,7 +71,7 @@ def png(side, rgba):
 
 def main():
     if len(sys.argv) != 3:
-        sys.exit(__doc__)
+        sys.exit("usage: buttons.py <disc.iso> <folder>")
     archive, folder = Archive(disc.Image(sys.argv[1]), ARCHIVE), sys.argv[2]
     os.makedirs(folder, exist_ok=True)
     for name, source in PICTURES:

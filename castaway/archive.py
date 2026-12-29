@@ -1,6 +1,3 @@
-"""archive.py <Linux folder> <Windows folder> <new folder>: the two downloads from the folders that linux_package.sh and windows_package.sh
-made, and their checksums. Nothing of this computer goes into them, no names of its users either.
-"""
 import hashlib
 import os
 import sys
@@ -12,7 +9,6 @@ TIME = 1767225600
 
 
 def files(top):
-    """Everything below a folder, folders first, in a fixed order."""
     for folder, folders, names in os.walk(top):
         folders.sort()
         yield folder
@@ -47,7 +43,7 @@ def windows(top, archive):
 
 def main():
     if len(sys.argv) != 4:
-        sys.exit(__doc__)
+        sys.exit("usage: archive.py <Linux folder> <Windows folder> <new folder>")
     here, there, out = (os.path.abspath(a) for a in sys.argv[1:])
     os.makedirs(out)
     made = [os.path.join(out, NAME + "-Linux-x86_64.tar.xz"), os.path.join(out, NAME + "-Windows-x64.zip")]

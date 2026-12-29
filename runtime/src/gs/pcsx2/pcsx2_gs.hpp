@@ -1,5 +1,4 @@
 // Part of ps2-native-recomp, GPL-3.0-or-later.
-// What our side needs to open PCSX2's graphics part (pcsx2-gs) besides its own entrance, pcsx2/GS/GS.h.
 #pragma once
 
 #include <cstdint>

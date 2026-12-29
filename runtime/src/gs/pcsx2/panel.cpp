@@ -1,7 +1,4 @@
 // Part of ps2-native-recomp, GPL-3.0-or-later.
-// Our quick menu and messages over the shown picture. PCSX2's devices draw their own on-screen text with Dear ImGui at the end of every
-// present (RenderImGui: textured triangles, alpha blended, in window pixels). Dear ImGui is not here; this file answers in its place with
-// one rectangle that carries our panel's picture, so no file of PCSX2 is changed for it.
 #include "gs/pcsx2/pcsx2_gs.hpp"
 
 #include "GS/Renderers/Common/GSDevice.h"

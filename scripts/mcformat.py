@@ -1,34 +1,4 @@
 #!/usr/bin/env python3
-"""Make and check PS2 memory card images.
-
-  python scripts/mcformat.py card.ps2            make a formatted, empty 8 MB card (refuses to overwrite a file)
-  python scripts/mcformat.py card.ps2 --force    ... and replace an existing file (it deletes what is on that card)
-  python scripts/mcformat.py card.ps2 --put BOOT/PROG.ELF=prog.elf --folder SAVES
-                                                 ... with files and folders on it: each --put copies a file of this
-                                                 computer to a path on the card, each --folder makes an empty folder, and
-                                                 the folders a path names are made when they are not there yet
-  python scripts/mcformat.py check card.ps2      verify the error-check bytes (ECC) of every page, and the card's layout
-
-The file is the usual ".ps2" layout that consoles' tools, PCSX2 and this runner (`ps2run --memcard card.ps2`) all use: 16384
-pages of 528 bytes, which is 512 bytes of data followed by 16 "spare" bytes (3 ECC bytes for each 128 bytes of data, then 4
-bytes of 0), 8650752 bytes in all. A game formats a blank card itself when it is asked to save, so a formatted card is only
-needed to start without that step, or to test how a game reacts to a card that is formatted but has no saves.
-
-Where each rule comes from (public documentation and permissive sources only; no GPL code was read or used):
-  [mymc]   mymc by Ross Ridge, public domain: ps2mc.py (superblock, indirect FAT, FAT, format), ps2mc_dir.py (directory
-           entries, date format), ps2mc_ecc.py (the ECC). https://github.com/ps2dev/mymc
-  [mcman]  mcman, the memory card module of ps2sdk (Academic Free License 2.0): iop/memorycard/mcman/src/main.c (McReadPage,
-           McDataChecksum, mcman_correctdata, mcman_setdevinfos, mcman_checkBackupBlocks, McCreateDirentry),
-           ps2mc_fio.c (mcman_format2), mcman-internal.h (MCDevInfo, flags). https://github.com/ps2dev/ps2sdk
-Both sources agree on every number below. The card 8 MB layout (superblock at page 0, indirect FAT in cluster 8, FAT in clusters
-9 to 40, root directory at cluster 41) is the one a console writes: [mymc] format() derives it from the page and block sizes.
-
-Options for tests: --break-ecc PAGE spoils the first ECC byte of that page (repeat it for more pages), --date "YYYY-MM-DD
-HH:MM:SS" sets the clock written into the directory entries (the console clock is Japan time, [mymc] time_to_tod), so two runs
-give the same file. --put and --folder make the test cards of programs and images that start from a card (tests/card_files.py
-reads them back with the runtime's card reader, runtime/src/iop/mcfs.cpp).
-"""
-
 import argparse
 import os
 import struct
@@ -36,7 +6,7 @@ import sys
 import time
 
 PAGE_SIZE = 512
-SPARE_SIZE = ((PAGE_SIZE + 127) // 128) * 4  # [mymc] _calculate_derived: 4 bytes per 128 bytes; [mcman] mcman_sparesize: page/32
+SPARE_SIZE = ((PAGE_SIZE + 127) // 128) * 4
 RAW_PAGE = PAGE_SIZE + SPARE_SIZE
 PAGES_PER_CARD = 16384
 PAGES_PER_BLOCK = 16
@@ -50,8 +20,8 @@ CARD_BYTES = PAGES_PER_CARD * RAW_PAGE
 MAGIC = b"Sony PS2 Memory Card Format "
 VERSION = b"1.2.0.0"
 FAT_ALLOCATED_BIT = 0x80000000
-FAT_CHAIN_END = 0xFFFFFFFF            # in use, last cluster of its chain
-FAT_FREE = 0x7FFFFFFF                 # [mymc] PS2MC_FAT_CLUSTER_MASK; mcman writes the same value for an unused cluster
+FAT_CHAIN_END = 0xFFFFFFFF
+FAT_FREE = 0x7FFFFFFF
 MAX_INDIRECT_FAT_CLUSTERS = 32
 INDIRECT_FAT_OFFSET = 0x2000
 ENTRIES_PER_CLUSTER = CLUSTER_SIZE // 4
@@ -59,12 +29,12 @@ ENTRIES_PER_CLUSTER = CLUSTER_SIZE // 4
 DIRENT_LENGTH = 512
 DF_READ, DF_WRITE, DF_EXECUTE, DF_DIR, DF_0400, DF_HIDDEN, DF_EXISTS = 0x0001, 0x0002, 0x0004, 0x0020, 0x0400, 0x2000, 0x8000
 DF_FILE = 0x0010
-MODE_DOT = DF_READ | DF_WRITE | DF_EXECUTE | DF_DIR | DF_0400 | DF_EXISTS   # 0x8427, [mcman] McCreateDirentry says so too
-MODE_DOTDOT = DF_WRITE | DF_EXECUTE | DF_DIR | DF_0400 | DF_HIDDEN | DF_EXISTS  # 0xA426 for the root directory's ".."
-SUPERBLOCK_FORMAT = "<28s12sHHHHLLLLLL8x128s128sbbxx"  # [mymc] pack_superblock; 340 bytes, [mcman] MCDevInfo up to cardtype/cardflags
+MODE_DOT = DF_READ | DF_WRITE | DF_EXECUTE | DF_DIR | DF_0400 | DF_EXISTS
+MODE_DOTDOT = DF_WRITE | DF_EXECUTE | DF_DIR | DF_0400 | DF_HIDDEN | DF_EXISTS
+SUPERBLOCK_FORMAT = "<28s12sHHHHLLLLLL8x128s128sbbxx"
 SUPERBLOCK_BYTES = struct.calcsize(SUPERBLOCK_FORMAT)
-CARD_TYPE_PS2 = 2      # [mymc] write_superblock; the only type a PS2 card may have
-CARD_FLAGS = 0x2B      # [mymc] write_superblock; the card reports the same byte for command 0x26 ([mcman] McGetCardSpec: flags = p[2])
+CARD_TYPE_PS2 = 2
+CARD_FLAGS = 0x2B
 
 
 _PARITY = [bin(b).count("1") & 1 for b in range(256)]
@@ -73,7 +43,6 @@ _COLUMN = [sum(_PARITY[b & m] << i for i, m in enumerate(_COLUMN_MASKS)) for b i
 
 
 def ecc_plain(chunk):
-    """The three ECC bytes of 128 bytes of data, byte by byte ([mymc] _ecc_calculate)."""
     column, line0, line1 = 0x77, 0x7F, 0x7F
     for i, b in enumerate(chunk):
         column ^= _COLUMN[b]
@@ -84,22 +53,21 @@ def ecc_plain(chunk):
 
 
 _PARITY_TABLE = bytes(_PARITY)
-_popcount = int.bit_count if hasattr(int, "bit_count") else (lambda n: bin(n).count("1"))  # int.bit_count needs Python 3.10
+_popcount = int.bit_count if hasattr(int, "bit_count") else (lambda n: bin(n).count("1"))
 _INDEX_MASKS = [int.from_bytes(bytes((i >> j) & 1 for i in range(128)), "little") for j in range(7)]
 
 
 def ecc_chunk(chunk):
-    """Same result as ecc_plain, without a loop over the bytes."""
     folded = int.from_bytes(chunk, "little")
     for shift in (512, 256, 128, 64, 32, 16, 8):
         folded ^= folded >> shift
-    folded &= 0xFF  # XOR of all 128 bytes
-    odd = int.from_bytes(chunk.translate(_PARITY_TABLE), "little")  # byte i is 1 where data byte i has odd parity
+    folded &= 0xFF
+    odd = int.from_bytes(chunk.translate(_PARITY_TABLE), "little")
     line1 = 0x7F
     for j in range(7):
         if _popcount(odd & _INDEX_MASKS[j]) & 1:
             line1 ^= 1 << j
-    total = _PARITY[folded]  # parity of the number of odd-parity bytes
+    total = _PARITY[folded]
     line0 = 0x7F
     for j in range(7):
         if (total ^ (_popcount(odd & _INDEX_MASKS[j]) & 1)):
@@ -108,13 +76,10 @@ def ecc_chunk(chunk):
 
 
 def ecc_page(data):
-    """The 12 ECC bytes of one 512-byte page (4 chunks of 3 bytes) followed by the 4 spare bytes the console leaves 0."""
     return b"".join(ecc_chunk(data[i:i + 128]) for i in range(0, PAGE_SIZE, 128)) + bytes(SPARE_SIZE - 12)
 
 
 def ecc_verdict(chunk, stored):
-    """'ok', 'corrected' (one wrong bit in the data or in the ECC bytes, a card would repair it) or 'bad'.
-    [mymc] _ecc_check and [mcman] mcman_correctdata make the same decision."""
     computed = ecc_chunk(chunk)
     if computed == stored:
         return "ok"
@@ -129,55 +94,48 @@ def ecc_verdict(chunk, stored):
 
 
 def tod(when):
-    """A date as the 8 bytes of a directory entry: [mymc] ps2mc_dir.py _tod_fmt "<xBBBBBH" = zero, second, minute, hour, day,
-    month, year. The console clock runs on Japan time (UTC+9)."""
     return struct.pack("<xBBBBBH", when.tm_sec, when.tm_min, when.tm_hour, when.tm_mday, when.tm_mon, when.tm_year)
 
 
 def dirent(mode, length, cluster, parent_entry, created, name):
-    """One 512-byte directory entry. [mymc] ps2mc_dir.py _dirent_fmt "<HHL8sLL8sL28x448s":
-    mode, 0, length (entries for a directory), created, first cluster, entry number in the parent, modified, attribute, name."""
     return struct.pack("<HHL8sLL8sL28x448s", mode, 0, length, created, cluster, parent_entry, created, 0, name)
 
 
 def layout():
-    """The numbers [mymc] format() works out for a 16384-page card with 512-byte pages."""
-    first_ifc = -(-INDIRECT_FAT_OFFSET // CLUSTER_SIZE)                        # indirect FAT starts at 0x2000 = cluster 8
+    first_ifc = -(-INDIRECT_FAT_OFFSET // CLUSTER_SIZE)
     allocatable = CLUSTERS_PER_CARD - (first_ifc + 2)
     fat_clusters = -(-allocatable // ENTRIES_PER_CLUSTER)
     ifc_clusters = min(-(-fat_clusters // ENTRIES_PER_CLUSTER), MAX_INDIRECT_FAT_CLUSTERS)
     if ifc_clusters == MAX_INDIRECT_FAT_CLUSTERS:
         fat_clusters = ifc_clusters * ENTRIES_PER_CLUSTER
     fat_entries = fat_clusters * ENTRIES_PER_CLUSTER
-    alloc_offset = first_ifc + ifc_clusters + fat_clusters                     # 41: the first cluster the files may use
+    alloc_offset = first_ifc + ifc_clusters + fat_clusters
     backup1, backup2 = BLOCKS_PER_CARD - 1, BLOCKS_PER_CARD - 2
-    alloc_end = backup2 * CLUSTERS_PER_BLOCK - alloc_offset                    # 8135
+    alloc_end = backup2 * CLUSTERS_PER_BLOCK - alloc_offset
     return dict(first_ifc=first_ifc, fat_clusters=fat_clusters, ifc_clusters=ifc_clusters, fat_entries=fat_entries,
                 alloc_offset=alloc_offset, alloc_end=alloc_end, backup1=backup1, backup2=backup2)
 
 
-MODE_FILE = DF_READ | DF_WRITE | DF_EXECUTE | DF_FILE | DF_0400 | DF_EXISTS     # 0x8417
-MODE_FOLDER = DF_READ | DF_WRITE | DF_EXECUTE | DF_DIR | DF_0400 | DF_EXISTS    # 0x8427, also the mode of a folder's "." and ".."
-MAX_NAME = 31  # [mymc] create_dir_entry keeps name[:32]; one byte less keeps the 0 that ends a name inside those 32 bytes
+MODE_FILE = DF_READ | DF_WRITE | DF_EXECUTE | DF_FILE | DF_0400 | DF_EXISTS
+MODE_FOLDER = DF_READ | DF_WRITE | DF_EXECUTE | DF_DIR | DF_0400 | DF_EXISTS
+MAX_NAME = 31
 
 
 class CardTree:
-    """The files and folders of a new card, laid out as they are added."""
-
     def __init__(self, alloc_end, created):
         self.alloc_end = alloc_end
         self.created = created
         self.fat = [FAT_FREE] * alloc_end
-        self.fat[0] = FAT_CHAIN_END   # the top folder's first cluster [mymc] format()
-        self.lowest = 1               # no cluster below this one is free (nothing is freed here)
-        self.data = {}                # allocatable cluster -> the bytes of a file there
+        self.fat[0] = FAT_CHAIN_END
+        self.lowest = 1
+        self.data = {}
         self.root = self._folder("/", None, 0, [0])
         self.folders = [self.root]
         self.files = 0
 
     @staticmethod
     def _folder(path, parent, index, chain):
-        if parent is None:   # the top folder as format() writes it
+        if parent is None:
             entries = [[MODE_DOT, 2, 0, 0, "."], [MODE_DOTDOT, 0, 0, 0, ".."]]
         else:
             entries = [[MODE_FOLDER, 0, parent["chain"][0], index, "."], [MODE_FOLDER, 0, 0, 0, ".."]]
@@ -210,7 +168,7 @@ class CardTree:
         return count - 1
 
     def _mkdir(self, parent, name):
-        cluster = self._take()   # [mymc] create_dir_entry takes the folder's cluster before it writes the folder's entry
+        cluster = self._take()
         index = self._add_entry(parent, [MODE_FOLDER, 2, cluster, 0, name])
         folder = self._folder(_card_join(parent["path"], name), parent, index, [cluster])
         parent["names"][name] = folder
@@ -229,9 +187,7 @@ class CardTree:
         self.files += 1
 
     def add(self, kind, path, data=b""):
-        """Puts a file ("file", path, bytes) or a folder ("folder", path) on the card, making the folders of its path that are
-        not there yet. Raises ValueError, in words, for a path that cannot be made."""
-        names = [name for name in path.split("/") if name]   # [mymc] pathname_split
+        names = [name for name in path.split("/") if name]
         if not names:
             raise ValueError("%r names no file or folder" % path)
         for name in names:
@@ -259,7 +215,6 @@ class CardTree:
             self._put(folder, name, data)
 
     def clusters(self):
-        """(allocatable cluster, its bytes) for every cluster the files and folders fill, each padded with 0 to a whole cluster."""
         for cluster, content in self.data.items():
             yield cluster, content + bytes(CLUSTER_SIZE - len(content))
         for folder in self.folders:
@@ -275,16 +230,13 @@ def _card_join(folder, name):
 
 
 def make_card(when, break_ecc=(), items=(), summary=None):
-    """Returns the bytes of a formatted card, following [mymc] ps2mc.format() and [mcman] mcman_format2(), empty or holding
-    `items`: ("file", card path, bytes) and ("folder", card path) in the order they are made (CardTree). `summary`, a dict, gets
-    the numbers of files, folders and clusters in use."""
     lay = layout()
     created = tod(when)
     tree = CardTree(lay["alloc_end"], created)
     for item in items:
         tree.add(*item)
     data = bytearray(PAGES_PER_CARD * PAGE_SIZE)
-    used = bytearray(PAGES_PER_CARD)  # 1 for the pages the format writes; every other page is left erased
+    used = bytearray(PAGES_PER_CARD)
 
     def put_cluster(cluster, content):
         start = cluster * CLUSTER_SIZE
@@ -335,7 +287,6 @@ def read_u32s(buf):
 
 
 def check_file_system(raw, page_data, alloc_offset, alloc_end, root_cluster, backup2, ifc_raw, ppc, ppb, clusters):
-    """Checks the backup block, the FAT and every chain of every directory and file. Returns the number of problems."""
     problems = 0
     cluster_bytes = lambda c: b"".join(page_data(c * ppc + i) for i in range(ppc))
     entries_per_cluster = CLUSTER_SIZE // DIRENT_LENGTH
@@ -375,10 +326,9 @@ def check_file_system(raw, page_data, alloc_offset, alloc_end, root_cluster, bac
             return problems
         fat += read_u32s(cluster_bytes(fc))
 
-    owner = {}   # allocatable cluster -> what uses it
+    owner = {}
 
     def walk(start, what):
-        """The clusters of one chain; every kind of damage is reported once and ends the walk."""
         chain, cur = [], start
         while True:
             if not 0 <= cur < alloc_end:
@@ -429,7 +379,7 @@ def check_file_system(raw, page_data, alloc_offset, alloc_end, root_cluster, bac
             continue
         for mode, length, cl, name in ents[2:]:
             if not mode & DF_EXISTS:
-                continue   # a deleted entry owns nothing
+                continue
             if mode & DF_DIR:
                 if path == "/":
                     top.append((name, length - 2))
@@ -473,7 +423,7 @@ def check_card(path):
         base = page * RAW_PAGE
         data = raw[base:base + PAGE_SIZE]
         spare = raw[base + PAGE_SIZE:base + RAW_PAGE]
-        if spare[-1] == 0xFF:  # [mcman] McReadPage: a page whose last spare byte is 0xFF counts as erased and is not checked
+        if spare[-1] == 0xFF:
             erased += 1
             if data.count(0xFF) != PAGE_SIZE:
                 half_erased += 1
@@ -521,7 +471,6 @@ def check_card(path):
 
 
 def selftest():
-    """The two ECC forms agree with each other, with the first entries of [mcman]'s xor table, and with a known value."""
     import random
     rng = random.Random(941)
     for _ in range(2000):
@@ -531,7 +480,7 @@ def selftest():
         assert ecc_plain(chunk) == ecc_chunk(chunk)
     for b, entry in enumerate((0x00, 0x87, 0x96, 0x11, 0xA5, 0x22, 0x33, 0xB4)):
         assert entry == (_PARITY[b] << 7 | _COLUMN[b]), b
-    assert ecc_chunk(bytes(128)) == bytes((0x77, 0x7F, 0x7F)) == ecc_chunk(b"\xFF" * 128)  # zeros and 0xFF give the same ECC
+    assert ecc_chunk(bytes(128)) == bytes((0x77, 0x7F, 0x7F)) == ecc_chunk(b"\xFF" * 128)
     chunk = bytearray(bytes(rng.randrange(256) for _ in range(128)))
     stored = ecc_chunk(bytes(chunk))
     assert ecc_verdict(bytes(chunk), stored) == "ok"
@@ -546,7 +495,6 @@ def selftest():
 
 
 def put_item(text):
-    """--put CARDPATH=FILE: the card path, then the file of this computer whose bytes go there (the first = splits them)."""
     card_path, equals, host = text.partition("=")
     if not equals or not card_path or not host:
         raise argparse.ArgumentTypeError("%r: give a card path, =, and a file of this computer (BOOT/PROG.ELF=prog.elf)" % text)

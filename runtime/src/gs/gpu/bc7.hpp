@@ -1,6 +1,4 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// Self-contained BC7 (DXGI_FORMAT_BC7_UNORM / BPTC) decoder implemented per the Khronos Data Format Specification.
-// Self-contained BC7 (DXGI_FORMAT_BC7_UNORM / BPTC) 4x4 block decoder per the Khronos Data Format Specification.
 #pragma once
 
 #include <cstdint>

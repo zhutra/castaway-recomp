@@ -1,15 +1,5 @@
 #!/usr/bin/env python3
 # Part of ps2-native-recomp, GPL-3.0-or-later.
-"""Copy the files we use from a checkout of a PCSX2 release into this folder, unchanged.
-
-    python pcsx2-gs/import.py <pcsx2 checkout>
-
-It overwrites our changes (CHANGES.txt). Taking in a newer release, on a scratch branch:
-  1. run this with a checkout of the release VERSION.txt names, commit: the files without our changes
-  2. run it with a checkout of the new release, commit
-  3. back on the work branch: git diff <commit 1> <commit 2> -- pcsx2-gs | git apply --3way
-A file the new release needs in addition shows up as a compile error; add it below, and to cmake/pcsx2-gs.cmake if it is compiled.
-"""
 import pathlib
 import shutil
 import subprocess
@@ -17,7 +7,6 @@ import sys
 
 HERE = pathlib.Path(__file__).resolve().parent
 
-# Paths inside PCSX2's tree; globs allowed. A leading "!" takes files out again.
 FILES = """
 COPYING.GPLv3
 
@@ -148,7 +137,7 @@ common/Windows/WinThreads.cpp
 
 def main():
     if len(sys.argv) != 2:
-        sys.exit(__doc__)
+        sys.exit("usage: import.py <pcsx2 checkout>")
     src = pathlib.Path(sys.argv[1]).resolve()
     take = set()
     for line in FILES.split():

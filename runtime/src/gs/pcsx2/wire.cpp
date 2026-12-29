@@ -1,5 +1,4 @@
 // Part of ps2-native-recomp, GPL-3.0-or-later.
-// Connects PCSX2's graphics part to our drawing thread (gs/backend.hpp). Every call here comes on that thread.
 #include "gs/backend.hpp"
 #include "gs/gs.hpp"
 #include "gs/pcsx2/game_list.hpp"

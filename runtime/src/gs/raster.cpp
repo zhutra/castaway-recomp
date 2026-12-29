@@ -143,10 +143,6 @@ std::uint32_t sample_with(const Setup &s, float u, float v, bool bilinear) {
     u -= 0.5f;
     v -= 0.5f;
     const int x0 = static_cast<int>(std::floor(u)), y0 = static_cast<int>(std::floor(v));
-    // The GS weighs the four texels by the position in whole sixteenths of a texel, mixes each row across and cuts the fraction
-    // off, then mixes the two rows and cuts again, all in whole numbers (project-emotion's console notes, "Bilinear filtering",
-    // BSD-3-Clause; PCSX2's software renderer gives the same values). Rounding instead left God of War II's 13 glow passes about
-    // 6 of 255 levels too bright. gs.wgsl (blend4) and hwdraw.wgsl do the same.
     const int gx = static_cast<int>((u - static_cast<float>(x0)) * 16.0f), gy = static_cast<int>((v - static_cast<float>(y0)) * 16.0f);
     const std::uint32_t c00 = fetch(s, x0, y0), c10 = fetch(s, x0 + 1, y0), c01 = fetch(s, x0, y0 + 1), c11 = fetch(s, x0 + 1, y0 + 1);
     std::uint32_t out = 0;

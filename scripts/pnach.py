@@ -99,12 +99,8 @@ def add_segments(elf, blocks):
 
 
 def parse(path, wanted, sections, skipped, guarded=None):
-    """The patches of one file as (place, address, size, value). With `guarded` (a list) the lines that a 16-bit
-    comparison (extended codes E, test "==" or "!=" against a variable) guards go there instead, as (position in the
-    patches, place, address, size, value, conditions) with conditions as (address, equal, value); resolve() decides what
-    they do. Without it they apply always, as before."""
     patches = []
-    stack = []  # [lines still guarded, the conditions that guard them]
+    stack = []
     section = None
     skip = 0
     pointer = False
@@ -190,9 +186,6 @@ def parse(path, wanted, sections, skipped, guarded=None):
 
 
 def directives(path, wanted):
-    """Two comment lines of our own in a section of a patch file: "// setting: widescreen" makes its lines words the 16:9 setting of
-    the running game switches (wide.txt, --widescreen-patches) and "// only while ADDRESS >= NUMBER" is one more condition, on a 32-bit
-    variable, for its switched instructions. Returns (the addresses of the first kind, {address: (variable, number)})."""
     wide, least, section, setting, limit = set(), {}, None, False, None
     for raw in open(path, encoding='utf-8-sig', errors='replace'):
         line = raw.strip()
@@ -214,16 +207,14 @@ def directives(path, wanted):
 
 
 class Problem(Exception):
-    """Something went wrong that is not the game's fault: no internet, an unreadable image."""
+    pass
 
 
 class Missing(Exception):
-    """The repository has no patch file for this game."""
+    pass
 
 
 def read_program(path):
-    """(serial or None, program name, program bytes) of a disc image, or of a bare ELF. Only the file system's
-    directories and the program are read, so an 8.5 GB dual layer image costs a fraction of a second."""
     if not os.path.isfile(path):
         raise Problem('%s does not exist (or is not a file)' % path)
     with open(path, 'rb') as f:
@@ -242,7 +233,7 @@ def read_program(path):
         if not entry:
             raise Problem('%s has no SYSTEM.CNF: it is not a PS2 game disc image' % path)
         image.file.seek(entry[2] * disc.SECTOR)
-        cnf = image.file.read(min(entry[3], 1 << 16)).decode('ascii', 'replace').replace('\r', '\n').lstrip('\ufffd')  # CR alone ends a line; a BOM is 3 bytes
+        cnf = image.file.read(min(entry[3], 1 << 16)).decode('ascii', 'replace').replace('\r', '\n').lstrip('\ufffd')
         boot = re.search(r'^\s*BOOT2\s*=\s*(\S+)', cnf, re.M | re.I)
         if not boot:
             raise Problem('SYSTEM.CNF of %s has no BOOT2 line: it is not a PS2 game disc image' % path)
@@ -264,7 +255,6 @@ def read_program(path):
 
 
 def get(url):
-    """The bytes at url, or None when the server says 404."""
     import http.client
     import urllib.error
     import urllib.request
@@ -286,7 +276,6 @@ def get(url):
 
 
 def repository_files():
-    """The names of all patch files in PCSX2's repository."""
     import json
     data = get(REPO_LIST)
     if data is None:
@@ -303,8 +292,6 @@ def stem_crc(name):
 
 
 def find_patch(serial, crc):
-    """(file name, bytes, note) of the program's patch file. Names tried first: <serial>_<CRC>.pnach, then <CRC>.pnach
-    (a few files in the repository leave out the leading zero of the CRC). Missing says why there is none."""
     import urllib.parse
     names = []
     for prefix in ([serial + '_'] if serial else []) + ['']:
@@ -342,8 +329,6 @@ def blank():
 
 
 def scan(path):
-    """The sections of a patch file in order: name -> title, description, author, screen shape and number of patch lines.
-    None stands for the lines outside any section, which always apply."""
     found = {None: blank()}
     section = None
     for raw in open(path, encoding='utf-8-sig', errors='replace'):
@@ -373,8 +358,6 @@ def reasons_of(skipped):
 
 
 def analyze(path, loads=None):
-    """The sections of a patch file with what `describe` and `--json` say about each: (found, rows). A row is (name, info,
-    the reasons patch lines cannot be used and how many, where the patches land (None without the program's segments))."""
     found = scan(path)
     top_skipped = []
     top = collections.Counter(parse(path, set(), {}, top_skipped))
@@ -399,7 +382,6 @@ def analyze(path, loads=None):
 
 
 def describe(path, loads=None):
-    """Print the sections of a patch file; with the program's segments also where the patches land. Returns the sections."""
     found, rows = analyze(path, loads)
     if found[None]['title']:
         print('the file says: %s' % found[None]['title'])
@@ -443,10 +425,6 @@ def problem_kind(reason):
 
 
 def sections_data(found, rows):
-    """The rows of `analyze` as plain data for --json: {'title', 'always': the lines outside any section or None, 'sections'}.
-    A section has name, author, description, aspect ('16:9' or ''), widescreen (looks like a 16:9 set), lines, usable
-    (lines this project can use), problems ([{kind, text, count}]; kind is conditional, memory, extended, malformed or
-    unsupported) and, when the program was given, writes ({file, bss, outside}: where the patches land)."""
     always, sections = None, []
     for name, info, reasons, where in rows:
         record = {'name': name or '', 'author': info['author'], 'description': info['description'], 'aspect': info['aspect'] or '',
@@ -583,13 +561,6 @@ def plain(command, args):
 
 
 def resolve(patches, guarded, notes):
-    """Decides the lines parse() held back because a variable guards them. PCSX2 checks the variable every frame; here
-    the program is translated once, so: a variable that the same file sets to a fixed value (an on/off switch the patch
-    writes itself) is known, and the lines it guards apply or not. A condition on a game variable stays open: when it
-    chooses between two instruction words at one address (a constant in the code that differs between the menu and the
-    game), the address becomes a toggle: the ELF gets the last word, and the translation gets the other one for as long
-    as the variable has its value (eerecomp --toggles, written to toggles.txt). Anything else applies without the
-    condition, as before. Returns the patches and the toggles [(address, word, variable address, value)]."""
     known = {}
     for place, address, size, value in patches:
         for k, byte in enumerate(value.to_bytes(size, 'little')):
@@ -597,7 +568,7 @@ def resolve(patches, guarded, notes):
 
     def state(condition):
         address, equal, value = condition
-        if address in known or address + 1 in known:  # a byte the file does not write is taken as 0, as the patch's author did
+        if address in known or address + 1 in known:
             return ((known.get(address, 0) | known.get(address + 1, 0) << 8) == value) == equal
         return None
 

@@ -1,6 +1,4 @@
 // Part of ps2-native-recomp, GPL-3.0-or-later.
-// What pcsx2-gs tells our runner when the graphics device is lost, so that the game goes on with the classic renderer.
-// Answered in runtime/src/gs/pcsx2/shim.cpp.
 #pragma once
 
 #include <cstdint>

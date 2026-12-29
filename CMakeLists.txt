@@ -99,7 +99,7 @@ if(PS2_NETPLAY)
     set(RATS_VERSION_OVERRIDE 3.0.8 CACHE STRING "" FORCE)
     FetchContent_Declare(librats
         GIT_REPOSITORY https://github.com/librats/librats.git
-        GIT_TAG a1c29143a8cd82bb43a3b3067410121cfea207b1) # 3.0.8
+        GIT_TAG a1c29143a8cd82bb43a3b3067410121cfea207b1)
     FetchContent_MakeAvailable(librats)
 
     function(ps2_link_librats target)
@@ -182,7 +182,7 @@ else()
     set_property(SOURCE runtime/src/live_build.cpp APPEND PROPERTY COMPILE_DEFINITIONS "PS2_LIVE_DEFAULT_CXX=\"${PS2_LIVE_DEFAULT_CXX}\"")
 endif()
 if(NOT WIN32)
-    target_link_libraries(ps2runtime ${PS2_API} ${CMAKE_DL_LIBS})  # vu_live.cpp loads libraries with dlopen
+    target_link_libraries(ps2runtime ${PS2_API} ${CMAKE_DL_LIBS})
 endif()
 target_include_directories(ps2runtime ${PS2_API} "${CMAKE_CURRENT_SOURCE_DIR}/runtime/include")
 
@@ -237,7 +237,7 @@ if(PS2_GENERATED)
     target_link_libraries(ps2game PUBLIC ps2runtime)
     target_compile_options(ps2game PRIVATE -Wno-unused-label -Wno-unused-variable)
 
-    add_executable(ps2run host/main.cpp host/crash.cpp host/switch_file.cpp)  # crash.cpp: the lines a crash writes to the log; switch_file.cpp: switches.txt
+    add_executable(ps2run host/main.cpp host/crash.cpp host/switch_file.cpp)
     target_link_libraries(ps2run PRIVATE ps2game ps2runtime Threads::Threads)
     if(PS2_NETPLAY)
         target_sources(ps2run PRIVATE host/lobby.cpp host/netplay.cpp)
@@ -245,7 +245,7 @@ if(PS2_GENERATED)
     endif()
     if(PS2_GS_PCSX2)
         ps2_link_pcsx2_gs(ps2run)
-        target_compile_definitions(ps2run PRIVATE PS2_GS_PCSX2)  # host/main.cpp offers it to the runtime; PS2_GS=pcsx2 takes it
+        target_compile_definitions(ps2run PRIVATE PS2_GS_PCSX2)
     endif()
     if(CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64" AND NOT CMAKE_OSX_ARCHITECTURES MATCHES "arm64")
         target_sources(ps2run PRIVATE host/cpu_check.cpp)
@@ -254,7 +254,7 @@ if(PS2_GENERATED)
     if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64")
         target_sources(ps2run PRIVATE host/profile.cpp)
         target_compile_definitions(ps2run PRIVATE PS2_PROFILE)
-        target_link_libraries(ps2run PRIVATE rt)  # timer_create lives in librt before glibc 2.34 (#197)
+        target_link_libraries(ps2run PRIVATE rt)
     elseif(WIN32 AND CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64")
         target_sources(ps2run PRIVATE host/profile_win.cpp)
         target_compile_definitions(ps2run PRIVATE PS2_PROFILE)

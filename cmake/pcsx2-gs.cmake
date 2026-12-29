@@ -1,6 +1,3 @@
-# The graphics part of PCSX2 (pcsx2-gs, GPL-3.0-or-later) as the static library ps2pcsx2gs.
-# Included only with -DPS2_GS_PCSX2=ON. What was taken and changed: pcsx2-gs/CHANGES.txt.
-
 set(GSP "${CMAKE_SOURCE_DIR}/pcsx2-gs")
 set(GSP_SHIM "${CMAKE_SOURCE_DIR}/runtime/src/gs/pcsx2")
 option(PS2_GS_PCSX2_VULKAN "PCSX2 graphics: build the Vulkan renderer" ON)

@@ -27,8 +27,6 @@
  * (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
  * OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
  */
-// XXH3-64, the hash PCSX2 gives the contents of a texture. A small implementation of the xxHash algorithm
-// (Yann Collet, BSD 2-Clause): the default secret, the 64-bit variant, the one-shot interface.
 #pragma once
 
 #include <cstddef>

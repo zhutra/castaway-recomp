@@ -1,10 +1,4 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// Free-list VRAM override arena for resident texture pack replacements.
-// The arena of the texture replacements: the decoded pixels of the live .png overrides and of the pack replacements.
-// A block is freed when its replacement is evicted and its range goes to the free list for the next one. A reset of the whole arena
-// instead threw every replacement away: a 4x pack of a game holds 73 replacements (73 MiB) in an arena of 76 MiB, so the reset came
-// back every few frames, every frame decoded and uploaded all 73 replacements again, and the textures that did not fit showed the
-// native art.
 #pragma once
 
 #include <algorithm>

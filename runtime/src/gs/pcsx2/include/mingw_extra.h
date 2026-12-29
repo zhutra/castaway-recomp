@@ -1,5 +1,4 @@
-// Part of ps2-native-recomp, GPL-3.0-or-later. Included before the Direct3D files of the library (cmake/pcsx2-gs.cmake).
-// Small helpers that Microsoft's Direct3D headers have and mingw-w64's lack.
+// Part of ps2-native-recomp, GPL-3.0-or-later.
 #pragma once
 
 #include "common/RedtapeWindows.h"

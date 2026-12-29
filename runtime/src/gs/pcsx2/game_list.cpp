@@ -1,5 +1,5 @@
 // Part of ps2-native-recomp, GPL-3.0-or-later.
-// What each fix sets follows GameEntry::applyGSHardwareFixes in PCSX2 v2.8.2's pcsx2/GameDatabase.cpp (Copyright 2002-2026 PCSX2 Dev Team, GPL-3.0+).
+// Follows PCSX2's GameDatabase.cpp (Copyright 2002-2026 PCSX2 Dev Team, GPL-3.0+).
 #include "gs/pcsx2/game_list.hpp"
 
 #include "GS/GS.h"

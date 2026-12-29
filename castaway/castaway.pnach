@@ -1,9 +1,6 @@
 gametitle=The Sims 2: Castaway (USA, SLUS-21664, 6DF2F39E)
 
-// Found with the help of Gabominated's 60 fps patch for PCSX2. The game waits for two screen refreshes per picture; this waits for one
-// while the flag at 01A32FC2 is 0 (playing) and leaves loading, the main menu and Create a Sim as they were. The flag alone is not
-// enough: a message in the main menu (no saved game) sets it to 0 for good, and at twice the speed that menu takes no more presses. So what
-// was loaded last counts too, told by its number of loading steps at 0050A714: 7 the main menu, 8 Create a Sim, 27 and 33 the islands.
+// Found with the help of Gabominated's 60 fps patch for PCSX2.
 [60 FPS]
 // only while 0050A714 >= 9
 patch=1,EE,E0010000,extended,01A32FC2
@@ -11,7 +8,7 @@ patch=1,EE,20428B88,extended,28820001
 patch=1,EE,E0010001,extended,01A32FC2
 patch=1,EE,20428B88,extended,28820002
 
-// By Arapapa, from PCSX2's patches: a wider view instead of a stretched one.
+// By Arapapa, from PCSX2's patches.
 [Widescreen 16:9]
 gsaspectratio=16:9
 // setting: widescreen

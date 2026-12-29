@@ -1,8 +1,3 @@
-"""first_start_windows.py [disc image]: castaway/first_start.sh for Windows, started by "The Sims 2 Castaway.exe" (host/first_start.cpp) with
-the small Python in tools/castaway. Checks the image, copies the game's files, translates the game's program into C++ and builds the game,
-with the tools in tools/castaway only. The same steps, checks and messages as the .sh file: change both.
-  --is-copied: exit code 0 when the disc image is not needed anymore
-"""
 import concurrent.futures
 import ctypes
 import hashlib
@@ -32,7 +27,6 @@ HIDDEN, BELOW_NORMAL = 0x08000000, 0x00004000
 
 
 def from_objects(*parts):
-    """A part of this program as seen from the objects folder, where the compiler runs."""
     try:
         return os.path.relpath(at(*parts), os.path.join(WORK, "objects")).replace("\\", "/")
     except ValueError:
@@ -75,7 +69,6 @@ def remove(*paths):
 
 
 def free_memory():
-    """Free memory in GB."""
     class Status(ctypes.Structure):
         _fields_ = [("length", ctypes.c_ulong), ("load", ctypes.c_ulong)] + [(name, ctypes.c_ulonglong) for name in (
             "total", "free", "total_page", "free_page", "total_virtual", "free_virtual", "free_extended")]
@@ -86,7 +79,6 @@ def free_memory():
 
 
 def make_sparse(path):
-    """The empty parts of the copied image then take no space (NTFS; elsewhere this does nothing)."""
     kernel = ctypes.WinDLL("kernel32")
     kernel.CreateFileW.restype = ctypes.c_void_p
     handle = kernel.CreateFileW(ctypes.c_wchar_p(path), 0x40000000, 7, None, 2, 0x80, None)
@@ -98,7 +90,6 @@ def make_sparse(path):
 
 
 def lock():
-    """One build at a time. The lock ends with this program."""
     import msvcrt
     file = open(os.path.join(WORK, "lock"), "wb")
     for _ in range(12):
@@ -263,7 +254,7 @@ def main():
     if image == "--is-copied":
         sys.exit(0 if copied else 1)
     if not image and not copied:
-        sys.exit(__doc__)
+        sys.exit("usage: first_start_windows.py [disc image] [--is-copied]")
     step(1)
     check(image)
     try:

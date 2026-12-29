@@ -1,5 +1,4 @@
 // Part of ps2-native-recomp, GPL-3.0-or-later.
-// PCSX2's fixes for single games (the gsHWFixes of its GameIndex.yaml, pcsx2-gs/gs_hw_fixes.inc): finding a game's and setting them.
 #pragma once
 
 #include "Config.h"

@@ -1,12 +1,4 @@
 #!/usr/bin/env python3
-"""The parts of the first start (castaway/first_start.sh) that read the player's disc image. It is only read, never changed.
-
-  first_start.py check <image>              is it the right disc, and is nothing cut off? Prints one sentence if not
-  first_start.py copy <image> <new image>   a copy that holds the game's files (about 1.1 GB; the rest of the disc is filler and stays
-                                            empty), checked against a known good disc. Prints ::progress lines
-  first_start.py vu <program> <folder>      the graphics programs the game puts together while it runs, from vu1.txt
-  first_start.py vu-list <program> <folder> makes vu1.txt from recorded ones (for developers)
-"""
 import glob
 import hashlib
 import os
@@ -138,7 +130,7 @@ def vu_list(program, folder):
 if __name__ == "__main__":
     commands = {"check": check, "copy": copy, "vu": vu, "vu-list": vu_list}
     if len(sys.argv) < 3 or sys.argv[1] not in commands:
-        sys.exit(__doc__)
+        sys.exit("usage: first_start.py check <image> | copy <image> <new image> | vu <program> <folder> | vu-list <program> <folder>")
     try:
         commands[sys.argv[1]](*sys.argv[2:])
     except OSError as error:

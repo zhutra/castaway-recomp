@@ -1,5 +1,4 @@
 // Part of ps2-native-recomp, GPL-3.0-or-later.
-// PCSX2 takes this header from Microsoft's DirectX-Headers; llvm-mingw's own does too.
 #pragma once
 
 #include <d3d12.h>

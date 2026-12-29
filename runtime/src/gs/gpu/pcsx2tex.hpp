@@ -1,8 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Based on PCSX2 texture replacement conventions (https://github.com/PCSX2/pcsx2).
 // Copyright (C) PCSX2 Dev Team and contributors.
-// The names PCSX2 gives the textures of a game and the replacement pack that uses them: the hash of a texture's
-// contents, the hash of its palette, the format bits and the file name they make up.
 #pragma once
 
 #include <cstddef>

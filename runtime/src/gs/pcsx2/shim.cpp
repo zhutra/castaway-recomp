@@ -1,6 +1,4 @@
 // Part of ps2-native-recomp, GPL-3.0-or-later.
-// The functions PCSX2's graphics part calls in the rest of PCSX2, answered for our runner. Our runner has its own menus, window, video recording
-// and settings, so most of them do nothing.
 #include "gs/pcsx2/pcsx2_gs.hpp"
 
 #include "Config.h"

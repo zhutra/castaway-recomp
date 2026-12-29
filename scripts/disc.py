@@ -7,7 +7,7 @@ import sys
 import zipfile
 
 SECTOR = 2048
-MAX_DIRECTORY = 16 << 20  # no real directory is near this (a record is at least 34 bytes); the runtime's disc.cpp uses the same
+MAX_DIRECTORY = 16 << 20
 
 
 def warn(message):
@@ -179,13 +179,11 @@ def modules(image, destination):
     print('%d relocatable modules (SNR2, xff2) extracted to %s' % (len(found), destination))
 
 
-RAW_SECTOR = 2352  # a CD dumped as BIN: sync (12 bytes), header (4), [subheader (8) in mode 2], 2048 bytes of data, error codes
+RAW_SECTOR = 2352
 SYNC = b'\x00' + b'\xff' * 10 + b'\x00'
 
 
 def open_source(source):
-    """The stream of the image that `source` stands for: an .iso/.bin/.img as it is, a .cue (the file its FILE line names), or the
-    biggest .iso (else .bin, else .img) inside a .zip."""
     lower = source.lower()
     if lower.endswith('.zip'):
         archive = zipfile.ZipFile(source)
@@ -212,9 +210,6 @@ def open_source(source):
 
 
 def to_iso(source, target):
-    """Write `source` as a plain .iso with 2048-byte sectors. A CD dumped with 2352-byte sectors has the data cut out of every
-    sector (the data track only: the copy ends at the first sector without the sync pattern, e.g. where audio tracks begin);
-    anything else is copied as it is. The file appears only when the whole copy worked."""
     part = target + '.part'
     try:
         with open_source(source) as src, open(part, 'wb') as dst:

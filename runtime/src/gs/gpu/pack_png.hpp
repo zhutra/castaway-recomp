@@ -1,6 +1,4 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// A PNG file of a texture pack for PCSX2's renderer (pcsx2-gs, built without libpng). It stands alone, because that code is compiled without
-// C++ exceptions and cannot include ps2/os.hpp. The reader is in pcsx2tex.cpp.
 #pragma once
 
 #include <cstdint>

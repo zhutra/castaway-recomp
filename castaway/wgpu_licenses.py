@@ -1,7 +1,4 @@
 #!/usr/bin/env python3
-"""castaway/wgpu_licenses.py: fills third_party/wgpu-licenses with the license texts of wgpu-native 29.0.1.1 and of every Rust library that
-its Cargo.lock names, for castaway/licenses.sh. For developers; downloads wgpu-native's source and each library's source from their own
-pages, checked against the checksums in Cargo.lock, and keeps only the license files."""
 import concurrent.futures
 import hashlib
 import io
@@ -23,7 +20,6 @@ def fetch(url):
 
 
 def texts(archive):
-    """name -> text of the license files at the top of the archive, and its Cargo.toml/.lock"""
     found = {}
     with tarfile.open(fileobj=io.BytesIO(archive), mode="r:gz") as tar:
         for member in tar:
