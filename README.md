@@ -19,12 +19,12 @@ Play 💿 `SLUS-21664` (PlayStation 2, USA) natively on Windows, Linux and handh
 
 ## Features
 
-📦 **Easy setup**  
-🖥️ **16:9**, or the original 4:3  
-⏩ **60 FPS**, or the original 30  
-🖱️ **Controller, mouse and keyboard** support  
-🎮 **Optimized for handhelds** in Gaming mode  
-⚙️ **Settings menu** (press `F1`, or `View` + `Menu`)
+- 📦 **Easy setup**  
+- 🖥️ **16:9**, or the original 4:3  
+- ⏩ **60 FPS**, or the original 30  
+- 🖱️ **Controller, mouse and keyboard** support  
+- 🎮 **Optimized for handhelds** in Gaming mode  
+- ⚙️ **Settings menu** (press `F1`, or `View` + `Menu`)
 
 ## Settings
 
