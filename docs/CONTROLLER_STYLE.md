@@ -10,7 +10,7 @@ draws them in place of the PlayStation ones while the game runs.
 
 No picture from the game may be included in the release.
 
-| PlayStation 2 | Button on an Xbox | Size | Shown with "Xbox" |
+| PS2 | Button on an Xbox | Size | Shown with "Xbox" |
 |---|---|---|---|
 | Cross | A | 32x32 | from the disc (`button_xbx_a`) |
 | Circle | B | 32x32 | from the disc (`button_xbx_b`) |
@@ -32,9 +32,6 @@ the controller used last: Xbox for an Xbox controller, PlayStation for any other
 
 The game goes back with Triangle and opens the inventory with Circle. With the button layout "Xbox",
 B (or Circle) goes back instead, so the pictures of these two buttons change places, in both styles.
-
-Our own pictures are stored upside down and at half opacity, because that is how the PS2 keeps them:
-128 is fully opaque there. In a picture viewer they look gray and upside down.
 
 ## 2. Plain words
 
