@@ -7,6 +7,25 @@ patch=1,EE,E0010000,extended,01A32FC2
 patch=1,EE,20428B88,extended,28820001
 patch=1,EE,E0010001,extended,01A32FC2
 patch=1,EE,20428B88,extended,28820002
+patch=1,EE,204327A0,extended,8C820244
+patch=1,EE,204327A4,extended,10400005
+patch=1,EE,204327A8,extended,8C830200
+patch=1,EE,E0010000,extended,01A32FC2
+patch=1,EE,204327AC,extended,AC600018
+patch=1,EE,E0010001,extended,01A32FC2
+patch=1,EE,204327AC,extended,00000000
+patch=1,EE,E0010000,extended,01A32FC2
+patch=1,EE,204327B0,extended,AC600020
+patch=1,EE,E0010001,extended,01A32FC2
+patch=1,EE,204327B0,extended,00000000
+patch=1,EE,204327B4,extended,03E00008
+patch=1,EE,E0010000,extended,01A32FC2
+patch=1,EE,204327B8,extended,AC8001B4
+patch=1,EE,E0010001,extended,01A32FC2
+patch=1,EE,204327B8,extended,00000000
+patch=1,EE,204327BC,extended,24020001
+patch=1,EE,204327C0,extended,08118874
+patch=1,EE,204327C4,extended,AC820244
 
 // By Arapapa, from PCSX2's patches.
 [Widescreen 16:9]
