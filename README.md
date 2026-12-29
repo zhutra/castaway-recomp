@@ -1,6 +1,6 @@
 <p align="center">
 <img width="80" src="./castaway/icon.png" />
-<h1 align="center">TS2 Castaway: Recompiled</h1>
+<h1 align="center">TS2 Castaway Recomp</h1>
 </p>
 
 Play 💿 `SLUS-21664` (PlayStation 2, USA) natively on Windows, Linux and handheld PCs. This unofficial port statically recompiles the game's original code into C++, so it runs directly on your computer.
@@ -19,12 +19,12 @@ Play 💿 `SLUS-21664` (PlayStation 2, USA) natively on Windows, Linux and handh
 
 ## Features
 
-&nbsp;&nbsp;&nbsp;📦 **Easy setup**  
-&nbsp;&nbsp;&nbsp;🖥️ **16:9**, or the original 4:3  
-&nbsp;&nbsp;&nbsp;⏩ **60 FPS**, or the original 30  
-&nbsp;&nbsp;&nbsp;🖱️ **Controller, mouse and keyboard** support  
-&nbsp;&nbsp;&nbsp;🎮 **Optimized for handhelds** in Gaming mode  
-&nbsp;&nbsp;&nbsp;⚙️ **Settings menu** (press `F1`, or `View` + `Menu`)
+📦 **Easy setup**  
+🖥️ **16:9**, or the original 4:3  
+⏩ **60 FPS**, or the original 30  
+🖱️ **Controller, mouse and keyboard** support  
+🎮 **Optimized for handhelds** in Gaming mode  
+⚙️ **Settings menu** (press `F1`, or `View` + `Menu`)
 
 ## Settings
 
@@ -36,6 +36,8 @@ Play 💿 `SLUS-21664` (PlayStation 2, USA) natively on Windows, Linux and handh
 - **Display mode**: windowed, borderless, fullscreen
 
 ## How to play
+
+[![Get it on RecompLauncher](https://recomplauncher.com/assets/press/launcher/badge-dark.svg)](https://recomplauncher.com/game/castaway-recomp)
 
 Get the **Windows** or **Linux** download from the [**Releases** page](https://github.com/zhutra/castaway-recomp/releases/latest).
 
