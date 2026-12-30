@@ -8,17 +8,21 @@
 #include <algorithm>
 #include <atomic>
 #include <cctype>
+#include <condition_variable>
 #include <cstdio>
 #include <cstring>
+#include <deque>
 #include <map>
+#include <memory>
+#include <mutex>
 #include <set>
 #include <string_view>
+#include <thread>
 
 namespace ps2::disc {
 
 namespace {
 
-std::FILE *g_file = nullptr;
 Reader g_reader;
 Probe g_probe;
 std::uint64_t g_size = 0;
@@ -100,16 +104,150 @@ void index_layer(std::uint32_t pvd_sector, std::uint32_t base) {
 
 void self_check();
 
+std::atomic<bool> g_wait{true};
+
+class Drive {
+public:
+    Drive(std::FILE *file, std::uint64_t size) : file_(file), size_(size), thread_([this] { loop(); }) {}
+    Drive(const Drive &) = delete;
+    Drive &operator=(const Drive &) = delete;
+    ~Drive() {
+        {
+            std::lock_guard<std::mutex> hold(m_);
+            stop_ = true;
+        }
+        wake_.notify_all();
+        thread_.join();
+        std::fclose(file_);
+    }
+
+    bool ready(std::uint64_t offset, std::size_t bytes) {
+        if (!bytes || offset >= size_) return true;
+        std::lock_guard<std::mutex> hold(m_);
+        const bool there = ask(offset, bytes);
+        for (std::uint64_t b = last_block(offset, bytes) + 1, end = b + kAhead; b < end && b * kBlock < size_; ++b)
+            if (blocks_.find(b) == blocks_.end()) {
+                blocks_[b].used = ++clock_;
+                ahead_.push_back(b);
+            }
+        wake_.notify_one();
+        trim();
+        return there;
+    }
+
+    std::size_t read(std::uint64_t offset, void *out, std::size_t bytes) {
+        if (!bytes || offset >= size_) return 0;
+        bytes = static_cast<std::size_t>(std::min<std::uint64_t>(bytes, size_ - offset));
+        std::size_t got = 0;
+        std::unique_lock<std::mutex> hold(m_);
+        if (!ask(offset, bytes)) wake_.notify_one();
+        while (got < bytes) {
+            const std::uint64_t at = offset + got, b = at / kBlock;
+            const std::size_t from = static_cast<std::size_t>(at % kBlock);
+            if (!ask(at, 1)) wake_.notify_one();
+            done_.wait(hold, [&] {
+                const auto it = blocks_.find(b);
+                return it == blocks_.end() || it->second.state == State::done;
+            });
+            const auto it = blocks_.find(b);
+            if (it == blocks_.end()) continue;
+            const std::vector<std::uint8_t> &data = it->second.data;
+            const std::size_t n = data.size() > from ? std::min(data.size() - from, bytes - got) : 0;
+            if (n) std::memcpy(static_cast<std::uint8_t *>(out) + got, data.data() + from, n);
+            got += n;
+            if (it->second.failed) blocks_.erase(it);
+            if (!n) break;
+        }
+        trim();
+        return got;
+    }
+
+private:
+    enum class State { waiting, reading, done };
+    struct Block {
+        State state = State::waiting;
+        bool urgent = false, failed = false;
+        std::uint64_t used = 0;
+        std::vector<std::uint8_t> data;
+    };
+    static constexpr std::uint64_t kBlock = 256u << 10, kAhead = 8;
+    static constexpr std::size_t kKeep = 512;
+
+    static std::uint64_t last_block(std::uint64_t offset, std::size_t bytes) { return (offset + bytes - 1) / kBlock; }
+
+    bool ask(std::uint64_t offset, std::size_t bytes) {
+        bool there = true;
+        const std::uint64_t last = std::min(last_block(offset, bytes), (size_ - 1) / kBlock);
+        for (std::uint64_t b = offset / kBlock; b <= last; ++b) {
+            Block &block = blocks_[b];
+            block.used = ++clock_;
+            if (block.state == State::done) continue;
+            there = false;
+            if (block.state == State::waiting && !block.urgent) {
+                block.urgent = true;
+                urgent_.push_back(b);
+            }
+        }
+        return there;
+    }
+
+    void trim() {
+        while (blocks_.size() > kKeep) {
+            auto oldest = blocks_.end();
+            for (auto it = blocks_.begin(); it != blocks_.end(); ++it)
+                if (it->second.state == State::done && clock_ - it->second.used > kKeep / 2 && (oldest == blocks_.end() || it->second.used < oldest->second.used)) oldest = it;
+            if (oldest == blocks_.end()) return;
+            blocks_.erase(oldest);
+        }
+    }
+
+    void loop() {
+        std::unique_lock<std::mutex> hold(m_);
+        for (;;) {
+            wake_.wait(hold, [this] { return stop_ || !urgent_.empty() || !ahead_.empty(); });
+            if (stop_) return;
+            std::deque<std::uint64_t> &from = urgent_.empty() ? ahead_ : urgent_;
+            const std::uint64_t b = from.front();
+            from.pop_front();
+            const auto it = blocks_.find(b);
+            if (it == blocks_.end() || it->second.state != State::waiting) continue;
+            it->second.state = State::reading;
+            hold.unlock();
+            const std::size_t want = static_cast<std::size_t>(std::min<std::uint64_t>(kBlock, size_ - b * kBlock));
+            std::vector<std::uint8_t> data(want);
+#if defined(_WIN32)
+            const bool there = _fseeki64(file_, static_cast<long long>(b * kBlock), SEEK_SET) == 0;
+#else
+            const bool there = fseeko(file_, static_cast<off_t>(b * kBlock), SEEK_SET) == 0;
+#endif
+            data.resize(there ? std::fread(data.data(), 1, want, file_) : 0);
+            if (data.size() < want) std::clearerr(file_);
+            hold.lock();
+            Block &block = blocks_[b];
+            block.failed = data.size() < want;
+            block.data = std::move(data);
+            block.state = State::done;
+            done_.notify_all();
+        }
+    }
+
+    std::FILE *file_;
+    const std::uint64_t size_;
+    std::mutex m_;
+    std::condition_variable wake_, done_;
+    std::map<std::uint64_t, Block> blocks_;
+    std::deque<std::uint64_t> urgent_, ahead_;
+    std::uint64_t clock_ = 0;
+    bool stop_ = false;
+    std::thread thread_;
+};
+
 }
 
+void wait_for_drive(bool wait) { g_wait.store(wait, std::memory_order_relaxed); }
+
 bool open(const std::string &path) {
-    if ((path == kBundleSentinel && open_bundle(path)) || open_folder(path) || open_bundle(path)) {
-        if (g_file) {
-            std::fclose(g_file);
-            g_file = nullptr;
-        }
-        return true;
-    }
+    if ((path == kBundleSentinel && open_bundle(path)) || open_folder(path) || open_bundle(path)) return true;
     std::FILE *file = os::open(path, "rb");
     if (!file) return false;
 #if defined(_WIN32)
@@ -122,18 +260,10 @@ bool open(const std::string &path) {
         std::fclose(file);
         return false;
     }
-    std::FILE *previous = g_file;
-    g_file = file;
-    const bool opened = open(path, static_cast<std::uint64_t>(end), [file](std::uint64_t offset, void *out, std::size_t bytes) -> std::size_t {
-#if defined(_WIN32)
-        if (_fseeki64(file, static_cast<long long>(offset), SEEK_SET) != 0) return 0;
-#else
-        if (fseeko(file, static_cast<off_t>(offset), SEEK_SET) != 0) return 0;
-#endif
-        return std::fread(out, 1, bytes, file);
-    });
-    if (previous) std::fclose(previous);
-    return opened;
+    const auto drive = std::make_shared<Drive>(file, static_cast<std::uint64_t>(end));
+    return open(
+        path, static_cast<std::uint64_t>(end), [drive](std::uint64_t offset, void *out, std::size_t bytes) { return drive->read(offset, out, bytes); },
+        [drive](std::uint64_t offset, std::size_t bytes) { return drive->ready(offset, bytes) || g_wait.load(std::memory_order_relaxed); });
 }
 
 bool open(const std::string &name, std::uint64_t size, Reader reader, Probe probe) {

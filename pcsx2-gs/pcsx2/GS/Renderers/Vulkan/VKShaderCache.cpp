@@ -330,6 +330,7 @@ void VKShaderCache::Open()
 
 		if (!ReadExistingShaderCache(index_filename, blob_filename))
 			CreateNewShaderCache(index_filename, blob_filename);
+		m_blobs.load(m_blob_file);
 
 		if (!ReadExistingPipelineCache())
 			CreateNewPipelineCache();
@@ -474,6 +475,7 @@ bool VKShaderCache::ReadExistingShaderCache(const std::string& index_filename, c
 
 void VKShaderCache::CloseShaderCache()
 {
+	m_blobs.clear();
 	if (m_index_file)
 	{
 		std::fclose(m_index_file);
@@ -639,8 +641,7 @@ std::optional<VKShaderCache::SPIRVCodeVector> VKShaderCache::GetShaderSPV(u32 ty
 
 	std::optional<SPIRVCodeVector> spv = SPIRVCodeVector(iter->second.blob_size);
 
-	if (std::fseek(m_blob_file, iter->second.file_offset, SEEK_SET) != 0 ||
-		std::fread(spv->data(), sizeof(SPIRVCodeType), iter->second.blob_size, m_blob_file) != iter->second.blob_size)
+	if (!m_blobs.read(iter->second.file_offset, spv->data(), iter->second.blob_size * sizeof(SPIRVCodeType)))
 	{
 		Console.Error("Read blob from file failed, recompiling");
 		spv = CompileShaderToSPV(type, shader_code, GSConfig.UseDebugDevice);
@@ -691,11 +692,11 @@ std::optional<VKShaderCache::SPIRVCodeVector> VKShaderCache::CompileAndAddShader
 	if (!spv.has_value())
 		return {};
 
-	if (!m_blob_file || std::fseek(m_blob_file, 0, SEEK_END) != 0)
+	if (!m_blob_file)
 		return spv;
 
 	CacheIndexData data;
-	data.file_offset = static_cast<u32>(std::ftell(m_blob_file));
+	data.file_offset = m_blobs.size();
 	data.blob_size = static_cast<u32>(spv->size());
 
 	CacheIndexEntry entry = {};
@@ -706,14 +707,7 @@ std::optional<VKShaderCache::SPIRVCodeVector> VKShaderCache::CompileAndAddShader
 	entry.blob_size = data.blob_size;
 	entry.file_offset = data.file_offset;
 
-	if (std::fwrite(spv->data(), sizeof(SPIRVCodeType), entry.blob_size, m_blob_file) != entry.blob_size ||
-		std::fflush(m_blob_file) != 0 || std::fwrite(&entry, sizeof(entry), 1, m_index_file) != 1 ||
-		std::fflush(m_index_file) != 0)
-	{
-		Console.Error("Failed to write shader blob to file");
-		return spv;
-	}
-
+	m_blobs.add(m_blob_file, m_index_file, spv->data(), entry.blob_size * sizeof(SPIRVCodeType), entry);
 	m_index.emplace(key, data);
 	return spv;
 }

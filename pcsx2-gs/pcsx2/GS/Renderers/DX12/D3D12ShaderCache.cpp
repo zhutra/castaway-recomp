@@ -87,6 +87,8 @@ bool D3D12ShaderCache::Open(D3D::ShaderModel shader_model, bool debug)
 				result = CreateNew(
 					pipelines_index_filename, pipelines_blob_filename, m_pipeline_index_file, m_pipeline_blob_file);
 			}
+			m_shader_blobs.load(m_shader_blob_file);
+			m_pipeline_blobs.load(m_pipeline_blob_file);
 		}
 	}
 
@@ -95,6 +97,8 @@ bool D3D12ShaderCache::Open(D3D::ShaderModel shader_model, bool debug)
 
 void D3D12ShaderCache::Close()
 {
+	m_shader_blobs.clear();
+	m_pipeline_blobs.clear();
 	if (m_pipeline_index_file)
 	{
 		std::fclose(m_pipeline_index_file);
@@ -120,6 +124,7 @@ void D3D12ShaderCache::Close()
 void D3D12ShaderCache::InvalidatePipelineCache()
 {
 	m_pipeline_index.clear();
+	m_pipeline_blobs.clear();
 	if (m_pipeline_blob_file)
 	{
 		std::fclose(m_pipeline_blob_file);
@@ -403,8 +408,7 @@ D3D12ShaderCache::ComPtr<ID3DBlob> D3D12ShaderCache::GetShaderBlob(EntryType typ
 
 	ComPtr<ID3DBlob> blob;
 	HRESULT hr = D3D::CreateBlob(iter->second.blob_size, blob.put());
-	if (FAILED(hr) || std::fseek(m_shader_blob_file, iter->second.file_offset, SEEK_SET) != 0 ||
-		std::fread(blob->GetBufferPointer(), 1, iter->second.blob_size, m_shader_blob_file) != iter->second.blob_size)
+	if (FAILED(hr) || !m_shader_blobs.read(iter->second.file_offset, blob->GetBufferPointer(), iter->second.blob_size))
 	{
 		Console.Error("Read blob from file failed");
 		return {};
@@ -424,8 +428,7 @@ D3D12ShaderCache::ComPtr<ID3D12PipelineState> D3D12ShaderCache::GetPipelineState
 
 	ComPtr<ID3DBlob> blob;
 	HRESULT hr = D3D::CreateBlob(iter->second.blob_size, blob.put());
-	if (FAILED(hr) || std::fseek(m_pipeline_blob_file, iter->second.file_offset, SEEK_SET) != 0 ||
-		std::fread(blob->GetBufferPointer(), 1, iter->second.blob_size, m_pipeline_blob_file) != iter->second.blob_size)
+	if (FAILED(hr) || !m_pipeline_blobs.read(iter->second.file_offset, blob->GetBufferPointer(), iter->second.blob_size))
 	{
 		Console.Error("Read blob from file failed");
 		return {};
@@ -458,8 +461,7 @@ D3D12ShaderCache::ComPtr<ID3D12PipelineState> D3D12ShaderCache::GetPipelineState
 
 	ComPtr<ID3DBlob> blob;
 	HRESULT hr = D3D::CreateBlob(iter->second.blob_size, blob.put());
-	if (FAILED(hr) || std::fseek(m_pipeline_blob_file, iter->second.file_offset, SEEK_SET) != 0 ||
-		std::fread(blob->GetBufferPointer(), 1, iter->second.blob_size, m_pipeline_blob_file) != iter->second.blob_size)
+	if (FAILED(hr) || !m_pipeline_blobs.read(iter->second.file_offset, blob->GetBufferPointer(), iter->second.blob_size))
 	{
 		Console.Error("Read blob from file failed");
 		return {};
@@ -507,11 +509,11 @@ D3D12ShaderCache::ComPtr<ID3DBlob> D3D12ShaderCache::CompileAndAddShaderBlob(
 	if (!blob)
 		return {};
 
-	if (!m_shader_blob_file || std::fseek(m_shader_blob_file, 0, SEEK_END) != 0)
+	if (!m_shader_blob_file)
 		return blob;
 
 	CacheIndexData data;
-	data.file_offset = static_cast<u32>(std::ftell(m_shader_blob_file));
+	data.file_offset = m_shader_blobs.size();
 	data.blob_size = static_cast<u32>(blob->GetBufferSize());
 
 	CacheIndexEntry entry = {};
@@ -526,14 +528,7 @@ D3D12ShaderCache::ComPtr<ID3DBlob> D3D12ShaderCache::CompileAndAddShaderBlob(
 	entry.blob_size = data.blob_size;
 	entry.file_offset = data.file_offset;
 
-	if (std::fwrite(blob->GetBufferPointer(), 1, entry.blob_size, m_shader_blob_file) != entry.blob_size ||
-		std::fflush(m_shader_blob_file) != 0 || std::fwrite(&entry, sizeof(entry), 1, m_shader_index_file) != 1 ||
-		std::fflush(m_shader_index_file) != 0)
-	{
-		Console.Error("Failed to write shader blob to file");
-		return blob;
-	}
-
+	m_shader_blobs.add(m_shader_blob_file, m_shader_index_file, blob->GetBufferPointer(), entry.blob_size, entry);
 	m_shader_index.emplace(key, data);
 	return blob;
 }
@@ -574,7 +569,7 @@ D3D12ShaderCache::ComPtr<ID3D12PipelineState> D3D12ShaderCache::CompileAndAddPip
 
 bool D3D12ShaderCache::AddPipelineToBlob(const CacheIndexKey& key, ID3D12PipelineState* pso)
 {
-	if (!m_pipeline_blob_file || std::fseek(m_pipeline_blob_file, 0, SEEK_END) != 0)
+	if (!m_pipeline_blob_file)
 		return false;
 
 	ComPtr<ID3DBlob> blob;
@@ -586,7 +581,7 @@ bool D3D12ShaderCache::AddPipelineToBlob(const CacheIndexKey& key, ID3D12Pipelin
 	}
 
 	CacheIndexData data;
-	data.file_offset = static_cast<u32>(std::ftell(m_pipeline_blob_file));
+	data.file_offset = m_pipeline_blobs.size();
 	data.blob_size = static_cast<u32>(blob->GetBufferSize());
 
 	CacheIndexEntry entry = {};
@@ -597,14 +592,7 @@ bool D3D12ShaderCache::AddPipelineToBlob(const CacheIndexKey& key, ID3D12Pipelin
 	entry.blob_size = data.blob_size;
 	entry.file_offset = data.file_offset;
 
-	if (std::fwrite(blob->GetBufferPointer(), 1, entry.blob_size, m_pipeline_blob_file) != entry.blob_size ||
-		std::fflush(m_pipeline_blob_file) != 0 || std::fwrite(&entry, sizeof(entry), 1, m_pipeline_index_file) != 1 ||
-		std::fflush(m_pipeline_index_file) != 0)
-	{
-		Console.Error("Failed to write pipeline blob to file");
-		return false;
-	}
-
+	m_pipeline_blobs.add(m_pipeline_blob_file, m_pipeline_index_file, blob->GetBufferPointer(), entry.blob_size, entry);
 	m_pipeline_index.emplace(key, data);
 	return true;
 }

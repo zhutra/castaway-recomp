@@ -90,6 +90,7 @@ bool D3D11ShaderCache::Open(D3D_FEATURE_LEVEL feature_level, bool debug)
 
 void D3D11ShaderCache::Close()
 {
+	m_blobs.clear();
 	if (m_index_file)
 	{
 		std::fclose(m_index_file);
@@ -281,8 +282,7 @@ wil::com_ptr_nothrow<ID3DBlob> D3D11ShaderCache::GetShaderBlob(D3D::ShaderType t
 
 	wil::com_ptr_nothrow<ID3DBlob> blob;
 	HRESULT hr = D3D::CreateBlob(iter->second.blob_size, blob.put());
-	if (FAILED(hr) || std::fseek(m_blob_file, iter->second.file_offset, SEEK_SET) != 0 ||
-		std::fread(blob->GetBufferPointer(), 1, iter->second.blob_size, m_blob_file) != iter->second.blob_size)
+	if (FAILED(hr) || !m_blobs.read(iter->second.file_offset, blob->GetBufferPointer(), iter->second.blob_size))
 	{
 		Console.Error("(GSShaderCache11::GetShaderBlob): Read blob from file failed");
 		return {};
@@ -411,11 +411,11 @@ wil::com_ptr_nothrow<ID3DBlob> D3D11ShaderCache::CompileAndAddShaderBlob(const C
 	if (!blob)
 		return {};
 
-	if (!m_blob_file || std::fseek(m_blob_file, 0, SEEK_END) != 0)
+	if (!m_blob_file)
 		return blob;
 
 	CacheIndexData data;
-	data.file_offset = static_cast<u32>(std::ftell(m_blob_file));
+	data.file_offset = m_blobs.size();
 	data.blob_size = static_cast<u32>(blob->GetBufferSize());
 
 	CacheIndexEntry entry = {};
@@ -430,14 +430,7 @@ wil::com_ptr_nothrow<ID3DBlob> D3D11ShaderCache::CompileAndAddShaderBlob(const C
 	entry.blob_size = data.blob_size;
 	entry.file_offset = data.file_offset;
 
-	if (std::fwrite(blob->GetBufferPointer(), 1, entry.blob_size, m_blob_file) != entry.blob_size ||
-		std::fflush(m_blob_file) != 0 || std::fwrite(&entry, sizeof(entry), 1, m_index_file) != 1 ||
-		std::fflush(m_index_file) != 0)
-	{
-		Console.Error("(GSShaderCache11::CompileAndAddShaderBlob) Failed to write shader blob to file");
-		return blob;
-	}
-
+	m_blobs.add(m_blob_file, m_index_file, blob->GetBufferPointer(), entry.blob_size, entry);
 	m_index.emplace(key, data);
 	return blob;
 }

@@ -25,6 +25,7 @@ bool open(const std::string &name, std::uint64_t size, Reader reader, Probe prob
 bool is_open();
 bool read(std::uint32_t sector, std::uint32_t count, void *out);
 bool ready(std::uint32_t sector, std::uint32_t count);
+void wait_for_drive(bool wait);
 std::uint64_t sectors_read();
 std::optional<Entry> find(const std::string &path);
 std::optional<Entry> find(const std::string &path, int layer);

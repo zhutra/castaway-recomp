@@ -3,6 +3,7 @@
 
 #pragma once
 
+#include "cache_blob.h" // ps2-native-recomp: see cache_blob.h
 #include "GS/Renderers/Vulkan/VKLoader.h"
 
 #include "common/HashCombine.h"
@@ -94,6 +95,7 @@ private:
 	std::string m_pipeline_cache_filename;
 
 	CacheIndex m_index;
+	CacheBlob m_blobs;
 
 	VkPipelineCache m_pipeline_cache = VK_NULL_HANDLE;
 	bool m_pipeline_cache_dirty = false;

@@ -457,7 +457,7 @@ void after_crash([[maybe_unused]] bool crashed, [[maybe_unused]] const char *rep
 #else
     const char what = crashed ? 'c' : 'h';
     if (g_card_wake[1] >= 0 && write(g_card_wake[1], &what, 1) == 1)
-        for (int i = 0; i < 200 && !g_card_done.load(); ++i) {
+        for (int i = 0; i < 1000 && !g_card_done.load(); ++i) {
             struct timespec pause = {0, 10 * 1000 * 1000};
             nanosleep(&pause, nullptr);
         }
@@ -1210,7 +1210,8 @@ int main(int argc, char **argv) {
         }
 #endif
         const bool replaying = !ps2::g_options.replay_path.empty();
-        ps2::g_options.auto_record = !netplay_requested && window && !no_record && !replaying && ps2::os::env("PS2_RECORD") != "0";
+        ps2::g_options.auto_record = !netplay_requested && window && !no_record && !replaying && ps2::os::env("PS2_RECORD") == "1";
+        ps2::disc::wait_for_drive(!window || replaying || netplay_requested || ps2::g_options.auto_record || !ps2::g_options.record_path.empty());
         if (replaying) {
             if (!ps2::replay_begin()) return 5;
         } else if (!netplay_requested) {

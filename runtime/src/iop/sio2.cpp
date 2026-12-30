@@ -19,6 +19,7 @@
 #include <deque>
 #include <filesystem>
 #include <fstream>
+#include <future>
 #include <map>
 #include <mutex>
 #include <string>
@@ -75,8 +76,9 @@ struct Card {
     std::vector<std::uint8_t> data;
     std::size_t address = 0;
     std::uint8_t term = 0x55;
-    std::mutex lock;
-    std::atomic<bool> dirty{false};
+    std::mutex lock, file_lock;
+    std::atomic<bool> dirty{false}, saving{false};
+    std::future<void> job;
     std::atomic<std::uint32_t> quiet{0};
     std::uint64_t reads = 0, writes = 0, erases = 0, reported = 0;
 };
@@ -772,13 +774,13 @@ void reset() {
 
 namespace {
 
-bool write_card_file(Card &c, bool hurry) {
-    const std::string problem = card_problem(c.data.data(), c.data.size());
+bool write_card_file(Card &c, const std::vector<std::uint8_t> &data, bool hurry) {
+    const std::string problem = card_problem(data.data(), data.size());
     static bool said = false;
     if (!problem.empty() && !said) std::fprintf(stderr, "[mc] warning: the card the game has now fails the check (%s); the card file is copied before it is replaced\n", problem.c_str());
     said = said || !problem.empty();
     if (!hurry || !problem.empty()) back_up(c, !problem.empty());
-    return os::replace_file(c.file, c.data.data(), c.data.size());
+    return os::replace_file(c.file, data.data(), data.size());
 }
 
 void test_hook(Card &c) {
@@ -805,28 +807,48 @@ void test_hook(Card &c) {
     }
 }
 
-void write_card(bool hurry) {
-    Card &c = g_card;
-    if (!c.present || !c.dirty || c.file.empty()) return;
-    std::unique_lock<std::mutex> hold(c.lock, std::defer_lock);
-    if (!hurry) hold.lock();
-    else
-        for (int i = 0; i < 100 && !hold.try_lock(); ++i) std::this_thread::sleep_for(std::chrono::milliseconds(5));
-    if (!hold.owns_lock()) {
-        std::fprintf(stderr, "[mc] the card is busy, so %s is not written now; it keeps the card written last\n", c.file.c_str());
-        return;
-    }
-    if (!c.dirty.exchange(false)) return;
+std::vector<std::uint8_t> take_card(Card &c) {
+    c.saving = true;
+    c.dirty = false;
     c.quiet = 0;
-    if (!write_card_file(c, hurry)) {
+    return c.data;
+}
+
+void store_card(Card &c, const std::vector<std::uint8_t> &data, bool hurry) {
+    const bool written = write_card_file(c, data, hurry);
+    if (!written) c.dirty = true;
+    c.saving = false;
+    if (!written) {
         static bool complained = false;
         if (!complained) std::fprintf(stderr, "[mc] cannot write %s (the card stays in memory and is tried again)\n", c.file.c_str());
         complained = true;
-        c.dirty = true;
         return;
     }
     std::fprintf(stderr, "[mc] card file written: %s\n", c.file.c_str());
     if (g_options.on_memcard_saved) g_options.on_memcard_saved();
+}
+
+template <typename Lock>
+bool lock_soon(Lock &lock, bool hurry) {
+    if (!hurry) lock.lock();
+    else
+        for (int i = 0; i < 100 && !lock.try_lock(); ++i) std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    return lock.owns_lock();
+}
+
+void write_card(bool hurry) {
+    Card &c = g_card;
+    if (!c.present || (!c.dirty && !c.saving) || c.file.empty()) return;
+    for (int i = 0; c.saving && (!hurry || i < 1000); ++i) std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    std::unique_lock<std::mutex> file(c.file_lock, std::defer_lock), hold(c.lock, std::defer_lock);
+    if (!lock_soon(file, hurry) || !lock_soon(hold, hurry)) {
+        std::fprintf(stderr, "[mc] the card is busy, so %s is not written now; it keeps the card written last\n", c.file.c_str());
+        return;
+    }
+    if (!c.dirty) return;
+    const std::vector<std::uint8_t> data = take_card(c);
+    hold.unlock();
+    store_card(c, data, hurry);
 }
 
 }
@@ -836,7 +858,16 @@ void flush_cards() {
     Card &c = g_card;
     test_hook(c);
     if (!c.dirty || c.quiet.fetch_add(1) + 1 < 50) return;
-    write_card(false);
+    if (!c.present || c.saving || c.file.empty()) return;
+    std::vector<std::uint8_t> data;
+    {
+        std::lock_guard<std::mutex> hold(c.lock);
+        data = take_card(c);
+    }
+    c.job = std::async(std::launch::async, [&c, data = std::move(data)] {
+        std::lock_guard<std::mutex> file(c.file_lock);
+        store_card(c, data, false);
+    });
 }
 
 void flush_cards_now(bool hurry) {
@@ -853,7 +884,7 @@ void flush_cards_now(bool hurry) {
 
 int save_card_after_crash(const char **where) {
     Card &c = g_card;
-    if (!c.present || !c.dirty || c.crash_file.empty()) return 0;
+    if (!c.present || (!c.dirty && !c.saving) || c.crash_file.empty()) return 0;
     std::unique_lock<std::mutex> hold(c.lock, std::defer_lock);
     for (int i = 0; i < 100 && !hold.try_lock(); ++i) std::this_thread::sleep_for(std::chrono::milliseconds(5));
     if (!hold.owns_lock()) return 2;

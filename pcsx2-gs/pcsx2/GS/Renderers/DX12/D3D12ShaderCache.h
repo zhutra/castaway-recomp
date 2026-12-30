@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0+
 
 #pragma once
+#include "cache_blob.h" // ps2-native-recomp: see cache_blob.h
 #include "GS/Renderers/DX11/D3D.h"
 
 #include "common/Pcsx2Defs.h"
@@ -118,10 +119,12 @@ private:
 	std::FILE* m_shader_index_file = nullptr;
 	std::FILE* m_shader_blob_file = nullptr;
 	CacheIndex m_shader_index;
+	CacheBlob m_shader_blobs;
 
 	std::FILE* m_pipeline_index_file = nullptr;
 	std::FILE* m_pipeline_blob_file = nullptr;
 	CacheIndex m_pipeline_index;
+	CacheBlob m_pipeline_blobs;
 
 	D3D::ShaderModel m_shader_model = D3D::ShaderModel::SM51;
 	bool m_debug = false;

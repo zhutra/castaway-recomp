@@ -79,6 +79,12 @@ For a graphics device that is lost (the calls are in runtime/src/gs/pcsx2/includ
                                     copies, uploads and readbacks past a texture's edge are cut to fit (Direct3D 12 refuses the whole command
                                     list for one of them) and named in the log
 
+For slow drives (changed 2026-12-30 by castaway-recomp; the files are written by runtime/src/gs/pcsx2/include/cache_blob.h)
+  pcsx2/GS/Renderers/DX11/D3D11ShaderCache.cpp, D3D11ShaderCache.h, DX12/D3D12ShaderCache.cpp, D3D12ShaderCache.h,
+  Vulkan/VKShaderCache.cpp, VKShaderCache.h
+                                    the shader cache is read into memory when it opens, and written on a thread of its own: each new shader made
+                                    the picture wait for the drive
+
 For computers with two graphics cards (changed 2026-12-29 by castaway-recomp; the list of cards is in runtime/src/gs/pcsx2/include/graphics_cards.h)
   pcsx2/GS/Renderers/DX11/D3D.cpp, D3D.h, GSDevice11.cpp, DX12/GSDevice12.cpp
                                     the fastest card is used, not the first one in Windows' list, and all of them use the same one; when it
